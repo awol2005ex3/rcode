@@ -9,8 +9,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, PRAGMA, HeaderValue};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response, sse::Event, sse::KeepAlive, sse::Sse};
 use axum::{Json, Router, routing::get};
 use futures_util::Stream;
@@ -94,14 +96,47 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/workspace/tree", get(get_tree))
         .route("/api/workspace/file", get(get_file))
         .with_state(state)
+        .layer(middleware::from_fn(no_store))
+}
+
+/// Web assets are baked into the binary, so their URLs never change between
+/// builds. Without an explicit no-store, the browser keeps serving an older
+/// app.js (and even an older `/api/settings` JSON) after a rebuild, which
+/// silently shows stale values in the UI.
+async fn no_store(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, max-age=0"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    res
 }
 
 // ---------------------------------------------------------------------------
 // static assets
 // ---------------------------------------------------------------------------
 
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../web/index.html"))
+/// Content-derived version for the asset URLs. Any edit to the Web assets
+/// changes the hash, so a cached app.js/style.css can never survive a rebuild.
+fn asset_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for bytes in [
+            include_str!("../web/index.html").as_bytes(),
+            include_str!("../web/app.js").as_bytes(),
+            include_str!("../web/style.css").as_bytes(),
+        ] {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        format!("{hash:016x}")
+    })
+}
+
+async fn index() -> Html<String> {
+    Html(include_str!("../web/index.html").replace("__ASSET_V__", asset_version()))
 }
 
 async fn app_js() -> Response {

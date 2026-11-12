@@ -37,7 +37,7 @@ cargo run
 
 打开 **http://127.0.0.1:7878**，默认 `faux` 离线演示模式，不需要任何 API Key。点左侧「＋」新建会话，输入任意一句话即可看到完整流程。
 
-> 本机备注：全局 `~/.cargo/config.toml` 把 `target-dir` 指向 `D:/cargo-target`，所以产物实际是 `D:/cargo-target/debug/rcode.exe`，不在项目 `target/` 下。改过 `web/` 下任一文件后，必须重新 `cargo build` 并重启服务才会生效（静态资源是编译进二进制的）。
+> 本机备注：全局 `~/.cargo/config.toml` 把 `target-dir` 指向 `D:/cargo-target`，所以产物实际是 `D:/cargo-target/debug/rcode.exe`，不在项目 `target/` 下。改过 `web/` 下任一文件后，必须重新 `cargo build` 并重启服务才会生效（静态资源是编译进二进制的）。服务端对所有响应（含 REST 与 SSE）返回 `Cache-Control: no-store`，并给 `/app.js` / `/style.css` 加上按 Web 文件内容生成的版本参数，避免浏览器复用旧版页面；从更早版本升级时请 `Ctrl+F5` 强刷一次。
 
 ## 配置
 

@@ -5,7 +5,7 @@
 ## 1. 协作约定（用户明确要求，必须遵守）
 
 1. **用户自己测试**。助手不编写/运行端到端脚本、不做回归验证、不反复刷接口。交付前只需要保证 `cargo build` 通过（改了 `web/app.js` 可加一次 `node --check`），然后重启服务交给用户。用户反馈现象后按现象定位，不要先跑一遍复现。
-2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把三个静态文件编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。
+2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把三个静态文件编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（三个 Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让 `/app.js?v=...` / `/style.css?v=...` 随内容变化。**不要删掉这两层**：URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。
 3. **本机产物路径**：全局 `~/.cargo/config.toml` 设了 `target-dir = "D:/cargo-target"`，可执行文件是 `D:/cargo-target/debug/rcode.exe`，**不在**项目 `target/`。别再去项目目录找 exe。
 4. 服务默认 `127.0.0.1:7878`；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
 5. 后台任务里的长驻服务可能被宿主在轮次结束时回收，报 `exit 1` 且 stderr 为空时先查端口和进程再判断，不要当成崩溃去改代码。长时间测试建议用户自己在终端启动。
@@ -152,6 +152,7 @@
 | `JoinHandle polled after completion` / 没有 `status idle` | `select!` 后重复 poll 已完成 handle（见不变量 9） |
 | `shell_unavailable: bash not found` | Windows 无 Git Bash；按平台策略走 PowerShell/CMD（见第 5 节） |
 | 改了 `web/app.js` 页面没变化 | 忘记 `cargo build` + 重启 |
+| 设置页字段显示旧值 / 绝对路径变成记录 id | 浏览器缓存了上一版 `app.js` 或 `/api/settings` JSON；先查库与接口确认数据正确，再 `Ctrl+F5`，并确认 `no_store` 中间件与 `__ASSET_V__` 还在 |
 | 界面显示 `\\?\D:\...` | `canonicalize()` 的 verbatim 路径，用 `main.rs` 的回落逻辑 |
 | 回放后出现还能点的「允许执行」 | `S.replaying` / `replay_end` 逻辑被破坏（见不变量 7） |
 | 旧会话里仍显示历史报错 | `events` 表是 append-only 历史，重启不会抹掉；测试请新建会话 |
