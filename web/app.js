@@ -809,6 +809,8 @@ async function openSettings() {
     $('#cfg-auto').checked = !!S.settings.auto_approve;
     $('#cfg-connect-timeout').value = S.settings.connect_timeout_secs ?? 30;
     $('#cfg-idle-timeout').value = S.settings.stream_idle_timeout_secs ?? 90;
+    $('#cfg-retry-attempts').value = S.settings.retry_max_attempts ?? 3;
+    $('#cfg-retry-interval').value = S.settings.retry_interval_secs ?? 5;
     renderSettingsList();
     $('#cfg-status').textContent =
       `${S.settings.models.length} 个模型 · ${S.settings.workspaces.length} 个工作区`;
@@ -835,6 +837,8 @@ async function saveSettings() {
     auto_approve: $('#cfg-auto').checked,
     connect_timeout_secs: Number($('#cfg-connect-timeout').value) || 30,
     stream_idle_timeout_secs: Number($('#cfg-idle-timeout').value) || 90,
+    retry_max_attempts: Number($('#cfg-retry-attempts').value),
+    retry_interval_secs: Number($('#cfg-retry-interval').value) || 5,
   };
   try {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });

@@ -4,7 +4,7 @@
 //! `Vec<AgentMessage>`; the Web-facing replay uses the JSONL event log.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
 use crate::events::{ApprovalBroker, EventBus, SharedApprovals, SharedBus, ToolTimings};
 use crate::faux::demo_steps;
-use crate::protocol::{AppConfig, SessionMeta};
+use crate::protocol::{AppConfig, SessionMeta, now_ms};
 use crate::store::WorkspaceDb;
 use crate::tools::{ToolRuntime, build_tools, shell_kind};
 
@@ -44,6 +44,11 @@ pub struct Session {
     /// After a cancel, suppress the agent loop's tail events so the transcript
     /// ends at the interruption instead of replaying empty wrap-up turns.
     cancel_requested: AtomicBool,
+    /// Absolute unix-ms deadline by which the first model event must arrive.
+    /// `0` means "not set" and the local watchdog deadline applies. Every retry
+    /// pushes it out by (backoff + a full connect window) so waiting for a
+    /// configured retry is never mistaken for a hung endpoint.
+    first_event_deadline_ms: Arc<AtomicU64>,
     config: SharedConfig,
     auto_approve: SharedFlag,
     /// Per-session faux script. `FauxScript` shares its step queue across
@@ -71,6 +76,7 @@ impl Session {
             agent: AsyncMutex::new(None),
             running: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            first_event_deadline_ms: Arc::new(AtomicU64::new(0)),
             config,
             auto_approve,
             script: FauxScript::new(),
@@ -125,6 +131,7 @@ impl Session {
 
     async fn do_run(self: &Arc<Self>, text: String) -> Result<()> {
         let cfg = self.config.read().await.clone();
+        self.first_event_deadline_ms.store(0, Ordering::SeqCst);
         if cfg.provider == "faux" {
             self.script.set_responses(demo_steps(&text));
         }
@@ -139,7 +146,10 @@ impl Session {
         let connect_timeout = Duration::from_secs(connect_secs);
         self.bus.emit("status", json!({
             "state": "running",
-            "text": format!("连接模型中（{connect_secs}s 超时）")
+            "text": format!(
+                "连接模型中（{connect_secs}s 超时 · 限流重试 {} 次 / {}s）",
+                cfg.retry_max_attempts, cfg.retry_interval_secs
+            )
         }));
 
         let runner = agent.clone();
@@ -158,6 +168,15 @@ impl Session {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline), if !model_responded => {
+                    // A configured backoff between retries is expected silence,
+                    // not a hung endpoint. `first_event_deadline_ms` already
+                    // includes a full connect window for the newest attempt.
+                    let absolute = self.first_event_deadline_ms.load(Ordering::SeqCst);
+                    let now = now_ms().max(0) as u64;
+                    if absolute > now {
+                        deadline = tokio::time::Instant::now() + Duration::from_millis(absolute - now);
+                        continue;
+                    }
                     self.cancel_requested.store(true, Ordering::SeqCst);
                     agent.abort();
                     self.approvals.reject_all();
@@ -298,6 +317,13 @@ impl Session {
             .stream_fn(make_stream_fn(
                 provider,
                 Duration::from_secs(cfg.stream_idle_timeout_secs),
+                RetryPolicy {
+                    max_attempts: cfg.retry_max_attempts,
+                    interval: Duration::from_secs(cfg.retry_interval_secs),
+                    connect_timeout_secs: cfg.connect_timeout_secs,
+                },
+                self.bus.clone(),
+                self.first_event_deadline_ms.clone(),
             ))
             .session_id(self.meta.id.clone())
             .build()
@@ -306,16 +332,46 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    /// Extra attempts after the first overload-style failure; `0` disables it.
+    max_attempts: u32,
+    interval: Duration,
+    connect_timeout_secs: u64,
+}
+
+/// How a provider terminal `Error` must be handled.
+enum ModelErrorKind {
+    /// 429 / 408 / 409 / 5xx, or an explicit rate-limit / overload message.
+    Overloaded,
+    /// DNS / TCP / TLS / connect failures: the endpoint is unreachable.
+    /// The user wants an immediate stop here, not a retry storm.
+    Network,
+    /// Auth, bad request, aborted, SSE corruption, etc.
+    Other,
+}
+
 /// Bridge rpi-ai's async `Provider::stream_simple` to rpi-agent's synchronous
 /// `StreamFn` contract: return a fresh consumer immediately and forward events
 /// from a spawned task.
 ///
-/// `rpi-agent` leaves `SimpleStreamOptions` at the library defaults (600s
-/// request / 300s idle). Override the idle watchdog here so a gateway that
-/// accepts the connection but never streams a byte terminates with a provider
-/// `Error` event instead of hanging. `opts.signal` is the agent's abort token,
-/// so `Session`'s connect watchdog also cancels the in-flight HTTP request.
-fn make_stream_fn(provider: Arc<dyn Provider>, stream_idle_timeout: Duration) -> StreamFn {
+/// This bridge also owns retries. `rpi-ai`'s built-in retry uses a hard-coded
+/// exponential backoff and treats transport errors as retryable, which does not
+/// match the product rule (network down -> stop, overload -> configurable
+/// fixed-interval retry). The library retry is therefore disabled and terminal
+/// `Error` events are intercepted here **before** being pushed: the producer
+/// closes itself on the first terminal event, so a retryable error must never
+/// reach it.
+///
+/// `opts.signal` is the agent's abort token, so `Session`'s connect watchdog /
+/// user cancel can interrupt both the in-flight HTTP request and the backoff.
+fn make_stream_fn(
+    provider: Arc<dyn Provider>,
+    stream_idle_timeout: Duration,
+    retry: RetryPolicy,
+    bus: SharedBus,
+    deadline_ms: Arc<AtomicU64>,
+) -> StreamFn {
     stream_fn(
         move |model: &Model, ctx: &AiContext, opts: &SimpleStreamOptions| {
             let (mut producer, stream) = create_assistant_message_event_stream();
@@ -325,17 +381,188 @@ fn make_stream_fn(provider: Arc<dyn Provider>, stream_idle_timeout: Duration) ->
             let mut opts = opts.clone();
             opts.stream_idle_timeout = Some(stream_idle_timeout);
             opts.max_retries = Some(0);
+            let signal = opts.signal.clone();
+            let bus = bus.clone();
+            let deadline_ms = deadline_ms.clone();
             tokio::spawn(async move {
-                let mut source = provider.stream_simple(&model, &ctx, &opts).await;
-                while let Some(event) = source.next().await {
-                    if !producer.push(event).await {
-                        break;
+                let mut attempt = 0u32;
+                loop {
+                    let mut source = provider.stream_simple(&model, &ctx, &opts).await;
+                    let mut failed: Option<AssistantMessageEvent> = None;
+                    let mut produced_any = false;
+                    while let Some(event) = source.next().await {
+                        let done = matches!(event, AssistantMessageEvent::Done { .. });
+                        if matches!(event, AssistantMessageEvent::Error { .. }) {
+                            // Keep the terminal event aside: pushing it would
+                            // close the producer and make a retry impossible.
+                            failed = Some(event);
+                            break;
+                        }
+                        if !producer.push(event).await {
+                            return;
+                        }
+                        produced_any = true;
+                        if done {
+                            return;
+                        }
                     }
+                    let Some(error_event) = failed else {
+                        return; // consumer closed / cancelled without a terminal
+                    };
+                    let detail = match &error_event {
+                        AssistantMessageEvent::Error { error, .. } => {
+                            error.error_message.clone().unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    let kind = classify_model_error(&detail);
+                    let brief: String = detail.chars().take(160).collect();
+                    // Only retry before any byte of a reply reached the client;
+                    // otherwise a retry would duplicate half a message.
+                    let can_retry = matches!(&kind, ModelErrorKind::Overloaded)
+                        && !produced_any
+                        && attempt < retry.max_attempts;
+                    if !can_retry {
+                        let note = match (&kind, attempt) {
+                            (ModelErrorKind::Network, _) => Some(
+                                "网络或连接失败，按策略不重试，已停止。请检查 Base URL / 网络 / 代理。\n原始错误："
+                                    .to_string(),
+                            ),
+                            (ModelErrorKind::Overloaded, n) if n > 0 => Some(format!(
+                                "已按配置重试 {n} 次仍被限流或服务繁忙，已停止。可在设置中调整「重试次数 / 重试间隔」。\n原始错误："
+                            )),
+                            (ModelErrorKind::Overloaded, _) => Some(
+                                "模型限流或服务繁忙，当前未启用重试（重试次数为 0），已停止。\n原始错误："
+                                    .to_string(),
+                            ),
+                            _ => None,
+                        };
+                        let _ = producer
+                            .push(annotate_error(error_event, note.as_deref()))
+                            .await;
+                        return;
+                    }
+
+                    attempt += 1;
+                    let secs = retry.interval.as_secs();
+                    // A configured backoff is expected silence: move the
+                    // absolute deadline to (backoff + a full connect window)
+                    // from now. It is deliberately NOT cleared after the sleep,
+                    // otherwise the watchdog would fall back to the original
+                    // deadline and kill a later attempt that is still healthy.
+                    deadline_ms.store(
+                        now_ms().max(0) as u64
+                            + retry.interval.as_millis() as u64
+                            + retry.connect_timeout_secs * 1_000,
+                        Ordering::SeqCst,
+                    );
+                    bus.emit(
+                        "status",
+                        json!({
+                            "state": "retry",
+                            "text": format!(
+                                "模型限流/繁忙，{secs}s 后重试 {}/{}：{brief}",
+                                attempt, retry.max_attempts
+                            )
+                        }),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(retry.interval) => {}
+                        _ = signal.cancelled() => {
+                            let _ = producer.push(error_event).await;
+                            return;
+                        }
+                    }
+                    bus.emit(
+                        "status",
+                        json!({
+                            "state": "running",
+                            "text": format!(
+                                "第 {attempt} 次重试连接中（{}s 超时）",
+                                retry.connect_timeout_secs
+                            )
+                        }),
+                    );
                 }
             });
             stream
         },
     )
+}
+
+/// `AiError`'s Display renders HTTP failures as `http error <code>: <body>`;
+/// transport failures have no code (`http error: <reqwest detail>`).
+fn http_status_from_error(text: &str) -> Option<u16> {
+    let rest = text.strip_prefix("http error ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn classify_model_error(message: &str) -> ModelErrorKind {
+    let lower = message.to_ascii_lowercase();
+    if let Some(status) = http_status_from_error(&lower) {
+        return if matches!(status, 408 | 409 | 429) || status >= 500 {
+            ModelErrorKind::Overloaded
+        } else {
+            ModelErrorKind::Other
+        };
+    }
+    const OVERLOAD: &[&str] = &[
+        "429",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "overloaded",
+        "capacity",
+        "quota",
+        "throttl",
+        "server busy",
+        "service busy",
+        "try again later",
+        "503",
+        "502",
+    ];
+    if OVERLOAD.iter().any(|key| lower.contains(key)) {
+        return ModelErrorKind::Overloaded;
+    }
+    const NETWORK: &[&str] = &[
+        "http error:",
+        "timed out",
+        "timeout",
+        "connection",
+        "connect",
+        "dns",
+        "tls",
+        "socket",
+        "unreachable",
+        "network",
+        "eof",
+        "reset by peer",
+        "failed to lookup",
+    ];
+    if NETWORK.iter().any(|key| lower.contains(key)) {
+        return ModelErrorKind::Network;
+    }
+    ModelErrorKind::Other
+}
+
+fn annotate_error(
+    event: AssistantMessageEvent,
+    note: Option<&str>,
+) -> AssistantMessageEvent {
+    match (event, note) {
+        (AssistantMessageEvent::Error { reason, mut error }, Some(prefix)) => {
+            let detail = error.error_message.take().unwrap_or_default();
+            error.error_message = Some(format!("{prefix}{detail}"));
+            AssistantMessageEvent::Error { reason, error }
+        }
+        (other, _) => other,
+    }
 }
 
 /// Only a real model response disarms the connect watchdog: `TurnStart` and

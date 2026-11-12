@@ -26,9 +26,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::protocol::{
-    AppConfig, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
-    DEFAULT_SYSTEM_PROMPT, ModelConfig, ModelView, SessionMeta, WorkspaceConfig, WireEvent,
-    clamp_timeout_secs, now_ms,
+    AppConfig, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_RETRY_INTERVAL_SECS,
+    DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, DEFAULT_SYSTEM_PROMPT,
+    ModelConfig, ModelView, SessionMeta, WorkspaceConfig, WireEvent, clamp_retry_attempts,
+    clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
 };
 
 /// Read a timeout from the `config` KV table, falling back on a missing or
@@ -38,6 +39,20 @@ fn timeout_from_kv(kv: &HashMap<String, String>, key: &str, fallback: u64) -> u6
         .and_then(|value| value.parse::<u64>().ok())
         .map(|value| clamp_timeout_secs(value, fallback))
         .unwrap_or(fallback)
+}
+
+fn retry_attempts_from_kv(kv: &HashMap<String, String>) -> u32 {
+    kv.get("retry_max_attempts")
+        .and_then(|value| value.parse::<u32>().ok())
+        .map(clamp_retry_attempts)
+        .unwrap_or(DEFAULT_RETRY_MAX_ATTEMPTS)
+}
+
+fn retry_interval_from_kv(kv: &HashMap<String, String>) -> u64 {
+    kv.get("retry_interval_secs")
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(clamp_retry_interval_secs)
+        .unwrap_or(DEFAULT_RETRY_INTERVAL_SECS)
 }
 
 pub fn user_config_dir() -> Result<PathBuf> {
@@ -185,6 +200,14 @@ impl GlobalDb {
             "INSERT OR IGNORE INTO config (key,value) VALUES ('stream_idle_timeout_secs',?1)",
             params![DEFAULT_STREAM_IDLE_TIMEOUT_SECS.to_string()],
         )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('retry_max_attempts',?1)",
+            params![DEFAULT_RETRY_MAX_ATTEMPTS.to_string()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('retry_interval_secs',?1)",
+            params![DEFAULT_RETRY_INTERVAL_SECS.to_string()],
+        )?;
         Ok(())
     }
 
@@ -286,6 +309,8 @@ impl GlobalDb {
             "stream_idle_timeout_secs",
             DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
         );
+        out.retry_max_attempts = retry_attempts_from_kv(&kv);
+        out.retry_interval_secs = retry_interval_from_kv(&kv);
         Ok(out)
     }
 
@@ -334,6 +359,8 @@ impl GlobalDb {
                 "stream_idle_timeout_secs",
                 DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
             ),
+            retry_max_attempts: retry_attempts_from_kv(&kv),
+            retry_interval_secs: retry_interval_from_kv(&kv),
         })
     }
 

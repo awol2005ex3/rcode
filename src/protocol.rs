@@ -67,6 +67,11 @@ pub struct AppConfig {
     pub connect_timeout_secs: u64,
     /// Maximum silence (seconds) between streamed model events.
     pub stream_idle_timeout_secs: u64,
+    /// Extra attempts after an overload-style failure (429 / 408 / 409 / 5xx).
+    /// `0` disables retrying entirely.
+    pub retry_max_attempts: u32,
+    /// Fixed wait (seconds) between two attempts.
+    pub retry_interval_secs: u64,
 }
 
 impl Default for AppConfig {
@@ -81,12 +86,17 @@ impl Default for AppConfig {
             auto_approve: false,
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
             stream_idle_timeout_secs: DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+            retry_max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
+            retry_interval_secs: DEFAULT_RETRY_INTERVAL_SECS,
         }
     }
 }
 
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
+pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 3;
+pub const DEFAULT_RETRY_INTERVAL_SECS: u64 = 5;
+pub const MAX_RETRY_MAX_ATTEMPTS: u32 = 20;
 
 /// Keep user-supplied timeouts inside a usable range; `0` means "use default".
 pub fn clamp_timeout_secs(value: u64, fallback: u64) -> u64 {
@@ -94,6 +104,19 @@ pub fn clamp_timeout_secs(value: u64, fallback: u64) -> u64 {
         fallback
     } else {
         value.clamp(1, 1800)
+    }
+}
+
+/// `0` is a meaningful value here (retry disabled), so it is not a fallback.
+pub fn clamp_retry_attempts(value: u32) -> u32 {
+    value.min(MAX_RETRY_MAX_ATTEMPTS)
+}
+
+pub fn clamp_retry_interval_secs(value: u64) -> u64 {
+    if value == 0 {
+        DEFAULT_RETRY_INTERVAL_SECS
+    } else {
+        value.clamp(1, 600)
     }
 }
 
@@ -155,6 +178,8 @@ pub struct ConfigPatch {
     pub auto_approve: Option<bool>,
     pub connect_timeout_secs: Option<u64>,
     pub stream_idle_timeout_secs: Option<u64>,
+    pub retry_max_attempts: Option<u32>,
+    pub retry_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,6 +296,8 @@ pub struct SettingsView {
     pub auto_approve: bool,
     pub connect_timeout_secs: u64,
     pub stream_idle_timeout_secs: u64,
+    pub retry_max_attempts: u32,
+    pub retry_interval_secs: u64,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -285,4 +312,6 @@ pub struct SettingsPatch {
     pub auto_approve: Option<bool>,
     pub connect_timeout_secs: Option<u64>,
     pub stream_idle_timeout_secs: Option<u64>,
+    pub retry_max_attempts: Option<u32>,
+    pub retry_interval_secs: Option<u64>,
 }

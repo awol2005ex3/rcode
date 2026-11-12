@@ -132,6 +132,16 @@
               <input id="cfg-idle-timeout" type="number" min="1" max="1800" step="1" />
             </label>
           </div>
+          <div class="field-row">
+            <label class="field">
+              <span>限流重试次数<em>429 / 408 / 409 / 5xx 等过载错误的额外尝试次数，0 = 不重试</em></span>
+              <input id="cfg-retry-attempts" type="number" min="0" max="20" step="1" />
+            </label>
+            <label class="field">
+              <span>重试间隔（秒）<em>固定间隔；网络不通、认证失败等不重试，直接停止</em></span>
+              <input id="cfg-retry-interval" type="number" min="1" max="600" step="1" />
+            </label>
+          </div>
           <label class="switch-row">
             <input id="cfg-auto" type="checkbox" />
             <span><strong>自动批准工具调用</strong><em>关闭时，写文件与执行命令会先弹出确认卡片</em></span>

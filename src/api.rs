@@ -23,7 +23,7 @@ use crate::protocol::{
     ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, PathQuery, PromptRequest,
     RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery, WireEvent,
-    clamp_timeout_secs, now_ms,
+    clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
 };
 use crate::session::{Session, SharedConfig, SharedFlag};
 use crate::store::{GlobalDb, WorkspaceDb};
@@ -168,6 +168,17 @@ async fn put_config(
             &clamp_timeout_secs(secs, DEFAULT_STREAM_IDLE_TIMEOUT_SECS).to_string(),
         )?;
     }
+    if let Some(attempts) = patch.retry_max_attempts {
+        state
+            .global
+            .set_config("retry_max_attempts", &clamp_retry_attempts(attempts).to_string())?;
+    }
+    if let Some(secs) = patch.retry_interval_secs {
+        state.global.set_config(
+            "retry_interval_secs",
+            &clamp_retry_interval_secs(secs).to_string(),
+        )?;
+    }
     refresh_config(&state).await?;
     let cfg = state.global.effective_config()?;
     Ok(Json(ConfigView::from_config(&cfg, &state.addr)))
@@ -218,6 +229,18 @@ async fn put_settings(
         kv.insert(
             "stream_idle_timeout_secs".to_string(),
             clamp_timeout_secs(secs, DEFAULT_STREAM_IDLE_TIMEOUT_SECS).to_string(),
+        );
+    }
+    if let Some(attempts) = patch.retry_max_attempts {
+        kv.insert(
+            "retry_max_attempts".to_string(),
+            clamp_retry_attempts(attempts).to_string(),
+        );
+    }
+    if let Some(secs) = patch.retry_interval_secs {
+        kv.insert(
+            "retry_interval_secs".to_string(),
+            clamp_retry_interval_secs(secs).to_string(),
         );
     }
     state

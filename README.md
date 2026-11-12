@@ -47,7 +47,7 @@ cargo run
 | --- | --- | --- |
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`system_prompt`、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`system_prompt`、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs` |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
@@ -79,22 +79,36 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 > 工具以宿主用户权限在工作区运行，**没有沙箱隔离**。不要把它直接暴露到公网或不可信输入。
 
-### 模型连接超时与失败处理
+### 模型连接失败：超时、分流与重试
 
-「设置 → 其他配置」里有两个可调秒数（存 `config` 表，范围 1–1800，0/非法值回退默认）：
+「设置 → 其他配置」里四个可调项（存 `config` 表；非法/0 值按各自行规回退默认）：
 
-| 配置键 | 默认 | 含义 |
+| 配置键 | 默认 | 范围 | 含义 |
+| --- | --- | --- | --- |
+| `connect_timeout_secs` | 30 | 1–1800 | 从发出请求到**第一个模型事件**的最大等待。超时立即中断运行、推 `error` 事件并把状态复位为 idle |
+| `stream_idle_timeout_secs` | 90 | 1–1800 | 流式过程中两个事件之间的最大静默，防止网关接受连接后一直不吐数据 |
+| `retry_max_attempts` | 3 | 0–20 | 过载类错误的**额外尝试次数**；`0` 表示完全不重试 |
+| `retry_interval_secs` | 5 | 1–600 | 两次尝试之间的**固定**等待秒数 |
+
+失败按类型分流，规则在 `session.rs::classify_model_error`：
+
+| 类别 | 判定 | 行为 |
 | --- | --- | --- |
-| `connect_timeout_secs` | 30 | 从发出请求到**第一个模型事件**的最大等待。超时立即中断运行、推 `error` 事件并把状态复位为 idle，界面恢复可操作 |
-| `stream_idle_timeout_secs` | 90 | 流式过程中两个事件之间的最大静默，防止网关接受连接后一直不吐数据 |
+| 过载 / 限流 | HTTP `429` / `408` / `409` / `>=500`，或错误文本含 rate limit / overloaded / quota / throttl 等 | 间隔 `retry_interval_secs` 后重试，最多 `retry_max_attempts` 次；每次推一条 `status`（`state: retry`）说明「Ns 后重试 k/max」 |
+| 网络不通 | `http error:` 无状态码（DNS/TCP/TLS/连接失败）、timeout、connection reset 等 | **不重试，立即停止**，错误提示写明「网络或连接失败，按策略不重试」 |
+| 其他 | 401/403、请求格式错误、abort、SSE 解析失败等 | 不重试，原样报错并停止 |
 
-三层防护，任何一层超时都会报错而不是无限等待：
+重试由 `make_stream_fn` 在流桥接层完成：拦截 provider 的 terminal `Error` 事件（**不能先 push**，producer 遇到第一个 terminal 就会关闭），等待后再发一次 `stream_simple`。因此 Agent 不知道重试发生、用户消息不会重复、事件流保持连贯。库自带的指数退避重试被关掉（`max_retries = 0`），因为它把网络错误也视为可重试、且间隔不可配。
+
+三层超时防护，任何一层超时都会报错而不是无限等待：
 
 1. `reqwest::Client::connect_timeout(connect_timeout_secs)`：限制 TCP/TLS 握手；
-2. `make_stream_fn` 把 rpi-ai 的 `SimpleStreamOptions.stream_idle_timeout` 从库默认 300s 改成本配置值，并设 `max_retries = 0`；`opts.signal` 是 rpi-agent 的 abort token，中断会取消在途 HTTP 请求；
-3. `Session::do_run` 的 watchdog：从 prompt 起限时等待首个真实模型事件（排除 `TurnStart` 与 user 消息），超时 `agent.abort()` + `approvals.reject_all()` + 推 `error`/`status idle` + 抑制尾部事件。收到 `RetryScheduled` 会重置计时窗口。
+2. `make_stream_fn` 把 rpi-ai 的 `SimpleStreamOptions.stream_idle_timeout` 从库默认 300s 改成本配置值；`opts.signal` 是 rpi-agent 的 abort token，中断会取消在途 HTTP 请求和重试等待；
+3. `Session::do_run` 的 watchdog：限时等待首个真实模型事件（排除 `TurnStart` 与 user 消息），超时 `agent.abort()` + `approvals.reject_all()` + 推 `error`/`status idle` + 抑制尾部事件。
 
-等待期间状态显示为「连接模型中（Ns 超时）」，收到首个模型事件后变为「Agent 运行中」。工具审批等待不受 watchdog 影响（那时模型已经响应）。这是**首次连接**的超时，不是整轮任务的总时长限制；慢推理模型请调大 `connect_timeout_secs`。
+重试等待是**预期静默**，不算卡死：`first_event_deadline_ms` 在每次重试时被推到「间隔 + 一整个连接窗口」之后，watchdog 据此顺延，直到该绝对时刻仍无响应才报超时。等待期间状态依次显示「连接模型中（Ns 超时 · 限流重试 M 次 / Ks）」→「模型限流/繁忙，Ks 后重试 k/M」→「第 k 次重试连接中」→「Agent 运行中」。工具审批等待不受 watchdog 影响。
+
+**只在首个模型事件之前失败才重试**：若已经向前端推过任意内容，重试会产生半截重复文本，此时直接停止。这是「首次连接」策略，不是整轮任务的总时长限制；慢推理模型请调大 `connect_timeout_secs`。服务端不解析 `Retry-After`，一律用固定间隔。
 
 ## 数据与存储
 
@@ -116,7 +130,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 | --- | --- | --- |
 | GET | `/`、`/app.js`、`/style.css` | 编译进二进制的静态资源 |
 | GET | `/api/config` | 当前生效配置（脱敏投影，供顶栏显示） |
-| PUT | `/api/config` | 兼容接口，只写杂项 KV：`system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` |
+| PUT | `/api/config` | 兼容接口，只写杂项 KV：`system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` |
 | GET | `/api/settings` | 全部模型 / 工作区 / 杂项配置（API Key 脱敏） |
 | PUT | `/api/settings` | 整体替换模型与工作区列表 + 杂项配置；同步重建工作区连接与会话内存 |
 | POST | `/api/workspaces/{id}/activate` | 切换当前工作区 |
@@ -172,6 +186,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - 单进程、会话状态在内存中，无鉴权、无多用户隔离，默认只监听 loopback。
 - 工具以宿主用户权限执行，无沙箱；Web 文件 API 做了路径穿越防护，但 Agent 工具本身使用 rpi-tools 自己的 `cwd`。
 - `faux` 是确定性脚本，不是模型推理。
+- 重试只在「首个模型事件之前」生效；流式中途失败不会重试（避免重复输出）。间隔是固定值，不读取服务端的 `Retry-After`。
 - 会话恢复靠 `messages` 表；跨版本升级若 `AgentMessage` 结构变化，旧行可能被安全忽略（反序列化失败会退化为空上下文）。
 - 设置面板是「整份列表提交」，多标签页同时保存会互相覆盖；改工作区路径后旧会话仍绑定创建时的路径。
 - 旧的 `config.json` / `sessions/` 数据不自动迁移，首次建库从空开始。
@@ -185,7 +200,7 @@ src/
   protocol.rs   WireEvent / 配置 / 请求响应结构体
   store.rs      两个 SQLite 库：全局配置（models/workspaces/config）与工作区数据（session/events/messages）
   events.rs     EventBus、ApprovalBroker、ToolTimings
-  session.rs    Agent 构建、连接超时 watchdog、事件映射、取消、上下文恢复
+  session.rs    Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复
   tools.rs      GuardedTool、平台命令工具、审批门、diff 快照
   workspace.rs  路径安全、文件树、文件预览、diff 生成
   faux.rs       离线演示脚本

@@ -73,7 +73,9 @@
 17. **模型/工作区可多条，active id 必须有效**：`active_model_id` / `active_workspace_id` 存在 `config` 表；`active_ids()` 会校验并在失效时回退到第一行。`put_settings` 保存后必须重新解析并回写这两个 id，避免指向被删掉的行。
 18. **会话始终绑定自己的工作区**：每个 `Session` 持有自己的 `Arc<WorkspaceDb>` 和 `workspace_path`，Agent 工具在该会话**创建时**的工作区运行，不要改用全局 active workspace。active workspace 只决定「新建会话的归属」与「文件树/文件预览根目录」；点选别的分组的会话时，前端先 `POST /api/workspaces/{id}/activate` 同步。
 19. **设置保存后必须重建工作区连接与会话内存**：`put_settings` 要 `retain` 掉不属于新列表的 session、`WorkspaceDb::open` 新路径，再从所有 DB `list_sessions()` 补齐内存 Session（否则前端看得到会话但 `find_session` 返回 404）。移除工作区**不删磁盘上的 `workspace.sqlite`**，重新添加同一路径可恢复会话。
-20. **模型连不上必须超时报错，不能无限等待**：`Session::do_run` 的 watchdog 从 prompt 起限时 `connect_timeout_secs` 等待首个真实模型事件，超时必须依次 `cancel_requested=true` → `agent.abort()` → `approvals.reject_all()` → `bus.emit("error", ...)` → `bus.emit("status", idle)` → `break`，否则界面会停在 running 且发送按钮永远禁用。`counts_as_model_response` **必须排除** `TurnStart` / user 消息（它们在 HTTP 完成前就发出），`RetryScheduled` 要重置窗口而不是标记已响应。底层 `make_stream_fn` 还要覆盖 `SimpleStreamOptions.stream_idle_timeout`（库默认 300s 太长）并保留 `opts.signal`（agent 的 abort token，用于取消在途 HTTP）；`reqwest` 用 `Client::connect_timeout` 而不是 `.timeout()`——后者覆盖整个流式 body，会截断长回复。不要给 `faux` 路径套上会误伤的短超时。
+20. **模型连不上必须超时报错，不能无限等待**：`Session::do_run` 的 watchdog 从 prompt 起限时 `connect_timeout_secs` 等待首个真实模型事件，超时必须依次 `cancel_requested=true` → `agent.abort()` → `approvals.reject_all()` → `bus.emit("error", ...)` → `bus.emit("status", idle)` → `break`，否则界面会停在 running 且发送按钮永远禁用。`counts_as_model_response` **必须排除** `TurnStart` / user 消息（它们在 HTTP 完成前就发出），`RetryScheduled` 要重置窗口而不是标记已响应。底层 `make_stream_fn` 还要覆盖 `SimpleStreamOptions.stream_idle_timeout`（库默认 300s 太长）并保留 `opts.signal`（agent 的 abort token，用于取消在途 HTTP 与重试等待）；`reqwest` 用 `Client::connect_timeout` 而不是 `.timeout()`——后者覆盖整个流式 body，会截断长回复。不要给 `faux` 路径套上会误伤的短超时。
+21. **失败必须分流：网络错误停，过载错误按配置重试**：`make_stream_fn` 是重试的唯一归属，`SimpleStreamOptions.max_retries = Some(0)` 必须保持（库内建重试是硬编码指数退避，且把传输错误视为可重试）。拦截 terminal `AssistantMessageEvent::Error` 时**绝不能先 `producer.push`**——producer 遇到第一个 terminal 就 `done = true`，之后 push 全部无效。`classify_model_error` 的三类规则不可混淆：`Overloaded`（408/409/429/>=500 或 rate-limit 文本）→ 固定间隔重试最多 `retry_max_attempts` 次；`Network`（`http error:` 无状态码、timeout、connection 等）→ 立即停止；`Other`（auth / abort / SSE 解析等）→ 原样报错停止。重试只在 `produced_any == false` 时允许，否则会重复半截回复。Agent 不知道重试发生，用户消息不得重复追加。
+22. **重试等待不能被 watchdog 误杀**：`Session::first_event_deadline_ms` 存的是**绝对 unix-ms 最晚响应时刻**，每次重试设为 `now + retry_interval + connect_timeout`；watchdog 到期分支先读它，若仍大于 now 就把本地 deadline 顺延到该时刻并 `continue`。**重试 sleep 结束后不要把这个值清零**，否则 watchdog 会退回最初的 deadline、杀死仍在正常进行的第 N 次尝试。`do_run` 开头每次运行重置为 0。
 
 ### 4.1 SQLite 表结构速查
 
@@ -81,7 +83,7 @@
 | --- | --- | --- |
 | 全局 `~/.rcode/config.sqlite` | `models` | `id, name, provider, model_id, base_url, api_key, enabled, sort_order, created_at` |
 | | `workspaces` | `id, name, path, created_at, last_used_at` |
-| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `system_prompt` / `auto_approve`） |
+| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs`） |
 | 工作区 `<path>/.rcode/workspace.sqlite` | `session` | `id, title, created_at, updated_at, provider, model, workspace_id, workspace, status` |
 | | `events` | `session_id, seq, ts, type, payload`，主键 `(session_id, seq)` |
 | | `messages` | `session_id, idx, json`，主键 `(session_id, idx)` |
@@ -120,7 +122,7 @@
 - **加 provider**：在 `session.rs::build_agent` 的 `(provider, model)` 分支里加；`provider` 必须能转成 `Arc<dyn Provider>`，模型用 `Model::new(...)` 并配好 `Api`；同时把新值加进设置页 `renderSettingsList` 的 provider 下拉（`models.provider` 是自由文本，DB 不校验枚举）。注意 `make_stream_fn` 负责把 async `stream_simple` 桥接到同步 `StreamFn`（返回 consumer 立刻交回、spawn 任务推事件），换 provider 不要破坏这个桥。
 - **加 REST 接口**：`api.rs::router` 注册路由，返回 `Result<Json<Value>, ApiError>`（错误统一 400 + `{"error":...}`）；文件相关一律走 `workspace_path()` + `safe_join`。
 - **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`WorkspaceDb::rename` / `delete_session` 三表事务）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写库）、`web/app.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
-- **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `protocol.rs`（`AppConfig` + `Default`、`ConfigView`/`ConfigPatch` 若兼容接口也要支持、`SettingsView` / `SettingsPatch`）、`store.rs`（`seed` 里 `INSERT OR IGNORE` 默认值、`effective_config()` / `settings_view()` 读取，数值类走 `clamp_*` 兜底）、`api.rs`（`put_settings` 的 `kv` 组装 + `put_config`，都经 `clamp_timeout_secs` 之类的校验）、设置页 `index.html` 表单 + `web/app.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。改完必须 `refresh_config()` + invalidate 所有 Agent 才能生效。
+- **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `protocol.rs`（`AppConfig` + `Default`、`ConfigView`/`ConfigPatch` 若兼容接口也要支持、`SettingsView` / `SettingsPatch`）、`store.rs`（`seed` 里 `INSERT OR IGNORE` 默认值、`effective_config()` / `settings_view()` 读取，数值类走 `clamp_*` 兜底）、`api.rs`（`put_settings` 的 `kv` 组装 + `put_config`，都经 `clamp_timeout_secs` / `clamp_retry_attempts` / `clamp_retry_interval_secs` 之类的校验）、设置页 `index.html` 表单 + `web/app.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。改完必须 `refresh_config()` + invalidate 所有 Agent 才能生效。
 - **改设置面板**：模型/工作区列表由 `renderSettingsList()` 渲染，`data-kind` / `data-idx` / `data-field` 三个属性驱动就地编辑；重渲染会重建 DOM，所以输入值必须实时写回 `S.settings`（`oninput` / `onchange`），否则「设为当前」「删除」后用户填写的内容会丢。新增行要给一个非空临时 id，否则无法被设为当前。
 - **改 `faux` 演示**：`demo_steps` 里每个 `FauxStep` 对应一次 `stream_simple` 调用（一次工具回合 = 一步），改动步数要确认最后一轮仍是文本回复，否则 Agent 可能不停调用工具；每次 prompt 前会 `script.set_responses(...)` 重置共享队列。
 
@@ -158,6 +160,9 @@
 | 切换模型后下一次提问仍用旧模型 | 忘记 `refresh_config()` / `Session::invalidate()`；`AppConfig` 只是内存投影 |
 | 多标签页同时保存设置互相覆盖 | `/api/settings` 是整份列表提交，没有版本号或合并逻辑；当前设计如此 |
 | 模型连不上，界面一直转圈 / 显示空闲但没回复 | rpi-ai 默认 600s 请求 / 300s idle 超时太长；按不变量 20 加连接 watchdog 与 stream idle 覆盖，超时必须推 `error` + `status idle` |
+| 429 被当成网络失败直接停 / 网络不通却反复重试 | 错误分流在 `classify_model_error`；`http error 429:` 有状态码走 Overloaded，`http error:` 无状态码走 Network。不要把两类关键词顺序颠倒 |
+| 重试后 Agent 无响应 / 出现重复的半截回复 | terminal `Error` 被提前 push（producer 已关闭），或在 `produced_any == true` 后仍重试。见不变量 21 |
+| 第 2、3 次重试被「连接超时」打断 | 重试 sleep 后清掉了 `first_event_deadline_ms`，watchdog 退回原 deadline。见不变量 22 |
 | 用 `reqwest .timeout(30s)` 后长回复被截断 | 该 timeout 覆盖整个流式 body，首次连接只用 `Client::connect_timeout`，首事件等待交给 session watchdog |
 | 演示没生成 diff | `faux` 写入内容带时间戳，通常只在上一次内容完全相同时才不产生 diff（属正常） |
 | `cargo add 多 crate --features pkg/feat` 报错 | 本机 cargo 1.99 上的已知行为，直接编辑 `Cargo.toml` 更省事 |
@@ -170,6 +175,7 @@
 - [ ] `events` 表仍 append-only、seq 单调、先写库再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`。
 - [ ] 审批门覆盖新增的敏感工具；审批卡片渲染仍然幂等、null-safe。
 - [ ] 取消路径仍然 `abort` + `reject_all` + 抑制尾部事件 + 复位标志；连接超时路径同样能复位 idle 且推送 `error`（见不变量 20）。
+- [ ] 失败分流仍为「网络停 / 过载按配置重试 / 其他原样报错」，`max_retries = 0` 未被改动，重试不在有输出后进行（不变量 21）；watchdog 在重试等待期间会顺延且不清零（不变量 22）。
 - [ ] 会话删除仍是「先中断 → `mark_deleted` → 三表事务删除」；重命名仍 `UPDATE session.title` 且不改 `events`。
 - [ ] 设置保存走 `replace_settings` 单事务，`active_*_id` 已校验回写，工作区连接与内存 Session 已补齐；新字段未泄漏 `api_key`。
 - [ ] 每个 Session 仍用自己的 `workspace_path` 构建 Agent，未被全局 active workspace 覆盖。
