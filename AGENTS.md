@@ -19,6 +19,7 @@
   - 不要依赖 `rpi-runtime::builtin_catalog()`（`pub(crate)`，外部不可用）。
 - 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `config` 三表 + 每工作区 `session` / `events` / `messages` 三表。
 - 前端保持零构建：原生 JS + CSS，不引入框架、打包器、CDN、npm 依赖。
+- `.agents/skills` 与 `.agents/mcp.json` 是**数据驱动的能力**（提示词片段 + 工具），不是代码插件：不允许注册扩展点、动态加载库或执行技能文件里的代码。`mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍只在 SQLite，不得把两者混成一套存储。
 
 ## 3. 分层与模块职责
 
@@ -30,10 +31,13 @@
          session.rs              workspace.rs                 store.rs
        (Agent 生命周期)         (文件树/diff)      GlobalDb ~/.rcode/config.sqlite
              |                                    WorkspaceDb <ws>/.rcode/workspace.sqlite
-        events.rs (EventBus / ApprovalBroker / ToolTimings)   ^
-             |                                               |
-        tools.rs (GuardedTool + 平台命令工具) -----------------+
-             |
+     capabilities.rs (装配)          events.rs (EventBus / ApprovalBroker / ToolTimings)
+        |          |                      ^
+  skills.rs     mcp.rs                   |
+ (.agents/skills)(.agents/mcp.json)      |
+        |          |                      |
+        +----> tools.rs (GuardedTool + 平台命令工具 + 能力工具封装)
+                   |
         rpi-agent / rpi-ai / rpi-tools
 ```
 
@@ -50,6 +54,9 @@
 | `session.rs` | Agent 构建与缓存、`AgentEvent` → `WireEvent`、取消、上下文恢复 | 文件 IO 细节 |
 | `tools.rs` | 工具组装、审批门、快照 diff、平台命令工具 | HTTP |
 | `workspace.rs` | 路径安全、树、预览、diff 计算 | 会话状态 |
+| `skills.rs` | `.agents/skills` 发现、frontmatter 解析、`load_skill` 工具 | MCP、网络 |
+| `mcp.rs` | `.agents/mcp.json` 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配 | 会话状态、UI |
+| `capabilities.rs` | 装配提示词片段 + 额外工具、静态发现报告、事件 payload | IO 细节 |
 | `faux.rs` | 离线演示脚本 | 真实 provider 逻辑 |
 
 ## 4. 不可破坏的不变量
@@ -76,6 +83,10 @@
 20. **模型连不上必须超时报错，不能无限等待**：`Session::do_run` 的 watchdog 从 prompt 起限时 `connect_timeout_secs` 等待首个真实模型事件，超时必须依次 `cancel_requested=true` → `agent.abort()` → `approvals.reject_all()` → `bus.emit("error", ...)` → `bus.emit("status", idle)` → `break`，否则界面会停在 running 且发送按钮永远禁用。`counts_as_model_response` **必须排除** `TurnStart` / user 消息（它们在 HTTP 完成前就发出），`RetryScheduled` 要重置窗口而不是标记已响应。底层 `make_stream_fn` 还要覆盖 `SimpleStreamOptions.stream_idle_timeout`（库默认 300s 太长）并保留 `opts.signal`（agent 的 abort token，用于取消在途 HTTP 与重试等待）；`reqwest` 用 `Client::connect_timeout` 而不是 `.timeout()`——后者覆盖整个流式 body，会截断长回复。不要给 `faux` 路径套上会误伤的短超时。
 21. **失败必须分流：网络错误停，过载错误按配置重试**：`make_stream_fn` 是重试的唯一归属，`SimpleStreamOptions.max_retries = Some(0)` 必须保持（库内建重试是硬编码指数退避，且把传输错误视为可重试）。拦截 terminal `AssistantMessageEvent::Error` 时**绝不能先 `producer.push`**——producer 遇到第一个 terminal 就 `done = true`，之后 push 全部无效。`classify_model_error` 的三类规则不可混淆：`Overloaded`（408/409/429/>=500 或 rate-limit 文本）→ 固定间隔重试最多 `retry_max_attempts` 次；`Network`（`http error:` 无状态码、timeout、connection 等）→ 立即停止；`Other`（auth / abort / SSE 解析等）→ 原样报错停止。重试只在 `produced_any == false` 时允许，否则会重复半截回复。Agent 不知道重试发生，用户消息不得重复追加。
 22. **重试等待不能被 watchdog 误杀**：`Session::first_event_deadline_ms` 存的是**绝对 unix-ms 最晚响应时刻**，每次重试设为 `now + retry_interval + connect_timeout`；watchdog 到期分支先读它，若仍大于 now 就把本地 deadline 顺延到该时刻并 `continue`。**重试 sleep 结束后不要把这个值清零**，否则 watchdog 会退回最初的 deadline、杀死仍在正常进行的第 N 次尝试。`do_run` 开头每次运行重置为 0。
+23. **`.agents` 只在 Agent 构建时读取**：`capabilities::load` 在 `build_agent()` 里调用，产物（系统提示词片段 + 额外工具）随缓存 Agent 一起存活；`Session::invalidate()` / `POST /api/agents/reload` 丢弃缓存后，下一次 prompt 重新扫描。不要在运行时给 Agent 换工具集（不变量 5），也不要让 `GET /api/agents` 启动任何 MCP 进程。技能/MCP 工具仍需挂在 `AgentBuilder::tools()` 上，不能另开执行路径。
+24. **能力发现失败不能阻断提问**：技能解析失败、`mcp.json` 损坏、单个 server 握手失败一律记入 `errors` / `tracing::warn`，`build_agent()` 仍要成功。MCP 工具必须经 `tools.rs::wrap_tool(..., force_approval = true)` 包装；工具名 `mcp_<server>_<tool>` 要 sanitize、≤64 字符、跨 server 去重；`env` / `headers`（常含密钥）绝不回显到 `/api/agents`、事件流或日志。
+25. **MCP 子进程随 Agent 回收**：stdio `Child` 由后台 pump task 持有并 `kill_on_drop(true)`，task 的 `JoinHandle` 用 `DropTask` 在最后一个 `Arc<Client>` 释放时 abort。不要改成全局长驻连接池，否则 `invalidate()` 后子进程泄漏。Windows 上 `npx` 等 `.cmd` shim 必须走 `cmd.exe /C`（见第 9 节）。
+26. **MCP `isError` 以文本返回**：`tools/call` 结果里的 `isError` 用 `AgentToolResult::text(...)` 让模型自行调整，不要抛 `AgentError` 触发重试风暴（同不变量 10）；传输层 / JSON-RPC 层的失败才返回 `Err(AgentError::Tool)`。`load_skill` 找不到技能时也返回带目录清单的 `Ok(...)`。
 
 ### 4.1 SQLite 表结构速查
 
@@ -125,6 +136,7 @@
 - **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `protocol.rs`（`AppConfig` + `Default`、`ConfigView`/`ConfigPatch` 若兼容接口也要支持、`SettingsView` / `SettingsPatch`）、`store.rs`（`seed` 里 `INSERT OR IGNORE` 默认值、`effective_config()` / `settings_view()` 读取，数值类走 `clamp_*` 兜底）、`api.rs`（`put_settings` 的 `kv` 组装 + `put_config`，都经 `clamp_timeout_secs` / `clamp_retry_attempts` / `clamp_retry_interval_secs` 之类的校验）、设置页 `index.html` 表单 + `web/app.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。改完必须 `refresh_config()` + invalidate 所有 Agent 才能生效。
 - **改设置面板**：模型/工作区列表由 `renderSettingsList()` 渲染，`data-kind` / `data-idx` / `data-field` 三个属性驱动就地编辑；重渲染会重建 DOM，所以输入值必须实时写回 `S.settings`（`oninput` / `onchange`），否则「设为当前」「删除」后用户填写的内容会丢。新增行要给一个非空临时 id，否则无法被设为当前。
 - **改 `faux` 演示**：`demo_steps` 里每个 `FauxStep` 对应一次 `stream_simple` 调用（一次工具回合 = 一步），改动步数要确认最后一轮仍是文本回复，否则 Agent 可能不停调用工具；每次 prompt 前会 `script.set_responses(...)` 重置共享队列。
+- **改技能 / MCP**：`skills.rs` 只做发现与解析（`split_frontmatter` 是极简实现，只取标量字符串和 `>` / `|` 折叠值，别为两个键引入 YAML 依赖）；`mcp.rs` 做配置解析、两种 transport 的 JSON-RPC 和工具适配；`capabilities.rs` 做装配与静态报告。新增 transport 要保持 `Client::request(method, params, expect, timeout)` 单一入口，并同步 `configs_view` 的脱敏视图与 README 支持矩阵。新增能力工具必须明确 `wrap_tool` 的 `force_approval`，且系统提示词片段要追加到 `cfg.system_prompt` 之后——用户自定义提示词不能丢掉能力目录。新增事件按第 6 节清单同步前端。
 
 ## 8. 编码风格
 
@@ -165,6 +177,8 @@
 | 重试后 Agent 无响应 / 出现重复的半截回复 | terminal `Error` 被提前 push（producer 已关闭），或在 `produced_any == true` 后仍重试。见不变量 21 |
 | 第 2、3 次重试被「连接超时」打断 | 重试 sleep 后清掉了 `first_event_deadline_ms`，watchdog 退回原 deadline。见不变量 22 |
 | 用 `reqwest .timeout(30s)` 后长回复被截断 | 该 timeout 覆盖整个流式 body，首次连接只用 `Client::connect_timeout`，首事件等待交给 session watchdog |
+| Windows 上 MCP stdio server 起不来 / `npx` 找不到 | `npx` / `npm` 是 `.cmd` shim，CreateProcess 不能直接执行；`mcp.rs::build_process` 对非 `.exe` 命令改走 `cmd.exe /C` 并加 `CREATE_NO_WINDOW`，别改回去 |
+| 改了 `.agents` 但 Agent 没用上新技能/MCP 工具 | 能力只在 `build_agent()` 扫描并随缓存 Agent 存活；在「能力」面板点「重新加载」或调 `POST /api/agents/reload` 让缓存失效 |
 | 演示没生成 diff | `faux` 写入内容带时间戳，通常只在上一次内容完全相同时才不产生 diff（属正常） |
 | `cargo add 多 crate --features pkg/feat` 报错 | 本机 cargo 1.99 上的已知行为，直接编辑 `Cargo.toml` 更省事 |
 
@@ -173,7 +187,8 @@
 提交/交付前逐项确认：
 
 - [ ] `cargo build` 通过、无新增警告；改过 JS 时 `node --check web/app.js` 通过。
-- [ ] `events` 表仍 append-only、seq 单调、先写库再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`。
+- [ ] `events` 表仍 append-only、seq 单调、先写库再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`（本次新增 `agents_loaded`）。
+- [ ] `.agents` 仍在 `build_agent()` 装配、经 invalidate 刷新；MCP 工具强制审批、名称 sanitize/去重、`env`/`headers` 不回显；能力发现失败不阻断 Agent 构建，stdio 子进程随 Agent 回收。
 - [ ] 审批门覆盖新增的敏感工具；审批卡片渲染仍然幂等、null-safe。
 - [ ] 取消路径仍然 `abort` + `reject_all` + 抑制尾部事件 + 复位标志；连接超时路径同样能复位 idle 且推送 `error`（见不变量 20）。
 - [ ] 失败分流仍为「网络停 / 过载按配置重试 / 其他原样报错」，`max_retries = 0` 未被改动，重试不在有输出后进行（不变量 21）；watchdog 在重试等待期间会顺延且不清零（不变量 22）。

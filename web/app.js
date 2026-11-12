@@ -10,7 +10,7 @@ const EVENT_KINDS = [
   'message_start', 'message_delta', 'thinking_delta', 'message_end',
   'tool_start', 'tool_update', 'tool_end',
   'approval_request', 'approval_resolved', 'diff', 'agent_end', 'error', 'cancelled',
-  'replay_end',
+  'agents_loaded', 'replay_end',
 ];
 
 const EMPTY_HTML = `
@@ -241,7 +241,7 @@ async function activateWorkspace(id) {
   try {
     await api(`/api/workspaces/${encodeURIComponent(id)}/activate`, { method: 'POST', body: '{}' });
     S.activeWorkspaceId = id;
-    await Promise.all([loadConfig(), loadSessions(), loadTree()]);
+    await Promise.all([loadConfig(), loadSessions(), loadTree(), loadCapabilities()]);
     $('#composer-hint').textContent = '已切换当前工作区';
   } catch (err) {
     appendNote(`切换工作区失败：${err.message}`, 'error');
@@ -324,6 +324,7 @@ async function selectSession(id) {
       await loadConfig();
       await loadSessions();
       await loadTree();
+      await loadCapabilities();
       meta = S.sessions.find((s) => s.id === id) || meta;
     } catch (err) {
       appendNote(`切换工作区失败：${err.message}`, 'error');
@@ -462,6 +463,16 @@ function applyEvent(event) {
       appendNote(p.text || '任务已中断', 'warn');
       setState('idle', '已中断');
       break;
+    case 'agents_loaded': {
+      const skills = (p.skills || []).length;
+      const mcpTools = (p.mcp_tools || []).length;
+      const problems = (p.errors || []).length;
+      let note = `已加载 ${skills} 个技能、${mcpTools} 个 MCP 工具`;
+      if (problems) note += `（${problems} 条配置或连接提示，见「能力」面板）`;
+      appendNote(note, problems ? 'warn' : '');
+      if (S.tab === 'agents') loadCapabilities();
+      break;
+    }
     default:
       break;
   }
@@ -689,10 +700,83 @@ async function openFile(path, row) {
   }
 }
 
+// ── capabilities (.agents/skills + .agents/mcp.json) ──────────────────────
+function renderCapabilities() {
+  const d = S.capabilities;
+  const pane = $('#pane-agents');
+  if (!d || !pane) return;
+  const skills = d.skills || [];
+  const servers = d.mcp_servers || [];
+  const errors = d.errors || [];
+  const badge = $('#badge-agents');
+  if (badge) badge.textContent = skills.length + servers.filter((s) => !s.disabled).length;
+
+  const roots = (d.roots || []).map((r) => `
+    <div class="cap-root">
+      <span class="cap-tag">${esc(r.kind)}</span>
+      <code>${esc(r.path)}</code>
+      <span class="cap-flags">skills ${r.skills ? '✓' : '—'} · mcp.json ${r.mcp ? '✓' : '—'}</span>
+    </div>`).join('');
+  const skillCards = skills.length ? skills.map((s) => `
+    <div class="cap-card">
+      <div class="cap-head"><strong>${esc(s.name)}</strong><span class="cap-tag">${esc(s.source)}</span></div>
+      <div class="cap-desc">${esc(s.description || '')}</div>
+      <code>${esc(s.path)}</code>
+    </div>`).join('') : '<div class="pane-empty">未发现技能（skills/&lt;name&gt;/SKILL.md）</div>';
+  const serverCards = servers.length ? servers.map((s) => `
+    <div class="cap-card">
+      <div class="cap-head">
+        <strong>${esc(s.name)}</strong>
+        <span class="cap-tag">${esc(s.transport)} · ${esc(s.source)}</span>
+        ${s.disabled ? '<span class="cap-off">已禁用</span>' : ''}
+      </div>
+      <div class="cap-desc">${esc(s.status || '待首次提问连接')}${s.error ? ` · ${esc(s.error)}` : ''}</div>
+    </div>`).join('') : '<div class="pane-empty">未配置 MCP server</div>';
+  const errorBlock = errors.length
+    ? `<div class="cap-errors">${errors.map((e) => `<div>· ${esc(e)}</div>`).join('')}</div>` : '';
+
+  pane.innerHTML = `
+    <div class="cap-bar">
+      <div class="pane-title">能力来源 · ${esc(d.workspace || '')}</div>
+      <button id="btn-reload-agents" class="btn ghost small">⟳ 重新加载</button>
+    </div>
+    <div class="cap-roots">${roots}</div>
+    ${errorBlock}
+    <div class="pane-title">技能 · ${skills.length}</div>${skillCards}
+    <div class="pane-title">MCP 服务 · ${servers.length}</div>${serverCards}
+    <div class="cap-foot">技能由 <code>load_skill</code> 按需读取；MCP 工具名带 <code>mcp_</code> 前缀，调用前会弹出审批卡片。</div>`;
+  const btn = $('#btn-reload-agents');
+  if (btn) btn.onclick = reloadCapabilities;
+}
+
+async function loadCapabilities() {
+  try {
+    S.capabilities = await api('/api/agents');
+    renderCapabilities();
+  } catch (err) {
+    const pane = $('#pane-agents');
+    if (pane) pane.innerHTML = `<div class="pane-empty">读取能力列表失败：${esc(err.message)}</div>`;
+  }
+}
+
+async function reloadCapabilities() {
+  const btn = $('#btn-reload-agents');
+  if (btn) { btn.disabled = true; btn.textContent = '重载中…'; }
+  try {
+    await api('/api/agents', { method: 'POST', body: '{}' });
+    appendNote('已清除 Agent 缓存，下一次提问会重新扫描 .agents 并连接 MCP 服务');
+    await loadCapabilities();
+  } catch (err) {
+    appendNote(`重新加载失败：${err.message}`, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = '⟳ 重新加载'; }
+  }
+}
+
 function switchTab(tab) {
   S.tab = tab;
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $$('.pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${tab}`));
+  if (tab === 'agents') loadCapabilities();
 }
 
 // ── actions ────────────────────────────────────────────────────────────────
@@ -846,6 +930,7 @@ async function saveSettings() {
     await loadConfig();
     await loadSessions();
     await loadTree();
+    await loadCapabilities();
     appendNote('配置已保存，下一次提问起生效');
   } catch (err) {
     $('#cfg-status').textContent = `保存失败：${err.message}`;
@@ -905,6 +990,7 @@ async function init() {
     if (!S.sessions.length) await createSession();
     selectSession(S.sessions[0].id);
     await loadTree();
+    await loadCapabilities();
   } catch (err) {
     $('#composer-hint').textContent = `初始化失败：${err.message}`;
     console.error(err);

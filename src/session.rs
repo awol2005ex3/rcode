@@ -136,7 +136,25 @@ impl Session {
             self.script.set_responses(demo_steps(&text));
         }
 
+        // Agent construction may include MCP handshakes (up to a minute);
+        // give the UI feedback before that wait instead of looking hung.
+        self.bus.emit(
+            "status",
+            json!({ "state": "running", "text": "准备 Agent 与工具中…" }),
+        );
         let agent = self.get_agent().await?;
+        // The lock is released during capability loading, so cancel() can land
+        // before the Agent is cached. Abort and reset instead of starting a
+        // prompt the user already interrupted.
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            agent.abort();
+            if !self.bus.is_deleted() {
+                let messages = agent.state().messages;
+                self.store.save_messages(&self.meta.id, &messages)?;
+                self.bus.emit("status", json!({ "state": "idle", "text": "已中断" }));
+            }
+            return Ok(());
+        }
         let mut rx = agent.subscribe(); // must subscribe BEFORE prompt()
         self.bus.emit(
             "user_message",
@@ -248,11 +266,17 @@ impl Session {
     }
 
     async fn get_agent(&self) -> Result<Arc<Agent>> {
-        let mut guard = self.agent.lock().await;
-        if let Some(agent) = guard.as_ref() {
+        if let Some(agent) = self.agent.lock().await.as_ref() {
             return Ok(agent.clone());
         }
+        // Agent construction now includes MCP handshakes that can take up to a
+        // minute. Never hold the cache lock across that await: cancel() and
+        // invalidate() must stay responsive while capabilities connect.
         let agent = self.build_agent().await?;
+        let mut guard = self.agent.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
         *guard = Some(agent.clone());
         Ok(agent)
     }
@@ -303,7 +327,17 @@ impl Session {
             workspace,
             auto_approve: self.auto_approve.clone(),
         };
-        let tools = build_tools(&runtime);
+        // `.agents` is re-scanned on every Agent build. MCP handshakes are
+        // time-boxed so a dead server can never stall the first prompt.
+        let caps = crate::capabilities::load(
+            &runtime.workspace,
+            &runtime,
+            Duration::from_secs(cfg.connect_timeout_secs.max(60)),
+        )
+        .await;
+        let mut tools = build_tools(&runtime);
+        tools.extend(caps.extra_tools);
+        self.bus.emit("agents_loaded", caps.event);
         let messages = self
             .store
             .read_messages(&self.meta.id)
@@ -311,7 +345,12 @@ impl Session {
 
         let agent = AgentBuilder::new()
             .model(model)
-            .system_prompt(format!("{}\n{}", cfg.system_prompt, shell_kind().hint()))
+            .system_prompt(format!(
+                "{}\n{}\n{}",
+                cfg.system_prompt,
+                shell_kind().hint(),
+                caps.system_prompt
+            ))
             .tools(tools)
             .messages(messages)
             .stream_fn(make_stream_fn(

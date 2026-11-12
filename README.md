@@ -16,6 +16,8 @@
 | 权限确认与取消 | 敏感工具执行前在 Web 上询问批准；随时中断，中断会 `abort()` 并拒绝所有待审批调用 |
 | 真实模型 / 离线演示 | `faux` 脚本化 provider 无需密钥即可跑通全流程；`openai` 兼容协议可接任意 OpenAI 兼容服务 |
 | 多模型 / 多工作区 | 模型和工作区都可在设置里配置多条并随时切换；会话按工作区分组展示 |
+| 技能（Skills） | 发现 `<工作区>/.agents/skills` 与 `<用户目录>/.agents/skills` 下的 `SKILL.md`；系统提示词只放名称与描述清单，模型用只读 `load_skill` 工具按需取回正文 |
+| MCP 工具 | 读取两处 `.agents/mcp.json`，连接 stdio / Streamable HTTP server，把 `tools/list` 的每个工具映射成带 `mcp_` 前缀、走审批门的 Agent 工具 |
 
 界面是深色 IDE 风格单页应用：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件」三个标签页，另有设置面板。
 
@@ -24,6 +26,7 @@
 - **内核**：`rpi-ai` 0.22.1（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 0.22.1（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 0.22.1（read / write / edit / grep / find / ls / bash / powershell 及执行环境）。
 - **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树。
 - **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。
+- **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
 > 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only `events` 表 + `messages` 表持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
 
@@ -110,6 +113,60 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 **只在首个模型事件之前失败才重试**：若已经向前端推过任意内容，重试会产生半截重复文本，此时直接停止。这是「首次连接」策略，不是整轮任务的总时长限制；慢推理模型请调大 `connect_timeout_secs`。服务端不解析 `Retry-After`，一律用固定间隔。
 
+## 技能与 MCP（`.agents` 目录）
+
+除 SQLite 里的模型/工作区配置外，Agent 还能从磁盘上的 `.agents` 目录获得两类**数据驱动的能力**。它们不是插件：不注册代码扩展点、不动态加载库，只是「系统提示词片段 + 工具」，且只在 `AgentBuilder` 构建时注入。
+
+扫描两个根目录，**工作区覆盖同名用户级配置**：
+
+| 来源 | 技能 | MCP 配置 |
+| --- | --- | --- |
+| `<操作系统用户目录>/.agents/` | `skills/<name>/SKILL.md`（也接受 `skills/<name>.md`） | `mcp.json` |
+| `<工作区>/.agents/` | 同上 | 同上 |
+
+`.agents/mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍全部在 SQLite、不写回该文件；`GET /api/settings` 也不返回它的内容。
+
+### 技能
+
+每个技能是一个目录，主文件 `SKILL.md` 用 YAML frontmatter 提供 `name` / `description`（支持 `>` / `|` 折叠多行），正文是模型要遵循的完整指令：
+
+```markdown
+---
+name: ponytail
+description: >
+  Lazy senior dev mode: the smallest change that fully solves the task.
+---
+（正文：具体指令）
+```
+
+系统提示词只注入 `name` + `description` 清单（最多 80 条、每条描述截断 220 字），正文留在磁盘上。模型判断任务匹配后调用只读工具 `load_skill {"name":"ponytail"}` 取回正文和技能目录内文件清单，再用 `load_skill {"name":"...","file":"..."}` 读取附带参考文件（`file` 走路径安全检查，拒绝绝对路径与 `..`）。技能无副作用，不需要审批。
+
+### MCP
+
+配置沿用 `{"mcpServers": {...}}` 结构（也接受顶层直接是 server map）：
+
+```json
+{
+  "mcpServers": {
+    "context7": { "command": "npx", "args": ["-y", "@upstash/context7-mcp@latest"], "env": {}, "disabled": false },
+    "host-server": { "url": "http://127.0.0.1:8765/mcp", "headers": { "Authorization": "Bearer ..." }, "disabled": true }
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `command` / `args` / `env` | stdio server：以工作区为 cwd 启动子进程，stdin/stdout 走换行分隔的 JSON-RPC；Windows 上对 `npx` 等 `.cmd` shim 自动改走 `cmd.exe /C` |
+| `url` / `headers` | Streamable HTTP：POST JSON-RPC，`Accept: application/json, text/event-stream`，自动回传 `Mcp-Session-Id` |
+| `disabled` | `true` 跳过连接 |
+| `type: "sse"` | **不支持**（旧版双通道 SSE），记入错误并跳过 |
+
+连接发生在**会话首次提问（或重载后的下一次提问）**：`initialize` → `notifications/initialized` → `tools/list`，各 server 并行、单独超时；某个 server 挂掉只记错误，不阻断 Agent 构建。每个 MCP tool 变成一个名为 `mcp_<server>_<tool>` 的 Agent 工具（只留 `[A-Za-z0-9_-]`、≤64 字符、去重），`tools/call` 的 `content` 转成文本返回；`isError` 也以文本返回而不是抛错，避免触发错误重试风暴。MCP 工具**一律经过审批门**（除非开启自动批准），因为可能操作外部系统。
+
+MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate()` / 会话删除 / 服务退出时结束。`GET /api/agents` 只做静态发现（不启动任何进程），右侧「能力」面板展示来源、技能清单、server 状态与错误；改动 `.agents` 后点「重新加载」清除所有 Agent 缓存，下一次提问重新扫描，无需重启服务。`env` / `headers` 中的密钥不回显到浏览器或事件流。
+
+> MCP server 以宿主用户权限运行、没有沙箱，只连接可信来源。stdio 首轮握手最多等 `max(connect_timeout_secs, 60)` 秒，`tools/call` 单次 120 秒。每个会话各自建立连接。
+
 ## 数据与存储
 
 ```
@@ -133,6 +190,8 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 | PUT | `/api/config` | 兼容接口，只写杂项 KV：`system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` |
 | GET | `/api/settings` | 全部模型 / 工作区 / 杂项配置（API Key 脱敏） |
 | PUT | `/api/settings` | 整体替换模型与工作区列表 + 杂项配置；同步重建工作区连接与会话内存 |
+| GET | `/api/agents` | 静态发现：两个 `.agents` 根目录、技能清单、MCP server 配置（脱敏）与解析错误；**不启动** MCP 进程 |
+| POST | `/api/agents/reload` | 使所有会话的缓存 Agent 失效，下一次提问重新扫描 `.agents` 并连接 MCP |
 | POST | `/api/workspaces/{id}/activate` | 切换当前工作区 |
 | GET | `/api/sessions` | 按工作区分组的会话列表 `{ groups, active_workspace_id }` |
 | POST | `/api/sessions` | 在**当前工作区**新建会话，body 可选 `{"title":"..."}` |
@@ -169,6 +228,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 | `agent_end` | AgentEvent | `message_count` |
 | `error` | session / AgentEvent | `message` |
 | `cancelled` | session | `text` |
+| `agents_loaded` | capabilities（Agent 构建时） | `skills`, `mcp_tools`, `mcp_servers`（含连接状态/错误）, `errors` |
 
 新增事件的完整改动清单见 [AGENTS.md](AGENTS.md)。
 
@@ -190,6 +250,8 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - 会话恢复靠 `messages` 表；跨版本升级若 `AgentMessage` 结构变化，旧行可能被安全忽略（反序列化失败会退化为空上下文）。
 - 设置面板是「整份列表提交」，多标签页同时保存会互相覆盖；改工作区路径后旧会话仍绑定创建时的路径。
 - 旧的 `config.json` / `sessions/` 数据不自动迁移，首次建库从空开始。
+- MCP 只接 stdio 与 Streamable HTTP 的 `tools/list` / `tools/call`；不支持旧版 HTTP+SSE，也未实现 resources / prompts / sampling。
+- `.agents` 能力按会话缓存：每个会话各自与 MCP server 握手，多个会话会各自启动 stdio 子进程；改动配置后需在「能力」面板重新加载。
 
 ## 目录
 
@@ -203,6 +265,9 @@ src/
   session.rs    Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复
   tools.rs      GuardedTool、平台命令工具、审批门、diff 快照
   workspace.rs  路径安全、文件树、文件预览、diff 生成
+  skills.rs     .agents/skills 发现、frontmatter 解析、load_skill 工具
+  mcp.rs        .agents/mcp.json 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配
+  capabilities.rs  统筹装配（提示词片段 + 额外工具 + 静态报告）
   faux.rs       离线演示脚本
 web/
   index.html / app.js / style.css

@@ -84,10 +84,12 @@
         <button class="tab active" data-tab="timeline">时间线 <span id="badge-tools" class="badge">0</span></button>
         <button class="tab" data-tab="changes">变更 <span id="badge-diffs" class="badge">0</span></button>
         <button class="tab" data-tab="files">文件</button>
+        <button class="tab" data-tab="agents">能力 <span id="badge-agents" class="badge">0</span></button>
       </div>
       <div id="pane-timeline" class="pane active"></div>
       <div id="pane-changes" class="pane"></div>
       <div id="pane-files" class="pane"></div>
+      <div id="pane-agents" class="pane"></div>
     </aside>
   </div>
 
@@ -151,6 +153,7 @@
           <strong>存储位置</strong>
           <p>全局配置：<code>&lt;用户目录&gt;/.rcode/config.sqlite</code>（<code>models</code> / <code>workspaces</code> / <code>config</code> 表）；会话与事件流：<code>&lt;工作区&gt;/.rcode/workspace.sqlite</code>（<code>session</code> / <code>events</code> / <code>messages</code> 表）。</p>
           <p>环境变量：<code>RCODE_ADDR</code>、<code>RCODE_WORKSPACE</code>、<code>RCODE_SHELL</code>；<code>OPENAI_*</code> 只在首次创建配置库时作为初始数据。</p>
+          <p>技能与 MCP：读取工作区与用户目录下的 <code>.agents/skills</code>、<code>.agents/mcp.json</code>，工作区同名项覆盖用户级。改动后在右侧「能力」面板点「重新加载」，下一次提问生效；技能与 MCP 配置均不入库。</p>
         </div>
       </div>
       <div class="modal-foot">

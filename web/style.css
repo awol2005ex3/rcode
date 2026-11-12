@@ -220,7 +220,7 @@ button { cursor: pointer; }
 /* ── inspector ───────────────────────────────────────────── */
 .inspector { background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
 .tabs { height: 44px; flex: 0 0 auto; display: flex; border-bottom: 1px solid var(--border-soft); padding: 0 8px; gap: 2px; }
-.tab { flex: 1; border: 0; background: transparent; color: var(--dim); font-size: 11.5px; position: relative; padding: 0 4px; }
+.tab { flex: 1; border: 0; background: transparent; color: var(--dim); font-size: 11px; position: relative; padding: 0 2px; white-space: nowrap; }
 .tab.active { color: var(--text); }
 .tab.active::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 2px; background: var(--accent); border-radius: 2px; }
 .badge { display: inline-block; font: 10px var(--mono); color: var(--dim); background: var(--panel-3); border-radius: 8px; padding: 0 5px; margin-left: 3px; }
@@ -228,6 +228,24 @@ button { cursor: pointer; }
 .pane.active { display: block; }
 .pane-title { font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: 1px; padding: 2px 4px 10px; }
 .pane-empty { color: var(--dim); font-size: 12px; text-align: center; padding: 38px 12px; line-height: 1.8; }
+
+/* ── capabilities pane (.agents/skills + mcp.json) ─────────── */
+.cap-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.cap-bar .pane-title { min-width: 0; flex: 1; word-break: break-all; }
+.cap-bar .btn { flex: 0 0 auto; }
+.cap-roots { margin-bottom: 12px; }
+.cap-root { display: flex; flex-direction: column; gap: 3px; padding: 7px 9px; margin-bottom: 5px; background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: 7px; }
+.cap-root code, .cap-card code { font: 10.5px var(--mono); color: var(--dim); word-break: break-all; }
+.cap-tag { font: 9.5px var(--mono); color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 1px 5px; align-self: flex-start; text-transform: uppercase; }
+.cap-flags { font-size: 10.5px; color: var(--dim); }
+.cap-card { border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); padding: 8px 10px; margin-bottom: 7px; }
+.cap-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.cap-head strong { font: 11.5px var(--mono); color: var(--text); }
+.cap-off { font-size: 10px; color: var(--amber); background: var(--amber-soft); padding: 1px 5px; border-radius: 4px; }
+.cap-desc { font-size: 11.5px; color: var(--muted); margin: 5px 0; line-height: 1.55; word-break: break-word; }
+.cap-errors { border: 1px solid rgba(227,179,65,.35); background: var(--amber-soft); color: var(--amber); border-radius: 7px; padding: 7px 10px; font-size: 11px; margin-bottom: 12px; word-break: break-word; }
+.cap-foot { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-soft); font-size: 11px; color: var(--dim); line-height: 1.7; }
+.cap-foot code { font: 10.5px var(--mono); color: #c8b6ff; }
 
 .tl-item { display: flex; gap: 9px; align-items: flex-start; padding: 8px 8px; border-radius: 7px; cursor: pointer; border: 1px solid transparent; }
 .tl-item:hover { background: var(--panel-2); border-color: var(--border-soft); }

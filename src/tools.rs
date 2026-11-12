@@ -210,13 +210,23 @@ pub fn build_tools(runtime: &ToolRuntime) -> Vec<Arc<dyn AgentTool>> {
     push_shell_tool(&mut raw, &ctx, &runtime.workspace);
 
     raw.into_iter()
-        .map(|inner| {
-            Arc::new(GuardedTool {
-                inner,
-                runtime: runtime.clone(),
-            }) as Arc<dyn AgentTool>
-        })
+        .map(|inner| wrap_tool(inner, runtime, false))
         .collect()
+}
+
+/// Wrap any tool with the approval gate, cancellation-aware diffing and
+/// partial-output forwarding. `force_approval` is used for external MCP tools,
+/// whose names cannot be enumerated in `needs_approval`.
+pub fn wrap_tool(
+    inner: Arc<dyn AgentTool>,
+    runtime: &ToolRuntime,
+    force_approval: bool,
+) -> Arc<dyn AgentTool> {
+    Arc::new(GuardedTool {
+        inner,
+        runtime: runtime.clone(),
+        force_approval,
+    }) as Arc<dyn AgentTool>
 }
 
 /// Minimal CMD fallback for Windows releases without PowerShell.
@@ -321,6 +331,8 @@ impl AgentTool for CmdTool {
 pub struct GuardedTool {
     inner: Arc<dyn AgentTool>,
     runtime: ToolRuntime,
+    /// External tools (MCP) always require human confirmation by default.
+    force_approval: bool,
 }
 
 impl GuardedTool {
@@ -363,7 +375,14 @@ impl AgentTool for GuardedTool {
         let name = self.inner.schema().name.clone();
 
         // ---- approval gate ----
-        if needs_approval(&name) && !self.runtime.auto_approve.load(Ordering::Relaxed) {
+        if (needs_approval(&name) || self.force_approval)
+            && !self.runtime.auto_approve.load(Ordering::Relaxed)
+        {
+            let reason = if self.force_approval {
+                format!("调用外部 MCP 工具 {name}")
+            } else {
+                approval_reason(&name).to_string()
+            };
             let request_id = format!("ap-{}", Uuid::new_v4().simple());
             self.runtime.bus.emit(
                 "approval_request",
@@ -371,7 +390,7 @@ impl AgentTool for GuardedTool {
                     "request_id": request_id,
                     "tool_call_id": tool_call_id,
                     "tool_name": name,
-                    "reason": approval_reason(&name),
+                    "reason": reason,
                     "args": params,
                 }),
             );

@@ -79,6 +79,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/style.css", get(app_css))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/agents", get(get_agents).post(reload_agents))
         .route(
             "/api/workspaces/{id}/activate",
             axum::routing::post(activate_workspace),
@@ -334,6 +335,28 @@ async fn put_settings(
 
     refresh_config(&state).await?;
     Ok(Json(state.global.settings_view()?))
+}
+
+// ---------------------------------------------------------------------------
+// agent capabilities: .agents/skills + .agents/mcp.json
+// ---------------------------------------------------------------------------
+
+/// Read-only discovery report. Deliberately does NOT connect to MCP servers:
+/// the panel must stay fast and must never spawn user-configured processes
+/// just because someone opened a tab.
+async fn get_agents(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::capabilities::report(&workspace)))
+}
+
+/// Drop every cached Agent. The next prompt re-scans `.agents`, rebuilds the
+/// tool set and reconnects MCP servers — no service restart required.
+async fn reload_agents(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        session.invalidate().await;
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn activate_workspace(

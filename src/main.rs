@@ -5,10 +5,13 @@
 //! (session / events / messages). No plugin system is involved.
 
 mod api;
+mod capabilities;
 mod events;
 mod faux;
+mod mcp;
 mod protocol;
 mod session;
+mod skills;
 mod store;
 mod tools;
 mod workspace;
