@@ -20,8 +20,10 @@ use uuid::Uuid;
 
 use crate::events::EventBus;
 use crate::protocol::{
-    ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, PathQuery, PromptRequest,
-    RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery, WireEvent, now_ms,
+    ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, PathQuery, PromptRequest,
+    RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery, WireEvent,
+    clamp_timeout_secs, now_ms,
 };
 use crate::session::{Session, SharedConfig, SharedFlag};
 use crate::store::{GlobalDb, WorkspaceDb};
@@ -154,6 +156,18 @@ async fn put_config(
     if let Some(value) = patch.auto_approve {
         state.global.set_config("auto_approve", &value.to_string())?;
     }
+    if let Some(secs) = patch.connect_timeout_secs {
+        state.global.set_config(
+            "connect_timeout_secs",
+            &clamp_timeout_secs(secs, DEFAULT_CONNECT_TIMEOUT_SECS).to_string(),
+        )?;
+    }
+    if let Some(secs) = patch.stream_idle_timeout_secs {
+        state.global.set_config(
+            "stream_idle_timeout_secs",
+            &clamp_timeout_secs(secs, DEFAULT_STREAM_IDLE_TIMEOUT_SECS).to_string(),
+        )?;
+    }
     refresh_config(&state).await?;
     let cfg = state.global.effective_config()?;
     Ok(Json(ConfigView::from_config(&cfg, &state.addr)))
@@ -193,6 +207,18 @@ async fn put_settings(
     }
     if let Some(value) = patch.auto_approve {
         kv.insert("auto_approve".to_string(), value.to_string());
+    }
+    if let Some(secs) = patch.connect_timeout_secs {
+        kv.insert(
+            "connect_timeout_secs".to_string(),
+            clamp_timeout_secs(secs, DEFAULT_CONNECT_TIMEOUT_SECS).to_string(),
+        );
+    }
+    if let Some(secs) = patch.stream_idle_timeout_secs {
+        kv.insert(
+            "stream_idle_timeout_secs".to_string(),
+            clamp_timeout_secs(secs, DEFAULT_STREAM_IDLE_TIMEOUT_SECS).to_string(),
+        );
     }
     state
         .global

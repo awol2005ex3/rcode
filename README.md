@@ -47,7 +47,7 @@ cargo run
 | --- | --- | --- |
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`system_prompt`、`auto_approve` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`system_prompt`、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs` |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
@@ -79,6 +79,23 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 > 工具以宿主用户权限在工作区运行，**没有沙箱隔离**。不要把它直接暴露到公网或不可信输入。
 
+### 模型连接超时与失败处理
+
+「设置 → 其他配置」里有两个可调秒数（存 `config` 表，范围 1–1800，0/非法值回退默认）：
+
+| 配置键 | 默认 | 含义 |
+| --- | --- | --- |
+| `connect_timeout_secs` | 30 | 从发出请求到**第一个模型事件**的最大等待。超时立即中断运行、推 `error` 事件并把状态复位为 idle，界面恢复可操作 |
+| `stream_idle_timeout_secs` | 90 | 流式过程中两个事件之间的最大静默，防止网关接受连接后一直不吐数据 |
+
+三层防护，任何一层超时都会报错而不是无限等待：
+
+1. `reqwest::Client::connect_timeout(connect_timeout_secs)`：限制 TCP/TLS 握手；
+2. `make_stream_fn` 把 rpi-ai 的 `SimpleStreamOptions.stream_idle_timeout` 从库默认 300s 改成本配置值，并设 `max_retries = 0`；`opts.signal` 是 rpi-agent 的 abort token，中断会取消在途 HTTP 请求；
+3. `Session::do_run` 的 watchdog：从 prompt 起限时等待首个真实模型事件（排除 `TurnStart` 与 user 消息），超时 `agent.abort()` + `approvals.reject_all()` + 推 `error`/`status idle` + 抑制尾部事件。收到 `RetryScheduled` 会重置计时窗口。
+
+等待期间状态显示为「连接模型中（Ns 超时）」，收到首个模型事件后变为「Agent 运行中」。工具审批等待不受 watchdog 影响（那时模型已经响应）。这是**首次连接**的超时，不是整轮任务的总时长限制；慢推理模型请调大 `connect_timeout_secs`。
+
 ## 数据与存储
 
 ```
@@ -99,7 +116,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 | --- | --- | --- |
 | GET | `/`、`/app.js`、`/style.css` | 编译进二进制的静态资源 |
 | GET | `/api/config` | 当前生效配置（脱敏投影，供顶栏显示） |
-| PUT | `/api/config` | 兼容接口，只写 `system_prompt` / `auto_approve` |
+| PUT | `/api/config` | 兼容接口，只写杂项 KV：`system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` |
 | GET | `/api/settings` | 全部模型 / 工作区 / 杂项配置（API Key 脱敏） |
 | PUT | `/api/settings` | 整体替换模型与工作区列表 + 杂项配置；同步重建工作区连接与会话内存 |
 | POST | `/api/workspaces/{id}/activate` | 切换当前工作区 |
@@ -168,7 +185,7 @@ src/
   protocol.rs   WireEvent / 配置 / 请求响应结构体
   store.rs      两个 SQLite 库：全局配置（models/workspaces/config）与工作区数据（session/events/messages）
   events.rs     EventBus、ApprovalBroker、ToolTimings
-  session.rs    Agent 构建、事件映射、取消、上下文恢复
+  session.rs    Agent 构建、连接超时 watchdog、事件映射、取消、上下文恢复
   tools.rs      GuardedTool、平台命令工具、审批门、diff 快照
   workspace.rs  路径安全、文件树、文件预览、diff 生成
   faux.rs       离线演示脚本

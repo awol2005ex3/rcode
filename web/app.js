@@ -807,6 +807,8 @@ async function openSettings() {
     S.settings = await api('/api/settings');
     $('#cfg-prompt').value = S.settings.system_prompt || '';
     $('#cfg-auto').checked = !!S.settings.auto_approve;
+    $('#cfg-connect-timeout').value = S.settings.connect_timeout_secs ?? 30;
+    $('#cfg-idle-timeout').value = S.settings.stream_idle_timeout_secs ?? 90;
     renderSettingsList();
     $('#cfg-status').textContent =
       `${S.settings.models.length} 个模型 · ${S.settings.workspaces.length} 个工作区`;
@@ -831,6 +833,8 @@ async function saveSettings() {
     active_workspace_id: S.settings.active_workspace_id,
     system_prompt: $('#cfg-prompt').value,
     auto_approve: $('#cfg-auto').checked,
+    connect_timeout_secs: Number($('#cfg-connect-timeout').value) || 30,
+    stream_idle_timeout_secs: Number($('#cfg-idle-timeout').value) || 90,
   };
   try {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });

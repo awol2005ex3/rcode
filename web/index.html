@@ -122,6 +122,16 @@
             <span>系统提示词</span>
             <textarea id="cfg-prompt" rows="3"></textarea>
           </label>
+          <div class="field-row">
+            <label class="field">
+              <span>首次连接超时（秒）<em>发请求到首个模型事件，超时报错并停止</em></span>
+              <input id="cfg-connect-timeout" type="number" min="1" max="1800" step="1" />
+            </label>
+            <label class="field">
+              <span>流式静默超时（秒）<em>两个事件之间最长无响应，超时报错并停止</em></span>
+              <input id="cfg-idle-timeout" type="number" min="1" max="1800" step="1" />
+            </label>
+          </div>
           <label class="switch-row">
             <input id="cfg-auto" type="checkbox" />
             <span><strong>自动批准工具调用</strong><em>关闭时，写文件与执行命令会先弹出确认卡片</em></span>

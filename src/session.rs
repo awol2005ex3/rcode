@@ -135,20 +135,55 @@ impl Session {
             "user_message",
             json!({ "text": text, "provider": cfg.provider, "model": if cfg.provider == "faux" { "faux-script" } else { &cfg.model_id } }),
         );
-        self.bus.emit("status", json!({ "state": "running", "text": "Agent 运行中" }));
+        let connect_secs = cfg.connect_timeout_secs;
+        let connect_timeout = Duration::from_secs(connect_secs);
+        self.bus.emit("status", json!({
+            "state": "running",
+            "text": format!("连接模型中（{connect_secs}s 超时）")
+        }));
 
         let runner = agent.clone();
         let prompt_text = text.clone();
         let mut handle = Box::pin(tokio::spawn(async move { runner.prompt(prompt_text).await }));
         let mut prompt_finished = false;
 
+        // A dead endpoint (unreachable host, wrong base URL, hung gateway)
+        // must never leave the UI spinning. This watchdog is armed at the
+        // start of the run and disarmed by the first real model event. Tool
+        // approvals are safe: by then the model has already responded.
+        let mut deadline = tokio::time::Instant::now() + connect_timeout;
+        let mut model_responded = false;
+        let mut announced = false;
+
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline), if !model_responded => {
+                    self.cancel_requested.store(true, Ordering::SeqCst);
+                    agent.abort();
+                    self.approvals.reject_all();
+                    self.bus.emit("error", json!({
+                        "message": format!(
+                            "连接模型超时（{connect_secs}s 内无任何响应），已停止本次运行。请检查 Base URL / 模型 ID / API Key / 网络，或在设置中调大「首次连接超时」。"
+                        )
+                    }));
+                    self.bus.emit("status", json!({ "state": "idle", "text": "连接超时，已停止" }));
+                    break;
+                }
                 received = rx.recv() => {
                     match received {
                         Ok(ev) => {
                             let terminal = ev.is_terminal();
+                            if matches!(&ev, AgentEvent::RetryScheduled { .. }) {
+                                // A retry is a fresh request: give it a full window.
+                                deadline = tokio::time::Instant::now() + connect_timeout;
+                            } else if !model_responded && counts_as_model_response(&ev) {
+                                model_responded = true;
+                            }
                             if !self.cancel_requested.load(Ordering::SeqCst) {
+                                if model_responded && !announced {
+                                    announced = true;
+                                    self.bus.emit("status", json!({ "state": "running", "text": "Agent 运行中" }));
+                                }
                                 map_agent_event(&self.bus, &self.timings, ev);
                             }
                             if terminal { break; }
@@ -223,6 +258,13 @@ impl Session {
             );
             model.context_window = 128_000;
             model.max_tokens = 8192;
+            // reqwest's per-request `timeout` covers the whole streamed body,
+            // so it cannot be shortened without truncating long replies.
+            // `connect_timeout` bounds the TCP/TLS handshake instead; the
+            // session watchdog bounds the wait for the first model event.
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs))
+                .build()?;
             let provider = OpenAiCompletionsProvider::with_models(
                 "openai-compatible",
                 if cfg.api_key.is_empty() {
@@ -230,7 +272,7 @@ impl Session {
                 } else {
                     Some(cfg.api_key.clone())
                 },
-                reqwest::Client::new(),
+                client,
                 vec![model.clone()],
             );
             (Arc::new(provider) as Arc<dyn Provider>, model)
@@ -253,7 +295,10 @@ impl Session {
             .system_prompt(format!("{}\n{}", cfg.system_prompt, shell_kind().hint()))
             .tools(tools)
             .messages(messages)
-            .stream_fn(make_stream_fn(provider))
+            .stream_fn(make_stream_fn(
+                provider,
+                Duration::from_secs(cfg.stream_idle_timeout_secs),
+            ))
             .session_id(self.meta.id.clone())
             .build()
             .map_err(|e| anyhow!("build rpi agent failed: {e:?}"))?;
@@ -264,14 +309,22 @@ impl Session {
 /// Bridge rpi-ai's async `Provider::stream_simple` to rpi-agent's synchronous
 /// `StreamFn` contract: return a fresh consumer immediately and forward events
 /// from a spawned task.
-fn make_stream_fn(provider: Arc<dyn Provider>) -> StreamFn {
+///
+/// `rpi-agent` leaves `SimpleStreamOptions` at the library defaults (600s
+/// request / 300s idle). Override the idle watchdog here so a gateway that
+/// accepts the connection but never streams a byte terminates with a provider
+/// `Error` event instead of hanging. `opts.signal` is the agent's abort token,
+/// so `Session`'s connect watchdog also cancels the in-flight HTTP request.
+fn make_stream_fn(provider: Arc<dyn Provider>, stream_idle_timeout: Duration) -> StreamFn {
     stream_fn(
         move |model: &Model, ctx: &AiContext, opts: &SimpleStreamOptions| {
             let (mut producer, stream) = create_assistant_message_event_stream();
             let provider = provider.clone();
             let model = model.clone();
             let ctx = ctx.clone();
-            let opts = opts.clone();
+            let mut opts = opts.clone();
+            opts.stream_idle_timeout = Some(stream_idle_timeout);
+            opts.max_retries = Some(0);
             tokio::spawn(async move {
                 let mut source = provider.stream_simple(&model, &ctx, &opts).await;
                 while let Some(event) = source.next().await {
@@ -283,6 +336,20 @@ fn make_stream_fn(provider: Arc<dyn Provider>) -> StreamFn {
             stream
         },
     )
+}
+
+/// Only a real model response disarms the connect watchdog: `TurnStart` and
+/// user `MessageStart` are emitted before the HTTP request completes.
+fn counts_as_model_response(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::MessageStart { message, .. } | AgentEvent::MessageEnd { message, .. } => {
+            !matches!(message, AgentMessage::User(_))
+        }
+        AgentEvent::MessageUpdate { .. }
+        | AgentEvent::ToolExecutionStart { .. }
+        | AgentEvent::AgentEnd { .. } => true,
+        _ => false,
+    }
 }
 
 fn message_kind(message: &AgentMessage) -> &'static str {

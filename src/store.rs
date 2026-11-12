@@ -26,9 +26,19 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::protocol::{
-    AppConfig, DEFAULT_SYSTEM_PROMPT, ModelConfig, ModelView, SessionMeta, WorkspaceConfig,
-    WireEvent, now_ms,
+    AppConfig, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+    DEFAULT_SYSTEM_PROMPT, ModelConfig, ModelView, SessionMeta, WorkspaceConfig, WireEvent,
+    clamp_timeout_secs, now_ms,
 };
+
+/// Read a timeout from the `config` KV table, falling back on a missing or
+/// malformed value and clamping it into a usable range.
+fn timeout_from_kv(kv: &HashMap<String, String>, key: &str, fallback: u64) -> u64 {
+    kv.get(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| clamp_timeout_secs(value, fallback))
+        .unwrap_or(fallback)
+}
 
 pub fn user_config_dir() -> Result<PathBuf> {
     let home = dirs::home_dir().context("cannot resolve the OS user home directory")?;
@@ -167,6 +177,14 @@ impl GlobalDb {
             "INSERT OR IGNORE INTO config (key,value) VALUES ('auto_approve','false')",
             [],
         )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('connect_timeout_secs',?1)",
+            params![DEFAULT_CONNECT_TIMEOUT_SECS.to_string()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('stream_idle_timeout_secs',?1)",
+            params![DEFAULT_STREAM_IDLE_TIMEOUT_SECS.to_string()],
+        )?;
         Ok(())
     }
 
@@ -258,6 +276,16 @@ impl GlobalDb {
             .get("auto_approve")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
+        out.connect_timeout_secs = timeout_from_kv(
+            &kv,
+            "connect_timeout_secs",
+            DEFAULT_CONNECT_TIMEOUT_SECS,
+        );
+        out.stream_idle_timeout_secs = timeout_from_kv(
+            &kv,
+            "stream_idle_timeout_secs",
+            DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+        );
         Ok(out)
     }
 
@@ -296,6 +324,16 @@ impl GlobalDb {
                 .get("auto_approve")
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(false),
+            connect_timeout_secs: timeout_from_kv(
+                &kv,
+                "connect_timeout_secs",
+                DEFAULT_CONNECT_TIMEOUT_SECS,
+            ),
+            stream_idle_timeout_secs: timeout_from_kv(
+                &kv,
+                "stream_idle_timeout_secs",
+                DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+            ),
         })
     }
 

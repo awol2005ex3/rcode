@@ -62,6 +62,11 @@ pub struct AppConfig {
     pub workspace: String,
     pub system_prompt: String,
     pub auto_approve: bool,
+    /// Seconds allowed from sending a request to the first model event.
+    /// Exceeding it aborts the run and surfaces an `error` wire event.
+    pub connect_timeout_secs: u64,
+    /// Maximum silence (seconds) between streamed model events.
+    pub stream_idle_timeout_secs: u64,
 }
 
 impl Default for AppConfig {
@@ -74,7 +79,21 @@ impl Default for AppConfig {
             workspace: String::new(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             auto_approve: false,
+            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            stream_idle_timeout_secs: DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
         }
+    }
+}
+
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
+
+/// Keep user-supplied timeouts inside a usable range; `0` means "use default".
+pub fn clamp_timeout_secs(value: u64, fallback: u64) -> u64 {
+    if value == 0 {
+        fallback
+    } else {
+        value.clamp(1, 1800)
     }
 }
 
@@ -134,6 +153,8 @@ impl ConfigView {
 pub struct ConfigPatch {
     pub system_prompt: Option<String>,
     pub auto_approve: Option<bool>,
+    pub connect_timeout_secs: Option<u64>,
+    pub stream_idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +269,8 @@ pub struct SettingsView {
     pub active_workspace_id: String,
     pub system_prompt: String,
     pub auto_approve: bool,
+    pub connect_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -260,4 +283,6 @@ pub struct SettingsPatch {
     pub active_workspace_id: Option<String>,
     pub system_prompt: Option<String>,
     pub auto_approve: Option<bool>,
+    pub connect_timeout_secs: Option<u64>,
+    pub stream_idle_timeout_secs: Option<u64>,
 }
