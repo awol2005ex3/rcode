@@ -1,0 +1,26 @@
+[package]
+name = "rcode"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# rpi: library-first coding-agent runtime (https://github.com/bigfish1913/pi-rust)
+rpi-ai = { version = "0.22.1", features = ["providers"] }
+rpi-agent = "0.22.1"
+rpi-tools = "0.22.1"
+
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+async-trait = "0.1"
+async-stream = "0.3"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1"
+walkdir = "2"
+similar = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

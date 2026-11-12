@@ -1,0 +1,677 @@
+'use strict';
+
+/* rcode Web client — SSE replay + live rendering over the rpi agent event log */
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+const EVENT_KINDS = [
+  'session_created', 'user_message', 'status', 'agent_start', 'turn_start', 'turn_end',
+  'message_start', 'message_delta', 'thinking_delta', 'message_end',
+  'tool_start', 'tool_update', 'tool_end',
+  'approval_request', 'approval_resolved', 'diff', 'agent_end', 'error', 'cancelled',
+  'replay_end',
+];
+
+const EMPTY_HTML = `
+  <div class="empty-state" id="empty-state">
+    <div class="empty-glyph">&#8984;</div>
+    <h2>把任务交给 Agent</h2>
+    <p>读取文件、修改代码、运行命令，全程可见、可批准、可回放。</p>
+    <div class="suggestions">
+      <button class="suggestion">看看这个仓库的结构</button>
+      <button class="suggestion">帮我检查 Cargo.toml</button>
+      <button class="suggestion">给项目写一份说明</button>
+    </div>
+  </div>`;
+
+const S = {
+  sessions: [], currentId: null, es: null, lastSeq: 0, config: null,
+  busy: false, tab: 'timeline', streaming: null, replaying: true,
+  tools: [], toolIndex: new Map(), approvals: new Map(), diffs: [],
+  domCounter: 0, tree: [], selectedFile: null,
+};
+
+// ── helpers ────────────────────────────────────────────────────────────────
+async function api(path, options = {}) {
+  const opts = { headers: { 'content-type': 'application/json' }, ...options };
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[c]);
+}
+
+function md(source) {
+  const lines = String(source ?? '').split('\n');
+  const out = [];
+  let inCode = false, codeLang = '', codeBuf = [], inList = false;
+  const inline = (text) => esc(text)
+    .replace(/`([^`]+)`/g, '<code class="inline">$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
+  for (const line of lines) {
+    if (line.startsWith('```')) {
+      if (!inCode) { closeList(); inCode = true; codeLang = line.slice(3).trim(); codeBuf = []; }
+      else {
+        inCode = false;
+        out.push(`<pre class="code"><div class="code-lang">${esc(codeLang || 'text')}</div><code>${esc(codeBuf.join('\n'))}</code></pre>`);
+      }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+    const heading = line.match(/^(#{1,3}) (.*)$/);
+    if (heading) { closeList(); out.push(`<h${heading[1].length}>${inline(heading[2])}</h${heading[1].length}>`); continue; }
+    if (/^[-*] /.test(line)) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push(`<li>${inline(line.slice(2))}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(line.trim() === '' ? '' : `<p>${inline(line)}</p>`);
+  }
+  closeList();
+  if (inCode) out.push(`<pre class="code"><div class="code-lang">${esc(codeLang || 'text')}</div><code>${esc(codeBuf.join('\n'))}</code></pre>`);
+  return out.join('\n').replace(/\n{2,}/g, '\n');
+}
+
+function resultText(result) {
+  if (!result) return '';
+  if (typeof result === 'string') return result;
+  if (Array.isArray(result.content)) {
+    return result.content.map((c) => typeof c === 'string' ? c : (c && c.text) || '').join('\n');
+  }
+  return JSON.stringify(result, null, 2);
+}
+
+function argSummary(name, args) {
+  if (!args || typeof args !== 'object') return '';
+  if (args.path) return String(args.path);
+  if (args.command) return String(args.command);
+  if (args.pattern) return String(args.pattern);
+  return JSON.stringify(args).slice(0, 90);
+}
+
+function fmtMs(ms) { return Number(ms) < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`; }
+function fmtTime(ts) {
+  try { return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }); }
+  catch (_) { return ''; }
+}
+function glyph(name) { return (name || '?').charAt(0).toUpperCase(); }
+
+let scrollScheduled = false;
+function scrollToBottom() {
+  if (scrollScheduled) return;
+  scrollScheduled = true;
+  requestAnimationFrame(() => {
+    const t = $('#transcript');
+    t.scrollTop = t.scrollHeight;
+    scrollScheduled = false;
+  });
+}
+
+function transcriptEl() {
+  let inner = $('#transcript-inner');
+  if (!inner) {
+    const empty = $('#empty-state');
+    if (empty) empty.remove();
+    inner = document.createElement('div');
+    inner.className = 'transcript-inner';
+    inner.id = 'transcript-inner';
+    $('#transcript').appendChild(inner);
+  }
+  return inner;
+}
+
+function appendNode(node) { transcriptEl().appendChild(node); scrollToBottom(); return node; }
+
+function appendHtml(html, className = 'msg') {
+  const node = document.createElement('div');
+  node.className = className;
+  node.innerHTML = html;
+  return appendNode(node);
+}
+
+function appendNote(text, kind = '') {
+  appendHtml(`<span>${esc(text)}</span>`, `system-note ${kind}`);
+}
+
+// A streaming message node may have been replaced (session switch / replay),
+// so never assume its markdown child still exists.
+function streamingMd() {
+  if (!S.streaming || !S.streaming.el) return null;
+  return S.streaming.el.querySelector('.md');
+}
+
+function resetTranscript() {
+  $('#transcript').innerHTML = EMPTY_HTML;
+  bindSuggestions();
+}
+
+function bindSuggestions() {
+  $$('.suggestion').forEach((btn) => {
+    btn.onclick = () => { $('#prompt').value = btn.textContent.trim(); sendPrompt(); };
+  });
+}
+
+// ── state / config / sessions ──────────────────────────────────────────────
+function setState(state, text) {
+  const el = $('#run-state');
+  const cls = state === 'running' ? 'running' : state === 'retry' ? 'retry' : 'idle';
+  el.className = `state ${cls}`;
+  el.innerHTML = `<i></i> ${esc(text || (cls === 'idle' ? '空闲' : '运行中'))}`;
+  S.busy = cls !== 'idle';
+  $('#btn-cancel').disabled = !S.busy;
+  $('#btn-send').disabled = S.busy;
+}
+
+async function loadConfig() {
+  S.config = await api('/api/config');
+  const c = S.config;
+  $('#model-chip').textContent = c.provider === 'faux' ? 'faux · 离线演示' : `${c.provider} · ${c.model_id}`;
+  $('#mode-label').textContent = c.provider === 'faux' ? 'faux · 离线演示' : 'openai · 真实模型';
+  $('#mode-dot').className = `dot ${c.provider === 'faux' ? '' : 'live'}`;
+}
+
+async function loadSessions() {
+  const data = await api('/api/sessions');
+  S.sessions = data.sessions || [];
+  renderSessions();
+}
+
+function renderSessions() {
+  const list = $('#session-list');
+  const current = S.sessions.find((s) => s.id === S.currentId);
+  if (current) $('#session-title').textContent = current.title;
+  if (!S.sessions.length) { list.innerHTML = '<div class="pane-empty">暂无会话</div>'; return; }
+  list.innerHTML = S.sessions.map((s) => `
+    <div class="session-item ${s.id === S.currentId ? 'active' : ''}" data-id="${esc(s.id)}">
+      <span class="s-icon">&#9671;</span>
+      <span class="s-title">${esc(s.title)}</span>
+      <span class="s-time">${fmtTime(s.created_at)}</span>
+    </div>`).join('');
+  list.querySelectorAll('.session-item').forEach((el) => {
+    el.onclick = () => selectSession(el.dataset.id);
+  });
+}
+
+async function createSession() {
+  const meta = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ title: '新会话' }) });
+  S.sessions.unshift(meta);
+  renderSessions();
+  return meta;
+}
+
+function selectSession(id) {
+  const meta = S.sessions.find((s) => s.id === id);
+  if (!meta) return;
+  if (S.es) { S.es.close(); S.es = null; }
+  S.currentId = id;
+  S.lastSeq = 0;
+  S.tools = []; S.toolIndex = new Map(); S.approvals = new Map(); S.diffs = [];
+  S.streaming = null; S.domCounter = 0; S.selectedFile = null;
+  S.replaying = true;
+  resetTranscript();
+  $('#session-title').textContent = meta.title;
+  renderSessions();
+  renderTimeline(); renderChanges();
+  setState('idle', '空闲');
+  $('#composer-hint').textContent = '回放事件流中…';
+  connect(id);
+}
+
+function connect(id) {
+  const url = `/api/sessions/${encodeURIComponent(id)}/events?since=${S.lastSeq}`;
+  const es = new EventSource(url);
+  S.es = es;
+  EVENT_KINDS.forEach((kind) => {
+    es.addEventListener(kind, (raw) => {
+      let event;
+      try { event = JSON.parse(raw.data); } catch (_) { return; }
+      try { applyEvent(event); } catch (err) { console.warn('event render failed', kind, err); }
+    });
+  });
+  es.onopen = () => { $('#composer-hint').textContent = 'rpi-agent · 事件流已连接'; };
+  es.onerror = () => { $('#composer-hint').textContent = '连接中断，自动重连中…'; };
+}
+
+// ── event application (also used for replay) ───────────────────────────────
+function applyEvent(event) {
+  if (event.type === 'replay_end') {
+    if (S.replaying) {
+      // An approval left open by a previous process can no longer be answered.
+      for (const [rid, card] of S.approvals) {
+        const actions = card.querySelector('.approval-actions');
+        if (actions) actions.innerHTML = '<span class="hint">审批已失效，请重新发起任务</span>';
+        card.style.opacity = '.72';
+        card.dataset.resolved = '1';
+        S.approvals.delete(rid);
+      }
+    }
+    S.replaying = false;
+    setState(event.payload && event.payload.running ? 'running' : 'idle',
+      event.payload && event.payload.running ? '运行中（已恢复）' : '空闲');
+    $('#composer-hint').textContent = 'rpi-agent · 事件流已连接';
+    return;
+  }
+  if (!event.seq || event.seq <= S.lastSeq) return;
+  S.lastSeq = event.seq;
+  const p = event.payload || {};
+
+  switch (event.type) {
+    case 'session_created':
+      appendNote(`会话已创建 · 工作区 ${p.workspace || ''}`);
+      break;
+    case 'user_message':
+      appendHtml(`<div class="bubble"><span class="who">你</span>${esc(p.text || '')}</div>`, 'msg msg-user');
+      S.streaming = null;
+      break;
+    case 'status':
+      setState(p.state, p.text);
+      break;
+    case 'message_start':
+      if (p.kind === 'assistant') {
+        const node = appendHtml(
+          `<div class="who">rcode</div><div class="md"><span class="caret"></span></div>`,
+          'msg msg-assistant');
+        S.streaming = { el: node, text: '' };
+      }
+      break;
+    case 'message_delta':
+      if (S.streaming) {
+        S.streaming.text += p.delta || '';
+        const target = streamingMd();
+        if (target) target.innerHTML = md(S.streaming.text) + '<span class="caret"></span>';
+        scrollToBottom();
+      }
+      break;
+    case 'message_end':
+      if (p.kind === 'assistant') {
+        if (!S.streaming) {
+          const node = appendHtml(`<div class="who">rcode</div><div class="md"></div>`, 'msg msg-assistant');
+          S.streaming = { el: node, text: '' };
+        }
+        const target = streamingMd();
+        if (target) target.innerHTML = md(p.text || S.streaming.text);
+        S.streaming = null;
+        scrollToBottom();
+      }
+      break;
+    case 'tool_start':
+      startTool(p);
+      break;
+    case 'tool_update': {
+      const item = S.toolIndex.get(p.id);
+      if (item) { item.text = resultText(p.partial); updateToolCard(item); }
+      break;
+    }
+    case 'tool_end': {
+      let item = S.toolIndex.get(p.id);
+      if (!item) item = startTool({ id: p.id, name: p.name, args: {} });
+      item.state = p.is_error ? 'err' : 'ok';
+      item.duration = p.duration_ms || 0;
+      item.text = resultText(p.result);
+      updateToolCard(item);
+      renderTimeline();
+      break;
+    }
+    case 'approval_request':
+      showApproval(p);
+      break;
+    case 'approval_resolved':
+      resolveApprovalCard(p);
+      break;
+    case 'diff':
+      addDiff(event.seq, p.diff || {});
+      break;
+    case 'agent_end':
+      if (S.streaming) {
+        const target = streamingMd();
+        if (target) target.innerHTML = md(S.streaming.text);
+        S.streaming = null;
+      }
+      break;
+    case 'error':
+      appendNote(p.message || '发生错误', 'error');
+      break;
+    case 'cancelled':
+      appendNote(p.text || '任务已中断', 'warn');
+      setState('idle', '已中断');
+      break;
+    default:
+      break;
+  }
+}
+
+// ── tool cards & timeline ──────────────────────────────────────────────────
+function startTool(p) {
+  const item = {
+    id: p.id || `t-${++S.domCounter}`, name: p.name || 'tool', args: p.args || {},
+    state: 'run', duration: 0, text: '', dom: `toolcard-${++S.domCounter}`,
+    order: S.tools.length + 1,
+  };
+  S.tools.push(item);
+  S.toolIndex.set(item.id, item);
+  const card = document.createElement('div');
+  card.className = 'tool-card pending';
+  card.id = item.dom;
+  item.el = card;
+  updateToolCard(item);
+  appendNode(card);
+  renderTimeline();
+  return item;
+}
+
+function updateToolCard(item) {
+  const open = item.el.classList.contains('open');
+  const cls = item.state === 'run' ? 'pending' : item.state === 'err' ? 'error' : 'done';
+  const stateText = { run: '运行中', ok: '完成', err: '失败', wait: '待批准' }[item.state] || '运行中';
+  const stateCls = { run: 'run', ok: 'ok', err: 'err', wait: 'wait' }[item.state] || 'run';
+  const args = JSON.stringify(item.args, null, 2);
+  item.el.className = `tool-card ${cls}${open ? ' open' : ''}`;
+  item.el.innerHTML = `
+    <div class="tool-head">
+      <span class="tool-glyph">${glyph(item.name)}</span>
+      <span class="tool-name">${esc(item.name)}</span>
+      <span class="tool-summary">${esc(argSummary(item.name, item.args))}</span>
+      ${item.state === 'ok' || item.state === 'err' ? `<span class="tool-ms">${fmtMs(item.duration)}</span>` : ''}
+      <span class="tool-status ${stateCls}">${stateText}</span>
+    </div>
+    <div class="tool-body">
+      <div class="tool-label">参数</div>
+      <pre>${esc(args)}</pre>
+      <div class="tool-label">输出</div>
+      <pre>${esc(item.text || '（暂无输出）')}</pre>
+    </div>`;
+  item.el.querySelector('.tool-head').onclick = () => item.el.classList.toggle('open');
+}
+
+function renderTimeline() {
+  $('#badge-tools').textContent = S.tools.length;
+  const pane = $('#pane-timeline');
+  if (!S.tools.length) {
+    pane.innerHTML = '<div class="pane-empty">还没有工具调用<br>发送一条任务后，这里会记录每一步</div>';
+    return;
+  }
+  pane.innerHTML = `<div class="pane-title">本轮工具轨迹 · ${S.tools.length} 次调用</div>` +
+    S.tools.map((item) => `
+      <div class="tl-item" data-dom="${esc(item.dom)}">
+        <span class="tl-num">${item.order}</span>
+        <span class="tl-body">
+          <span class="tl-name">${esc(item.name)}</span>
+          <span class="tl-sub">${esc(argSummary(item.name, item.args))}${item.duration ? ` · ${fmtMs(item.duration)}` : ''}</span>
+        </span>
+        <span class="tl-state ${{ run: 'run', ok: 'ok', err: 'err', wait: 'wait' }[item.state]}">${item.state === 'ok' ? '✓' : item.state === 'err' ? '✕' : item.state === 'wait' ? '⏸' : '◌'}</span>
+      </div>`).join('');
+  pane.querySelectorAll('.tl-item').forEach((el) => {
+    el.onclick = () => {
+      const card = document.getElementById(el.dataset.dom);
+      if (card) { card.classList.add('open'); card.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    };
+  });
+}
+
+// ── approvals ──────────────────────────────────────────────────────────────
+function showApproval(p) {
+  const item = S.toolIndex.get(p.tool_call_id);
+  if (item && item.state === 'run') { item.state = 'wait'; updateToolCard(item); renderTimeline(); }
+  const card = document.createElement('div');
+  card.className = 'approval-card';
+  card.dataset.requestId = p.request_id;
+  card.innerHTML = `
+    <div class="approval-head">&#9888; 需要批准：${esc(p.reason || '敏感操作')}
+      <span class="pill">${esc(p.tool_name || '')}</span></div>
+    <p>Agent 请求执行 <strong>${esc(p.tool_name)}</strong>，确认后才会在工作区实际运行。</p>
+    <pre>${esc(JSON.stringify(p.args || {}, null, 2))}</pre>
+    <div class="approval-actions">
+      <button class="btn small allow" data-allow="1">允许执行</button>
+      <button class="btn small" data-allow="0">拒绝</button>
+      <span class="spacer"></span>
+      <span class="hint">可在设置中开启自动批准</span>
+    </div>`;
+  const rid = p.request_id;
+  if (S.replaying) {
+    // Historical approvals from the replay must not look actionable.
+    const actions = card.querySelector('.approval-actions');
+    if (actions) actions.innerHTML = '<span class="hint">历史审批 · 仅回放</span>';
+  } else {
+    card.querySelectorAll('button[data-allow]').forEach((btn) => {
+      btn.onclick = async () => {
+        const allow = btn.dataset.allow === '1';
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/sessions/${encodeURIComponent(S.currentId)}/approve`, {
+            method: 'POST', body: JSON.stringify({ request_id: rid, allow }),
+          });
+          // `approval_resolved` may arrive over SSE before this response.
+          // The card can already be settled, so stay idempotent and null-safe.
+          if (card.dataset.resolved !== '1') {
+            const actions = card.querySelector('.approval-actions');
+            if (actions) {
+              actions.innerHTML = `<span class="hint">${
+                res && res.ok === false ? '该审批已处理' : allow ? '已批准，等待执行…' : '已拒绝'
+              }</span>`;
+            }
+          }
+        } catch (err) {
+          appendNote(`审批提交失败：${err.message}`, 'error');
+          btn.disabled = false;
+        }
+      };
+    });
+  }
+  S.approvals.set(rid, card);
+  appendNode(card);
+}
+
+function resolveApprovalCard(p) {
+  const card = S.approvals.get(p.request_id);
+  if (card) {
+    // Keep the `.approval-actions` container alive: the in-flight approve
+    // request may resolve after this SSE event and still writes into it.
+    card.dataset.resolved = '1';
+    card.style.opacity = '.72';
+    const head = card.querySelector('.approval-head');
+    if (head) {
+      head.innerHTML = `${p.allow ? '✓ 已批准' : '✕ 未执行'} · ${esc(p.reason || '')}
+        <span class="pill">${esc(p.tool_name || '')}</span>`;
+    }
+    const actions = card.querySelector('.approval-actions');
+    if (actions) {
+      actions.innerHTML = `<span class="hint">${p.allow ? '工具已开始执行' : '已拒绝，工具未执行'}</span>`;
+    }
+    S.approvals.delete(p.request_id);
+  }
+  const item = S.toolIndex.get(p.tool_call_id);
+  if (item && item.state === 'wait') { item.state = 'run'; updateToolCard(item); renderTimeline(); }
+}
+
+// ── diffs ──────────────────────────────────────────────────────────────────
+function addDiff(seq, diff) {
+  S.diffs.push({ seq, diff });
+  $('#badge-diffs').textContent = S.diffs.length;
+  const card = appendHtml(`
+    <span class="d-tag">DIFF</span>
+    <span class="d-path">${esc(diff.path || '')}</span>
+    <span class="add">+${diff.added || 0}</span>
+    <span class="del">-${diff.removed || 0}</span>`, 'diff-summary');
+  card.onclick = () => {
+    switchTab('changes');
+    setTimeout(() => {
+      const target = document.getElementById(`change-${seq}`);
+      if (target) { target.classList.add('open'); target.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    }, 30);
+  };
+  renderChanges();
+}
+
+function renderChanges() {
+  $('#badge-diffs').textContent = S.diffs.length;
+  const pane = $('#pane-changes');
+  if (!S.diffs.length) {
+    pane.innerHTML = '<div class="pane-empty">本会话还没有文件变更<br>写文件后会自动生成 diff</div>';
+    return;
+  }
+  pane.innerHTML = `<div class="pane-title">变更记录 · ${S.diffs.length} 个文件</div>` +
+    S.diffs.map(({ seq, diff }) => `
+      <div class="change-card" id="change-${seq}">
+        <div class="change-head">
+          <span class="c-path">${esc(diff.path || '')}</span>
+          <span class="add">+${diff.added || 0}</span>
+          <span class="del">-${diff.removed || 0}</span>
+        </div>
+        <div class="change-body">${(diff.lines || []).map((l) => `
+          <div class="diff-line ${esc(l.type)}"><span class="mk">${esc(l.marker)}</span><span>${esc(l.text)}</span></div>`).join('')}
+        </div>
+      </div>`).join('');
+  pane.querySelectorAll('.change-head').forEach((el) => {
+    el.onclick = () => el.parentElement.classList.toggle('open');
+  });
+}
+
+// ── workspace files ────────────────────────────────────────────────────────
+function treeHtml(items) {
+  return items.map((i) => `
+    <div class="tree-row ${i.dir ? 'dir' : ''}" data-path="${esc(i.path)}" style="padding-left:${6 + Number(i.depth || 0) * 12}px">
+      <span class="t-glyph">${i.dir ? '&#9656;' : '&#183;'}</span><span>${esc(i.name)}</span>
+    </div>`).join('');
+}
+
+async function loadTree() {
+  try {
+    const data = await api('/api/workspace/tree');
+    S.tree = data.items || [];
+    $('#side-tree').innerHTML = treeHtml(S.tree) || '<div class="pane-empty">工作区为空</div>';
+    $('#pane-files').innerHTML = `<div class="pane-title">${esc(data.root || '')}</div>
+      <div id="pane-tree">${treeHtml(S.tree)}</div>
+      <div class="file-preview" id="file-preview"><div class="fp-path">点击任意文件预览内容</div></div>`;
+    $$('.tree-row').forEach((el) => { el.onclick = () => openFile(el.dataset.path, el); });
+  } catch (err) {
+    $('#side-tree').innerHTML = `<div class="pane-empty">${esc(err.message)}</div>`;
+  }
+}
+
+async function openFile(path, row) {
+  try {
+    const data = await api(`/api/workspace/file?path=${encodeURIComponent(path)}`);
+    S.selectedFile = path;
+    $$('.tree-row').forEach((el) => el.classList.toggle('selected', el.dataset.path === path));
+    const preview = $('#file-preview');
+    if (preview) preview.innerHTML = `<div class="fp-path">${esc(data.path)} · ${data.size} B</div><pre>${esc(data.content)}</pre>`;
+    if (row && !$('#pane-files').contains(row)) switchTab('files');
+  } catch (err) {
+    const preview = $('#file-preview');
+    if (preview) preview.innerHTML = `<div class="fp-path">读取失败：${esc(err.message)}</div>`;
+  }
+}
+
+function switchTab(tab) {
+  S.tab = tab;
+  $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $$('.pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${tab}`));
+}
+
+// ── actions ────────────────────────────────────────────────────────────────
+async function sendPrompt() {
+  const input = $('#prompt');
+  const text = input.value.trim();
+  if (!text || !S.currentId || S.busy) return;
+  input.value = '';
+  try {
+    await api(`/api/sessions/${encodeURIComponent(S.currentId)}/prompt`, {
+      method: 'POST', body: JSON.stringify({ text }),
+    });
+    // Title may have been renamed server-side; refresh the sidebar.
+    setTimeout(async () => { try { await loadSessions(); } catch (_) {} }, 400);
+  } catch (err) {
+    appendNote(`发送失败：${err.message}`, 'error');
+    input.value = text;
+  }
+}
+
+async function cancelRun() {
+  if (!S.currentId) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(S.currentId)}/cancel`, { method: 'POST', body: '{}' });
+  } catch (err) { appendNote(`中断失败：${err.message}`, 'error'); }
+}
+
+async function openSettings() {
+  try {
+    const c = await api('/api/config');
+    S.config = c;
+    $('#cfg-provider').value = c.provider;
+    $('#cfg-model').value = c.model_id;
+    $('#cfg-base').value = c.base_url;
+    $('#cfg-key').value = '';
+    $('#cfg-workspace').value = c.workspace;
+    $('#cfg-prompt').value = c.system_prompt;
+    $('#cfg-auto').checked = c.auto_approve;
+    $('#cfg-status').textContent = c.api_key_set ? `已保存 ${c.api_key_masked}` : '未配置密钥';
+    $('#settings').classList.remove('hidden');
+  } catch (err) { appendNote(`读取配置失败：${err.message}`, 'error'); }
+}
+
+async function saveSettings() {
+  const patch = {
+    provider: $('#cfg-provider').value,
+    model_id: $('#cfg-model').value.trim(),
+    base_url: $('#cfg-base').value.trim(),
+    api_key: $('#cfg-key').value,
+    workspace: $('#cfg-workspace').value.trim(),
+    system_prompt: $('#cfg-prompt').value,
+    auto_approve: $('#cfg-auto').checked,
+  };
+  try {
+    await api('/api/config', { method: 'PUT', body: JSON.stringify(patch) });
+    await loadConfig();
+    await loadTree();
+    $('#settings').classList.add('hidden');
+    appendNote('配置已保存，下一次提问起生效');
+  } catch (err) {
+    $('#cfg-status').textContent = `保存失败：${err.message}`;
+  }
+}
+
+function bindUI() {
+  $('#new-session').onclick = async () => {
+    const meta = await createSession();
+    selectSession(meta.id);
+  };
+  $('#refresh-tree').onclick = loadTree;
+  $('#btn-send').onclick = sendPrompt;
+  $('#btn-cancel').onclick = cancelRun;
+  $('#btn-settings').onclick = openSettings;
+  $('#btn-close-settings').onclick = () => $('#settings').classList.add('hidden');
+  $('#btn-save-settings').onclick = saveSettings;
+  $('#settings').onclick = (e) => { if (e.target.id === 'settings') $('#settings').classList.add('hidden'); };
+  $('#prompt').onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
+  };
+  $$('.tab').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') $('#settings').classList.add('hidden');
+  });
+}
+
+async function init() {
+  bindUI();
+  bindSuggestions();
+  try {
+    await loadConfig();
+    await loadSessions();
+    if (!S.sessions.length) await createSession();
+    selectSession(S.sessions[0].id);
+    await loadTree();
+  } catch (err) {
+    $('#composer-hint').textContent = `初始化失败：${err.message}`;
+    console.error(err);
+  }
+}
+
+init();

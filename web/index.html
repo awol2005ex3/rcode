@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>rcode · Web Coding Agent</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- ── left rail ─────────────────────────────────────────────── -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">r</div>
+        <div class="brand-text">
+          <strong>rcode</strong>
+          <span>coding agent</span>
+        </div>
+      </div>
+
+      <div class="side-section">
+        <div class="side-head">
+          <span>会话</span>
+          <button id="new-session" class="icon-btn" title="新建会话">＋</button>
+        </div>
+        <div id="session-list" class="session-list"></div>
+      </div>
+
+      <div class="side-section grow">
+        <div class="side-head">
+          <span>工作区</span>
+          <button id="refresh-tree" class="icon-btn" title="刷新">⟳</button>
+        </div>
+        <div id="side-tree" class="tree"></div>
+      </div>
+
+      <div class="side-footer">
+        <span id="mode-dot" class="dot"></span>
+        <span id="mode-label">faux · 离线演示</span>
+      </div>
+    </aside>
+
+    <!-- ── conversation ─────────────────────────────────────────── -->
+    <main class="main">
+      <header class="topbar">
+        <div class="title-group">
+          <h1 id="session-title">rcode</h1>
+          <span id="run-state" class="state idle"><i></i> 空闲</span>
+        </div>
+        <div class="top-actions">
+          <span id="model-chip" class="chip">—</span>
+          <button id="btn-settings" class="btn ghost">设置</button>
+          <button id="btn-cancel" class="btn danger" disabled>中断</button>
+        </div>
+      </header>
+
+      <div id="transcript" class="transcript">
+        <div class="empty-state" id="empty-state">
+          <div class="empty-glyph">⌘</div>
+          <h2>把任务交给 Agent</h2>
+          <p>读取文件、修改代码、运行命令，全程可见、可批准、可回放。</p>
+          <div class="suggestions">
+            <button class="suggestion">看看这个仓库的结构</button>
+            <button class="suggestion">帮我检查 Cargo.toml</button>
+            <button class="suggestion">给项目写一份说明</button>
+          </div>
+        </div>
+      </div>
+
+      <footer class="composer">
+        <div class="composer-box">
+          <textarea id="prompt" rows="2" placeholder="描述一个编码任务…  (Enter 发送 · Shift+Enter 换行)"></textarea>
+          <div class="composer-foot">
+            <span id="composer-hint" class="hint">rpi-agent · 事件流已连接</span>
+            <button id="btn-send" class="btn primary">发送 <span>↵</span></button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- ── inspector ────────────────────────────────────────────── -->
+    <aside class="inspector">
+      <div class="tabs">
+        <button class="tab active" data-tab="timeline">时间线 <span id="badge-tools" class="badge">0</span></button>
+        <button class="tab" data-tab="changes">变更 <span id="badge-diffs" class="badge">0</span></button>
+        <button class="tab" data-tab="files">文件</button>
+      </div>
+      <div id="pane-timeline" class="pane active"></div>
+      <div id="pane-changes" class="pane"></div>
+      <div id="pane-files" class="pane"></div>
+    </aside>
+  </div>
+
+  <!-- ── settings ───────────────────────────────────────────────── -->
+  <div id="settings" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2>设置</h2>
+          <p>配置模型、工作区与权限策略</p>
+        </div>
+        <button id="btn-close-settings" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>Provider</span>
+          <select id="cfg-provider">
+            <option value="faux">faux · 离线演示（无需密钥）</option>
+            <option value="openai">openai · OpenAI 兼容接口</option>
+          </select>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>模型 ID</span>
+            <input id="cfg-model" placeholder="deepseek-chat" />
+          </label>
+          <label class="field">
+            <span>Base URL</span>
+            <input id="cfg-base" placeholder="https://api.deepseek.com/v1" />
+          </label>
+        </div>
+        <label class="field">
+          <span>API Key <em>留空表示不修改，输入 - 可清除</em></span>
+          <input id="cfg-key" type="password" autocomplete="off" placeholder="••••••••••••" />
+        </label>
+        <label class="field">
+          <span>工作区根目录</span>
+          <input id="cfg-workspace" placeholder="D:\workspace_rust\rcode" />
+        </label>
+        <label class="field">
+          <span>系统提示词</span>
+          <textarea id="cfg-prompt" rows="3"></textarea>
+        </label>
+        <label class="switch-row">
+          <input id="cfg-auto" type="checkbox" />
+          <span><strong>自动批准工具调用</strong><em>关闭时，写文件与执行命令会先弹出确认卡片</em></span>
+        </label>
+        <div class="about">
+          <strong>运行说明</strong>
+          <p>服务由 Rust (axum) 直接托管，静态资源编译进二进制，无需 Node。会话保存在工作区 <code>.rcode/sessions/&lt;id&gt;/events.jsonl</code>，刷新页面会从 seq 0 完整回放；上下文由 <code>rpi-agent</code> 的 <code>AgentMessage</code> 持久化恢复。</p>
+          <p>环境变量：<code>RCODE_ADDR</code>、<code>RCODE_WORKSPACE</code>、<code>OPENAI_API_KEY</code>、<code>OPENAI_BASE_URL</code>、<code>OPENAI_MODEL</code>。</p>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="cfg-status" class="hint"></span>
+        <button id="btn-save-settings" class="btn primary">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
