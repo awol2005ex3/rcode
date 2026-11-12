@@ -10,21 +10,22 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 会话与事件流回放 | 多会话，支持新建、重命名（列表 ✎ 或双击顶栏标题）、删除（列表 ✕，需二次确认）；每个会话一份 append-only `events.jsonl`；SSE 支持 `?since=<seq>` 增量回放，刷新页面从 seq 0 重建界面 |
+| 会话与事件流回放 | 多会话，支持新建、重命名（列表 ✎ 或双击顶栏标题）、删除（列表 ✕，需二次确认）；每个会话一条 append-only 的 `events` 表事件流；SSE 支持 `?since=<seq>` 增量回放，刷新页面从 seq 0 重建界面 |
 | 工具调用时间线 | 右侧面板记录每次调用的参数、状态、耗时；消息流内是可展开的工具卡片（参数 + 输出） |
 | 文件树与 diff | 工作区文件树、内容预览；`write` / `edit` 成功前后自动快照，生成结构化 unified diff |
 | 权限确认与取消 | 敏感工具执行前在 Web 上询问批准；随时中断，中断会 `abort()` 并拒绝所有待审批调用 |
 | 真实模型 / 离线演示 | `faux` 脚本化 provider 无需密钥即可跑通全流程；`openai` 兼容协议可接任意 OpenAI 兼容服务 |
+| 多模型 / 多工作区 | 模型和工作区都可在设置里配置多条并随时切换；会话按工作区分组展示 |
 
 界面是深色 IDE 风格单页应用：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件」三个标签页，另有设置面板。
 
 ## 技术栈
 
 - **内核**：`rpi-ai` 0.22.1（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 0.22.1（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 0.22.1（read / write / edit / grep / find / ls / bash / powershell 及执行环境）。
-- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`similar` 生成 diff、`walkdir` 遍历文件树。
+- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树。
 - **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。
 
-> 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only 事件日志 + `AgentBuilder::messages` 持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
+> 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only `events` 表 + `messages` 表持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
 
 ## 快速开始
 
@@ -40,30 +41,32 @@ cargo run
 
 ## 配置
 
-在界面「设置」面板中可修改，配置持久化到 `<workspace>/.rcode/config.json`：
+配置全部放在 **SQLite**，界面「设置」面板以列表形式管理，不再有单组写死的字段：
 
-| 字段 | 默认值 | 说明 |
+| 库 | 表 | 内容 |
 | --- | --- | --- |
-| `provider` | `faux` | `faux`（离线脚本演示）或 `openai`（OpenAI 兼容协议） |
-| `model_id` | `deepseek-chat` | 模型 ID |
-| `base_url` | `https://api.deepseek.com/v1` | 任意 OpenAI 兼容服务的 base URL |
-| `api_key` | 空 | 明文存本地 config.json，**不会回显到浏览器**，只返回掩码提示；提交 `-` 可清除、留空表示保持不变 |
-| `workspace` | 启动时的当前目录 | Agent 工具的工作根目录，同时是文件树/diff 的根 |
-| `system_prompt` | 内置默认提示词 | 会追加一行当前平台命令工具的语法提示 |
-| `auto_approve` | `false` | 为 `true` 时跳过所有审批门 |
+| `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
+| 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`system_prompt`、`auto_approve` |
+| `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
+| 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
+| 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
 
-环境变量：
+设置面板可新增 / 编辑 / 删除模型和工作区，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
+
+左侧会话列表按工作区分组展示所有已登记工作区的会话；点某个会话会自动把该工作区设为当前（文件树、新建会话随之切换），分组标题上的「切换」按钮可以只切工作区而不换会话。每个会话的 Agent 始终在**它创建时所属的工作区**里运行，与当前激活的工作区无关。
+
+首次启动自动建库：一个 `faux` 离线演示模型 + 一个以启动目录为路径的工作区。旧的 `config.json` / `sessions/` 数据**不迁移**，从空库开始。
+
+环境变量（除监听地址外，只在首次建库时作为种子）：
 
 | 变量 | 作用 |
 | --- | --- |
 | `RCODE_ADDR` | 监听地址，默认 `127.0.0.1:7878` |
-| `RCODE_WORKSPACE` | 工作区根目录，默认进程当前目录 |
-| `OPENAI_API_KEY` | 首次启动时注入密钥（config 中为空才生效） |
-| `OPENAI_BASE_URL` | 覆盖 base URL（provider 为 faux 或 base_url 为空时生效） |
-| `OPENAI_MODEL` | 覆盖模型 ID（同时设置了 `OPENAI_API_KEY` 时才生效） |
+| `RCODE_WORKSPACE` | 首次建库时的默认工作区路径，默认进程当前目录 |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` | 首次建库时额外播种一个 `openai` 模型；之后配置以 SQLite 为准 |
 | `RUST_LOG` | tracing 过滤，默认 `rcode=info,axum=warn` |
-| `RCODE_SHELL` | 强制命令工具，见下节 |
-| `RCODE_SHELL_PATH` | POSIX 下自定义 shell 绝对路径 |
+| `RCODE_SHELL` / `RCODE_SHELL_PATH` | 命令工具覆盖，见下节 |
 
 ### 命令工具的平台策略
 
@@ -76,30 +79,34 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 > 工具以宿主用户权限在工作区运行，**没有沙箱隔离**。不要把它直接暴露到公网或不可信输入。
 
-## 数据与落盘
+## 数据与存储
 
 ```
-<workspace>/.rcode/
-├── config.json                 # 配置（含明文 api_key，已被 .gitignore 排除）
-└── sessions/<session-id>/
-    ├── meta.json               # 会话元信息
-    ├── events.jsonl            # append-only 事件日志，一行一个 WireEvent
-    └── messages.json           # rpi AgentMessage 数组，用于恢复上下文
+<用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / config
+<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages
+<工作区 B>/.rcode/workspace.sqlite
 ```
 
-`events.jsonl` 是界面回放的唯一数据源；`messages.json` 只用于给 `AgentBuilder::messages` 恢复对话上下文，两者不要混用。界面里删除会话会移除整个 `<id>/` 目录（不可恢复）；想批量清空历史，停掉服务后删除 `.rcode/sessions/` 即可（保留 `config.json` 可保留配置）。
+两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。
+
+`events` 表是界面回放的唯一数据源，仍是 append-only、seq 单调递增（复合主键 `(session_id, seq)`，seq 由 `EventBus` 分配）；`messages` 表只用于给 `AgentBuilder::messages` 恢复对话上下文。删除会话会用一个事务删掉三张表里的对应行，不可恢复；想整体清空某工作区的历史，停掉服务后删除该工作区的 `workspace.sqlite`。
+
+> 修改已有工作区的路径后，旧会话仍按其创建时记录的路径运行；新建会话使用新路径。
 
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/`、`/app.js`、`/style.css` | 编译进二进制的静态资源 |
-| GET | `/api/config` | 读取配置（脱敏） |
-| PUT | `/api/config` | 局部更新配置；会让所有会话的 Agent 缓存失效 |
-| GET | `/api/sessions` | 会话列表 |
-| POST | `/api/sessions` | 新建会话，body 可选 `{"title":"..."}` |
+| GET | `/api/config` | 当前生效配置（脱敏投影，供顶栏显示） |
+| PUT | `/api/config` | 兼容接口，只写 `system_prompt` / `auto_approve` |
+| GET | `/api/settings` | 全部模型 / 工作区 / 杂项配置（API Key 脱敏） |
+| PUT | `/api/settings` | 整体替换模型与工作区列表 + 杂项配置；同步重建工作区连接与会话内存 |
+| POST | `/api/workspaces/{id}/activate` | 切换当前工作区 |
+| GET | `/api/sessions` | 按工作区分组的会话列表 `{ groups, active_workspace_id }` |
+| POST | `/api/sessions` | 在**当前工作区**新建会话，body 可选 `{"title":"..."}` |
 | PUT | `/api/sessions/{id}` | 重命名 `{"title":"..."}`（trim 后 1–80 字），返回更新后的 SessionMeta |
-| DELETE | `/api/sessions/{id}` | 删除整个会话目录（meta / 事件日志 / 上下文）；运行中会先中断并等待收尾 |
+| DELETE | `/api/sessions/{id}` | 删除会话（session / events / messages 三张表的对应行）；运行中会先中断并等待收尾 |
 | GET | `/api/sessions/{id}/events?since=N` | SSE：先回放 seq > N 的历史，再推实时事件 |
 | POST | `/api/sessions/{id}/prompt` | 发送任务 `{"text":"..."}`，异步执行 |
 | POST | `/api/sessions/{id}/approve` | 审批 `{"request_id":"...","allow":true}`，返回 `{"ok":<是否命中待审批>}` |
@@ -108,11 +115,11 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 | GET | `/api/workspace/tree?path=` | 文件树（最多 600 项、深度 3、忽略常见构建目录） |
 | GET | `/api/workspace/file?path=` | 文件内容预览（上限 512 KiB，UTF-8） |
 
-错误统一返回 `400 {"error":"..."}`。SSE 回放结束后会推一个**不落盘**的控制事件 `replay_end`，其 `payload.running` 告诉前端当前是否仍在运行；心跳 15 秒一次。
+错误统一返回 `400 {"error":"..."}`。SSE 回放结束后会推一个**不写入 `events` 表**的控制事件 `replay_end`，其 `payload.running` 告诉前端当前是否仍在运行；心跳 15 秒一次。
 
 ### 事件类型
 
-所有落盘事件都是 `{ "seq": u64, "ts": i64, "type": string, "payload": object }`。`seq` 单调递增，前端用它去重。
+每条事件是 `events` 表的一行，广播/回放时序列化为 `{ "seq": u64, "ts": i64, "type": string, "payload": object }`。`seq` 在每个会话内单调递增（主键 `(session_id, seq)`），前端用它去重。
 
 | type | 来源 | 主要 payload |
 | --- | --- | --- |
@@ -148,7 +155,9 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - 单进程、会话状态在内存中，无鉴权、无多用户隔离，默认只监听 loopback。
 - 工具以宿主用户权限执行，无沙箱；Web 文件 API 做了路径穿越防护，但 Agent 工具本身使用 rpi-tools 自己的 `cwd`。
 - `faux` 是确定性脚本，不是模型推理。
-- 会话恢复靠 `messages.json`；跨版本升级若 `AgentMessage` 结构变化，旧的 `messages.json` 可能被安全忽略（读取失败会退化为空上下文）。
+- 会话恢复靠 `messages` 表；跨版本升级若 `AgentMessage` 结构变化，旧行可能被安全忽略（反序列化失败会退化为空上下文）。
+- 设置面板是「整份列表提交」，多标签页同时保存会互相覆盖；改工作区路径后旧会话仍绑定创建时的路径。
+- 旧的 `config.json` / `sessions/` 数据不自动迁移，首次建库从空开始。
 
 ## 目录
 
@@ -157,7 +166,7 @@ src/
   main.rs       启动、配置装配、会话恢复、axum 绑定
   api.rs        REST + SSE 路由，静态资源
   protocol.rs   WireEvent / 配置 / 请求响应结构体
-  store.rs      .rcode 目录读写、事件日志追加、消息持久化
+  store.rs      两个 SQLite 库：全局配置（models/workspaces/config）与工作区数据（session/events/messages）
   events.rs     EventBus、ApprovalBroker、ToolTimings
   session.rs    Agent 构建、事件映射、取消、上下文恢复
   tools.rs      GuardedTool、平台命令工具、审批门、diff 快照

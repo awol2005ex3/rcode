@@ -1,155 +1,569 @@
-//! Filesystem storage: config, session metadata, append-only event logs and
-//! the rpi message transcript used to resume an agent's context.
+//! SQLite storage.
+//!
+//! Two databases, deliberately separated by scope:
+//!
+//!   * `~/.rcode/config.sqlite` — user-global config:
+//!       `models` (multiple selectable model profiles),
+//!       `workspaces` (multiple selectable workspaces),
+//!       `config` (misc key/value settings).
+//!   * `<workspace>/.rcode/workspace.sqlite` — per-workspace data:
+//!       `session` (session metadata), `events` (one row per wire event),
+//!       `messages` (one row per `AgentMessage`).
+//!
+//! No JSON files are written under `.rcode/`. Every session's event stream is
+//! still append-only and seq-ordered; `EventBus` owns the seq counter and the
+//! DB stores it as `(session_id, seq)` primary key.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rpi_agent::AgentMessage;
+use rusqlite::{Connection, params};
+use serde_json::Value;
+use uuid::Uuid;
 
-use crate::protocol::{AppConfig, SessionMeta, WireEvent};
+use crate::protocol::{
+    AppConfig, DEFAULT_SYSTEM_PROMPT, ModelConfig, ModelView, SessionMeta, WorkspaceConfig,
+    WireEvent, now_ms,
+};
 
-#[derive(Clone, Debug)]
-pub struct Store {
-    sessions_dir: PathBuf,
-    config_path: PathBuf,
+pub fn user_config_dir() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("cannot resolve the OS user home directory")?;
+    Ok(home.join(".rcode"))
 }
 
-impl Store {
-    pub fn new(workspace: &Path) -> Result<Self> {
-        let root = workspace.join(".rcode");
-        let sessions_dir = root.join("sessions");
-        fs::create_dir_all(&sessions_dir)
-            .with_context(|| format!("create {}", sessions_dir.display()))?;
-        Ok(Self {
-            config_path: root.join("config.json"),
-            sessions_dir,
-        })
-    }
+fn lock<'a>(conn: &'a Arc<Mutex<Connection>>) -> MutexGuard<'a, Connection> {
+    conn.lock().unwrap_or_else(|e| e.into_inner())
+}
 
-    // ---- config ----
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}-{}", Uuid::new_v4().simple())
+}
 
-    pub fn load_config(&self, workspace: &Path, env_key: &str) -> AppConfig {
-        let mut cfg: AppConfig = fs::read_to_string(&self.config_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        if cfg.workspace.is_empty() {
-            cfg.workspace = workspace.to_string_lossy().to_string();
-        }
-        if cfg.api_key.is_empty() && !env_key.is_empty() {
-            cfg.api_key = env_key.to_string();
-        }
-        cfg
-    }
+// ---------------------------------------------------------------------------
+// global config database
+// ---------------------------------------------------------------------------
 
-    pub fn save_config(&self, cfg: &AppConfig) -> Result<()> {
-        fs::write(
-            &self.config_path,
-            serde_json::to_string_pretty(cfg).unwrap_or_default(),
-        )
-        .with_context(|| format!("write {}", self.config_path.display()))
-    }
+const SCHEMA_GLOBAL: &str = r#"
+CREATE TABLE IF NOT EXISTS models (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  provider    TEXT NOT NULL,
+  model_id    TEXT NOT NULL,
+  base_url    TEXT NOT NULL DEFAULT '',
+  api_key     TEXT NOT NULL DEFAULT '',
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  sort_order  INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  last_used_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS config (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+);
+"#;
 
-    // ---- session metadata ----
+#[derive(Clone)]
+pub struct GlobalDb {
+    conn: Arc<Mutex<Connection>>,
+    pub path: PathBuf,
+}
 
-    pub fn list_sessions(&self) -> Vec<SessionMeta> {
-        let mut out = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.sessions_dir) else {
-            return out;
+impl GlobalDb {
+    /// Open (and seed) the user-global config DB. `default_workspace` is only
+    /// used the first time the database is created.
+    pub fn open(default_workspace: &Path) -> Result<Self> {
+        let dir = user_config_dir()?;
+        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let path = dir.join("config.sqlite");
+        let conn = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
+        conn.execute_batch(SCHEMA_GLOBAL)?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path,
         };
-        for entry in entries.flatten() {
-            let meta_path = entry.path().join("meta.json");
-            if let Ok(text) = fs::read_to_string(&meta_path) {
-                if let Ok(meta) = serde_json::from_str::<SessionMeta>(&text) {
-                    out.push(meta);
-                }
+        db.seed(default_workspace)?;
+        Ok(db)
+    }
+
+    fn seed(&self, default_workspace: &Path) -> Result<()> {
+        let conn = lock(&self.conn);
+        let model_count: i64 = conn.query_row("SELECT COUNT(*) FROM models", [], |r| r.get(0))?;
+        let ws_count: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))?;
+
+        if model_count == 0 {
+            conn.execute(
+                "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,sort_order,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,1,0,?7)",
+                params![
+                    "m-faux",
+                    "faux · 离线演示",
+                    "faux",
+                    "faux-script",
+                    "",
+                    "",
+                    now_ms()
+                ],
+            )?;
+            // A real profile is seeded only when the corresponding env vars
+            // are present; afterwards config lives exclusively in SQLite.
+            let env_key = std::env::var("OPENAI_API_KEY").ok();
+            let env_base = std::env::var("OPENAI_BASE_URL").ok();
+            let env_model = std::env::var("OPENAI_MODEL").ok();
+            if env_key.is_some() || env_base.is_some() || env_model.is_some() {
+                let base = env_base.unwrap_or_else(|| "https://api.deepseek.com/v1".into());
+                let model = env_model.unwrap_or_else(|| "deepseek-chat".into());
+                let key = env_key.unwrap_or_default();
+                conn.execute(
+                    "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,sort_order,created_at)
+                     VALUES (?1,?2,'openai',?3,?4,?5,1,1,?6)",
+                    params![new_id("m"), format!("openai · {model}"), model, base, key, now_ms()],
+                )?;
             }
+            conn.execute(
+                "INSERT OR IGNORE INTO config (key,value) VALUES ('active_model_id','m-faux')",
+                [],
+            )?;
         }
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        out
-    }
-
-    pub fn save_meta(&self, meta: &SessionMeta) -> Result<()> {
-        let dir = self.session_dir(&meta.id);
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join("meta.json"), serde_json::to_string_pretty(meta)?)
-            .with_context(|| format!("write meta for {}", meta.id))
-    }
-
-    pub fn session_dir(&self, id: &str) -> PathBuf {
-        self.sessions_dir.join(id)
-    }
-
-    /// Remove a whole session directory. Ids are generated as `s-<uuid>`;
-    /// reject anything else so a crafted id cannot escape `sessions_dir`.
-    pub fn delete_session(&self, id: &str) -> Result<()> {
-        if id.is_empty()
-            || id.len() > 128
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            anyhow::bail!("invalid session id");
+        if ws_count == 0 {
+            let name = default_workspace
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "workspace".into());
+            conn.execute(
+                "INSERT INTO workspaces (id,name,path,created_at,last_used_at)
+                 VALUES (?1,?2,?3,?4,?4)",
+                params![
+                    new_id("w"),
+                    name,
+                    default_workspace.to_string_lossy().to_string(),
+                    now_ms()
+                ],
+            )?;
+            let wid: String = conn.query_row(
+                "SELECT id FROM workspaces ORDER BY created_at LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO config (key,value) VALUES ('active_workspace_id',?1)",
+                params![wid],
+            )?;
         }
-        let dir = self.session_dir(id);
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err).with_context(|| format!("remove {}", dir.display())),
-        }
-    }
-
-    pub fn events_path(&self, id: &str) -> PathBuf {
-        self.session_dir(id).join("events.jsonl")
-    }
-
-    fn messages_path(&self, id: &str) -> PathBuf {
-        self.session_dir(id).join("messages.json")
-    }
-
-    // ---- append-only event log ----
-
-    pub fn append_event(&self, id: &str, event: &WireEvent) -> Result<()> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.events_path(id))?;
-        writeln!(file, "{}", serde_json::to_string(event)?)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('system_prompt',?1)",
+            params![DEFAULT_SYSTEM_PROMPT],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('auto_approve','false')",
+            [],
+        )?;
         Ok(())
     }
 
-    pub fn read_events(&self, id: &str, since: u64) -> Vec<WireEvent> {
-        let Ok(file) = File::open(self.events_path(id)) else {
-            return Vec::new();
-        };
-        BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|line| serde_json::from_str::<WireEvent>(&line).ok())
-            .filter(|e| e.seq > since)
-            .collect()
+    pub fn models(&self) -> Result<Vec<ModelConfig>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,name,provider,model_id,base_url,api_key,enabled,sort_order,created_at
+             FROM models ORDER BY sort_order, created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ModelConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                provider: r.get(2)?,
+                model_id: r.get(3)?,
+                base_url: r.get(4)?,
+                api_key: r.get(5)?,
+                enabled: r.get::<_, i64>(6)? != 0,
+                sort_order: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 
-    pub fn last_seq(&self, id: &str) -> u64 {
-        self.read_events(id, 0).last().map(|e| e.seq).unwrap_or(0)
+    pub fn workspaces(&self) -> Result<Vec<WorkspaceConfig>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,name,path,created_at,last_used_at FROM workspaces ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(WorkspaceConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                path: r.get(2)?,
+                created_at: r.get(3)?,
+                last_used_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 
-    // ---- rpi message transcript (context resume) ----
+    pub fn config_map(&self) -> Result<HashMap<String, String>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare("SELECT key,value FROM config")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
 
-    pub fn read_messages(&self, id: &str) -> Vec<AgentMessage> {
-        fs::read_to_string(self.messages_path(id))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<AgentMessage>>(&s).ok())
-            .unwrap_or_default()
+    pub fn set_config(&self, key: &str, value: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO config (key,value) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Resolve the currently selected model + workspace + misc settings into
+    /// the runtime-facing `AppConfig` (kept so `Session` does not depend on DB).
+    pub fn effective_config(&self) -> Result<AppConfig> {
+        let mut out = AppConfig::default();
+        let kv = self.config_map()?;
+        let models = self.models()?;
+        let workspaces = self.workspaces()?;
+
+        let active_model = kv.get("active_model_id");
+        let model = active_model
+            .and_then(|id| models.iter().find(|m| &m.id == id))
+            .or_else(|| models.first());
+        if let Some(m) = model {
+            out.provider = m.provider.clone();
+            out.model_id = m.model_id.clone();
+            out.base_url = m.base_url.clone();
+            out.api_key = m.api_key.clone();
+        }
+        let active_ws = kv.get("active_workspace_id");
+        let ws = active_ws
+            .and_then(|id| workspaces.iter().find(|w| &w.id == id))
+            .or_else(|| workspaces.first());
+        if let Some(w) = ws {
+            out.workspace = w.path.clone();
+        }
+        if let Some(prompt) = kv.get("system_prompt") {
+            out.system_prompt = prompt.clone();
+        }
+        out.auto_approve = kv
+            .get("auto_approve")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        Ok(out)
+    }
+
+    pub fn active_ids(&self) -> Result<(String, String)> {
+        let kv = self.config_map()?;
+        let models = self.models()?;
+        let workspaces = self.workspaces()?;
+        let model_id = kv
+            .get("active_model_id")
+            .filter(|id| models.iter().any(|m| &m.id == *id))
+            .cloned()
+            .or_else(|| models.first().map(|m| m.id.clone()))
+            .unwrap_or_default();
+        let workspace_id = kv
+            .get("active_workspace_id")
+            .filter(|id| workspaces.iter().any(|w| &w.id == *id))
+            .cloned()
+            .or_else(|| workspaces.first().map(|w| w.id.clone()))
+            .unwrap_or_default();
+        Ok((model_id, workspace_id))
+    }
+
+    pub fn settings_view(&self) -> Result<crate::protocol::SettingsView> {
+        let kv = self.config_map()?;
+        let (active_model_id, active_workspace_id) = self.active_ids()?;
+        Ok(crate::protocol::SettingsView {
+            models: self.models()?.iter().map(ModelView::from_config).collect(),
+            workspaces: self.workspaces()?,
+            active_model_id,
+            active_workspace_id,
+            system_prompt: kv
+                .get("system_prompt")
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.into()),
+            auto_approve: kv
+                .get("auto_approve")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
+        })
+    }
+
+    /// Whole-settings replacement in one transaction. An empty `api_key` keeps
+    /// the stored key (the browser never receives plaintext), `"-"` clears it.
+    pub fn replace_settings(
+        &self,
+        models: Vec<ModelConfig>,
+        workspaces: Vec<WorkspaceConfig>,
+        kv: HashMap<String, String>,
+    ) -> Result<()> {
+        if models.is_empty() {
+            bail!("至少需要一个模型配置");
+        }
+        if workspaces.is_empty() {
+            bail!("至少需要一个工作区");
+        }
+        let old_keys: HashMap<String, String> = self
+            .models()?
+            .into_iter()
+            .map(|m| (m.id, m.api_key))
+            .collect();
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM models", [])?;
+        for (i, mut m) in models.into_iter().enumerate() {
+            if m.id.trim().is_empty() {
+                m.id = new_id("m");
+            }
+            if m.name.trim().is_empty() {
+                m.name = format!("模型 {}", i + 1);
+            }
+            if m.api_key.is_empty() {
+                m.api_key = old_keys.get(&m.id).cloned().unwrap_or_default();
+            } else if m.api_key == "-" {
+                m.api_key.clear();
+            }
+            if m.created_at == 0 {
+                m.created_at = now_ms();
+            }
+            tx.execute(
+                "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,sort_order,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    m.id, m.name, m.provider, m.model_id, m.base_url, m.api_key,
+                    i64::from(m.enabled), i as i64, m.created_at
+                ],
+            )?;
+        }
+        tx.execute("DELETE FROM workspaces", [])?;
+        for (i, mut w) in workspaces.into_iter().enumerate() {
+            if w.id.trim().is_empty() {
+                w.id = new_id("w");
+            }
+            if w.name.trim().is_empty() {
+                w.name = format!("工作区 {}", i + 1);
+            }
+            w.path = w.path.trim().to_string();
+            if w.path.is_empty() {
+                bail!("工作区路径不能为空");
+            }
+            if w.created_at == 0 {
+                w.created_at = now_ms();
+            }
+            tx.execute(
+                "INSERT INTO workspaces (id,name,path,created_at,last_used_at)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![w.id, w.name, w.path, w.created_at, w.last_used_at],
+            )?;
+        }
+        for (key, value) in kv {
+            tx.execute(
+                "INSERT INTO config (key,value) VALUES (?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn workspace_by_id(&self, id: &str) -> Result<Option<WorkspaceConfig>> {
+        Ok(self.workspaces()?.into_iter().find(|w| w.id == id))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// per-workspace database
+// ---------------------------------------------------------------------------
+
+const SCHEMA_WORKSPACE: &str = r#"
+CREATE TABLE IF NOT EXISTS session (
+  id            TEXT PRIMARY KEY,
+  title         TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  provider      TEXT NOT NULL,
+  model         TEXT NOT NULL,
+  workspace_id  TEXT NOT NULL,
+  workspace     TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'idle'
+);
+CREATE TABLE IF NOT EXISTS events (
+  session_id  TEXT NOT NULL,
+  seq         INTEGER NOT NULL,
+  ts          INTEGER NOT NULL,
+  type        TEXT NOT NULL,
+  payload     TEXT NOT NULL,
+  PRIMARY KEY (session_id, seq)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  session_id  TEXT NOT NULL,
+  idx         INTEGER NOT NULL,
+  json        TEXT NOT NULL,
+  PRIMARY KEY (session_id, idx)
+);
+"#;
+
+#[derive(Clone)]
+pub struct WorkspaceDb {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl WorkspaceDb {
+    pub fn open(ws: &WorkspaceConfig) -> Result<Self> {
+        let root = PathBuf::from(&ws.path).join(".rcode");
+        fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+        let db_path = root.join("workspace.sqlite");
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("open {}", db_path.display()))?;
+        conn.execute_batch(SCHEMA_WORKSPACE)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,title,created_at,provider,model,workspace_id,workspace
+             FROM session ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SessionMeta {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                created_at: r.get(2)?,
+                provider: r.get(3)?,
+                model: r.get(4)?,
+                workspace_id: r.get(5)?,
+                workspace: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn save_meta(&self, meta: &SessionMeta) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO session (id,title,created_at,updated_at,provider,model,workspace_id,workspace,status)
+             VALUES (?1,?2,?3,?3,?4,?5,?6,?7,'idle')
+             ON CONFLICT(id) DO UPDATE SET
+               title=excluded.title, updated_at=excluded.updated_at,
+               provider=excluded.provider, model=excluded.model,
+               workspace_id=excluded.workspace_id, workspace=excluded.workspace",
+            params![
+                meta.id,
+                meta.title,
+                meta.created_at,
+                meta.provider,
+                meta.model,
+                meta.workspace_id,
+                meta.workspace
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename(&self, id: &str, title: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "UPDATE session SET title=?2, updated_at=?3 WHERE id=?1",
+            params![id, title, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<()> {
+        if id.trim().is_empty() {
+            bail!("invalid session id");
+        }
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM session WHERE id=?1", params![id])?;
+        tx.execute("DELETE FROM events WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- append-only event stream ----
+
+    pub fn append_event(&self, id: &str, event: &WireEvent) -> Result<()> {
+        let payload = serde_json::to_string(&event.payload)?;
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO events (session_id,seq,ts,type,payload) VALUES (?1,?2,?3,?4,?5)",
+            params![id, event.seq as i64, event.ts, event.kind, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn read_events(&self, id: &str, since: u64) -> Result<Vec<WireEvent>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT seq,ts,type,payload FROM events
+             WHERE session_id=?1 AND seq > ?2 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![id, since as i64], |r| {
+            let raw: String = r.get(3)?;
+            Ok(WireEvent {
+                seq: r.get::<_, i64>(0)? as u64,
+                ts: r.get(1)?,
+                kind: r.get(2)?,
+                payload: serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null),
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn last_seq(&self, id: &str) -> Result<u64> {
+        let conn = lock(&self.conn);
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM events WHERE session_id=?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(seq.max(0) as u64)
+    }
+
+    // ---- rpi message transcript ----
+
+    pub fn read_messages(&self, id: &str) -> Result<Vec<AgentMessage>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT json FROM messages WHERE session_id=?1 ORDER BY idx ASC",
+        )?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .filter_map(|raw| serde_json::from_str::<AgentMessage>(&raw).ok())
+            .collect())
     }
 
     pub fn save_messages(&self, id: &str, messages: &[AgentMessage]) -> Result<()> {
-        fs::write(
-            self.messages_path(id),
-            serde_json::to_string_pretty(messages)?,
-        )
-        .with_context(|| format!("write messages for {}", id))
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO messages (session_id,idx,json) VALUES (?1,?2,?3)",
+            )?;
+            for (idx, message) in messages.iter().enumerate() {
+                let json = serde_json::to_string(message)?;
+                stmt.execute(params![id, idx as i64, json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 }

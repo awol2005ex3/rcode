@@ -21,13 +21,16 @@ use uuid::Uuid;
 use crate::events::EventBus;
 use crate::protocol::{
     ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, PathQuery, PromptRequest,
-    RenameSessionRequest, SessionMeta, SinceQuery, WireEvent, now_ms,
+    RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery, WireEvent, now_ms,
 };
 use crate::session::{Session, SharedConfig, SharedFlag};
-use crate::store::Store;
+use crate::store::{GlobalDb, WorkspaceDb};
 
 pub struct AppState {
-    pub store: Store,
+    pub global: Arc<GlobalDb>,
+    /// workspace id -> the per-workspace SQLite handle
+    pub workspaces: RwLock<HashMap<String, Arc<WorkspaceDb>>>,
+    /// Effective config resolved from the global DB (in-memory projection).
     pub config: SharedConfig,
     pub auto_approve: SharedFlag,
     pub sessions: RwLock<HashMap<String, Arc<Session>>>,
@@ -37,6 +40,10 @@ pub struct AppState {
 impl AppState {
     pub async fn workspace_path(&self) -> PathBuf {
         PathBuf::from(self.config.read().await.workspace.clone())
+    }
+
+    pub async fn workspace_db(&self, id: &str) -> Option<Arc<WorkspaceDb>> {
+        self.workspaces.read().await.get(id).cloned()
     }
 }
 
@@ -67,10 +74,12 @@ pub fn router(state: SharedState) -> Router {
         .route("/app.js", get(app_js))
         .route("/style.css", get(app_css))
         .route("/api/config", get(get_config).put(put_config))
+        .route("/api/settings", get(get_settings).put(put_settings))
         .route(
-            "/api/sessions",
-            get(list_sessions).post(create_session),
+            "/api/workspaces/{id}/activate",
+            axum::routing::post(activate_workspace),
         )
+        .route("/api/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/sessions/{id}",
             axum::routing::put(rename_session).delete(delete_session),
@@ -110,58 +119,150 @@ async fn app_css() -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// config
+// config / settings
 // ---------------------------------------------------------------------------
 
-async fn get_config(State(state): State<SharedState>) -> Json<ConfigView> {
-    let cfg = state.config.read().await.clone();
-    Json(ConfigView::from_config(&cfg, &state.addr))
-}
-
-async fn put_config(
-    State(state): State<SharedState>,
-    Json(patch): Json<ConfigPatch>,
-) -> Result<Json<ConfigView>, ApiError> {
-    let cfg = {
-        let mut guard = state.config.write().await;
-        if let Some(v) = patch.provider {
-            guard.provider = v;
-        }
-        if let Some(v) = patch.model_id {
-            guard.model_id = v;
-        }
-        if let Some(v) = patch.base_url {
-            guard.base_url = v;
-        }
-        if let Some(v) = patch.workspace {
-            if !v.trim().is_empty() {
-                guard.workspace = v;
-            }
-        }
-        if let Some(v) = patch.system_prompt {
-            guard.system_prompt = v;
-        }
-        if let Some(v) = patch.auto_approve {
-            guard.auto_approve = v;
-        }
-        if let Some(key) = patch.api_key {
-            if key == "-" {
-                guard.api_key.clear();
-            } else if !key.is_empty() {
-                guard.api_key = key;
-            }
-        }
-        guard.clone()
-    };
-    state.store.save_config(&cfg)?;
+/// Refresh the in-memory effective config and drop cached Agents so the next
+/// prompt picks up a changed model / prompt / approval policy.
+async fn refresh_config(state: &SharedState) -> Result<(), ApiError> {
+    let cfg = state.global.effective_config()?;
     state
         .auto_approve
         .store(cfg.auto_approve, Ordering::Relaxed);
+    *state.config.write().await = cfg;
     let sessions = state.sessions.read().await;
     for session in sessions.values() {
         session.invalidate().await;
     }
+    Ok(())
+}
+
+async fn get_config(State(state): State<SharedState>) -> Result<Json<ConfigView>, ApiError> {
+    let cfg = state.global.effective_config()?;
     Ok(Json(ConfigView::from_config(&cfg, &state.addr)))
+}
+
+/// Legacy compatibility endpoint: only the misc KV settings are writable
+/// here. Model / workspace profiles are managed via `/api/settings`.
+async fn put_config(
+    State(state): State<SharedState>,
+    Json(patch): Json<ConfigPatch>,
+) -> Result<Json<ConfigView>, ApiError> {
+    if let Some(prompt) = patch.system_prompt {
+        state.global.set_config("system_prompt", &prompt)?;
+    }
+    if let Some(value) = patch.auto_approve {
+        state.global.set_config("auto_approve", &value.to_string())?;
+    }
+    refresh_config(&state).await?;
+    let cfg = state.global.effective_config()?;
+    Ok(Json(ConfigView::from_config(&cfg, &state.addr)))
+}
+
+async fn get_settings(
+    State(state): State<SharedState>,
+) -> Result<Json<SettingsView>, ApiError> {
+    Ok(Json(state.global.settings_view()?))
+}
+
+/// Whole-settings replacement from the Settings panel. The browser sends back
+/// the complete model/workspace lists; ids missing from the list are removed
+/// from the config DB (their per-workspace SQLite files are left on disk).
+async fn put_settings(
+    State(state): State<SharedState>,
+    Json(patch): Json<SettingsPatch>,
+) -> Result<Json<SettingsView>, ApiError> {
+    let (current_model, current_workspace) = state.global.active_ids()?;
+    let mut kv = HashMap::new();
+    kv.insert(
+        "active_model_id".to_string(),
+        patch
+            .active_model_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_model),
+    );
+    kv.insert(
+        "active_workspace_id".to_string(),
+        patch
+            .active_workspace_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_workspace),
+    );
+    if let Some(prompt) = patch.system_prompt {
+        kv.insert("system_prompt".to_string(), prompt);
+    }
+    if let Some(value) = patch.auto_approve {
+        kv.insert("auto_approve".to_string(), value.to_string());
+    }
+    state
+        .global
+        .replace_settings(patch.models, patch.workspaces, kv)?;
+
+    // A deleted id may have been active: resolve to a valid row and persist it.
+    let (model_id, workspace_id) = state.global.active_ids()?;
+    state.global.set_config("active_model_id", &model_id)?;
+    state
+        .global
+        .set_config("active_workspace_id", &workspace_id)?;
+
+    let wanted = state.global.workspaces()?;
+    {
+        let mut dbs = state.workspaces.write().await;
+        dbs.retain(|id, _| wanted.iter().any(|w| &w.id == id));
+        for w in &wanted {
+            if !dbs.contains_key(&w.id) {
+                match WorkspaceDb::open(w) {
+                    Ok(db) => {
+                        dbs.insert(w.id.clone(), Arc::new(db));
+                    }
+                    Err(err) => tracing::warn!("open workspace {} failed: {err:#}", w.path),
+                }
+            }
+        }
+    }
+    state
+        .sessions
+        .write()
+        .await
+        .retain(|_, session| wanted.iter().any(|w| w.id == session.meta.workspace_id));
+
+    // Re-add sessions from every registered DB. Editing a workspace may change
+    // its id, and re-adding a path brings back sessions stored on that disk.
+    {
+        let dbs = state.workspaces.read().await;
+        let mut sessions = state.sessions.write().await;
+        for db in dbs.values() {
+            for meta in db.list_sessions()? {
+                if !sessions.contains_key(&meta.id) {
+                    sessions.insert(
+                        meta.id.clone(),
+                        Session::new(
+                            db.clone(),
+                            meta,
+                            state.config.clone(),
+                            state.auto_approve.clone(),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    refresh_config(&state).await?;
+    Ok(Json(state.global.settings_view()?))
+}
+
+async fn activate_workspace(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = state
+        .global
+        .workspace_by_id(&id)?
+        .ok_or_else(|| ApiError(anyhow!("工作区 {id} 不存在")))?;
+    state.global.set_config("active_workspace_id", &id)?;
+    refresh_config(&state).await?;
+    Ok(Json(json!({ "ok": true, "workspace": ws })))
 }
 
 // ---------------------------------------------------------------------------
@@ -178,15 +279,46 @@ async fn find_session(state: &SharedState, id: &str) -> Result<Arc<Session>, Api
         .ok_or_else(|| ApiError(anyhow!("会话 {id} 不存在")))
 }
 
-async fn list_sessions(State(state): State<SharedState>) -> Json<Value> {
-    Json(json!({ "sessions": state.store.list_sessions() }))
+/// Sessions are grouped by workspace; every registered workspace gets a group,
+/// even when it has no sessions yet.
+async fn list_sessions(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspaces = state.global.workspaces()?;
+    let (_, active_id) = state.global.active_ids()?;
+    let dbs = state.workspaces.read().await;
+    let mut groups = Vec::new();
+    for w in &workspaces {
+        let sessions = match dbs.get(&w.id) {
+            Some(db) => db.list_sessions()?,
+            None => Vec::new(),
+        };
+        groups.push(json!({
+            "id": w.id,
+            "name": w.name,
+            "path": w.path,
+            "active": w.id == active_id,
+            "sessions": sessions,
+        }));
+    }
+    Ok(Json(json!({
+        "groups": groups,
+        "active_workspace_id": active_id,
+    })))
 }
 
 async fn create_session(
     State(state): State<SharedState>,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let cfg = state.config.read().await.clone();
+    let (_, ws_id) = state.global.active_ids()?;
+    let ws = state
+        .global
+        .workspace_by_id(&ws_id)?
+        .ok_or_else(|| ApiError(anyhow!("当前工作区不存在")))?;
+    let db = state
+        .workspace_db(&ws_id)
+        .await
+        .ok_or_else(|| ApiError(anyhow!("工作区数据库未就绪：{}", ws.path)))?;
+    let cfg = state.global.effective_config()?;
     let meta = SessionMeta {
         id: format!("s-{}", Uuid::new_v4().simple()),
         title: req.title.unwrap_or_else(|| "新会话".into()),
@@ -197,11 +329,12 @@ async fn create_session(
         } else {
             cfg.model_id.clone()
         },
-        workspace: cfg.workspace.clone(),
+        workspace_id: ws.id.clone(),
+        workspace: ws.path.clone(),
     };
-    state.store.save_meta(&meta)?;
+    db.save_meta(&meta)?;
     let session = Session::new(
-        state.store.clone(),
+        db,
         meta.clone(),
         state.config.clone(),
         state.auto_approve.clone(),
@@ -216,6 +349,21 @@ async fn create_session(
         .await
         .insert(meta.id.clone(), session);
     Ok(Json(json!(meta)))
+}
+
+fn short_title(text: &str) -> String {
+    let clean: String = text
+        .lines()
+        .next()
+        .unwrap_or(text)
+        .chars()
+        .take(26)
+        .collect();
+    if clean.is_empty() {
+        "新会话".into()
+    } else {
+        clean
+    }
 }
 
 async fn rename_session(
@@ -240,8 +388,8 @@ async fn delete_session(
 ) -> Result<Json<Value>, ApiError> {
     let session = state.sessions.write().await.remove(&id);
     if let Some(session) = session.as_ref() {
-        // Abort first: a running agent's tail events would otherwise recreate
-        // events.jsonl / messages.json after the directory was removed.
+        // Abort first: a running agent's tail writes would otherwise leave
+        // orphan event/message rows behind after the session row is gone.
         session.cancel().await;
         for _ in 0..100 {
             if !session.is_running() {
@@ -250,24 +398,14 @@ async fn delete_session(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         session.bus.mark_deleted();
-    }
-    state.store.delete_session(&id)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-fn short_title(text: &str) -> String {
-    let clean: String = text
-        .lines()
-        .next()
-        .unwrap_or(text)
-        .chars()
-        .take(26)
-        .collect();
-    if clean.is_empty() {
-        "新会话".into()
+        session.store.delete_session(&id)?;
     } else {
-        clean
+        // Session not in memory (e.g. workspace removed earlier): best effort.
+        for db in state.workspaces.read().await.values() {
+            let _ = db.delete_session(&id);
+        }
     }
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn post_prompt(
@@ -315,9 +453,7 @@ async fn post_approve(
     Json(req): Json<ApproveRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let session = find_session(&state, &id).await?;
-    let resolved = session
-        .approvals
-        .resolve(&req.request_id, req.allow);
+    let resolved = session.approvals.resolve(&req.request_id, req.allow);
     Ok(Json(json!({ "ok": resolved })))
 }
 

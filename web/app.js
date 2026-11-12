@@ -26,7 +26,8 @@ const EMPTY_HTML = `
   </div>`;
 
 const S = {
-  sessions: [], currentId: null, es: null, lastSeq: 0, config: null,
+  sessions: [], groups: [], activeWorkspaceId: '', currentId: null,
+  es: null, lastSeq: 0, config: null, settings: null,
   busy: false, tab: 'timeline', streaming: null, replaying: true,
   tools: [], toolIndex: new Map(), approvals: new Map(), diffs: [],
   domCounter: 0, tree: [], selectedFile: null,
@@ -180,16 +181,14 @@ async function loadConfig() {
 
 async function loadSessions() {
   const data = await api('/api/sessions');
-  S.sessions = data.sessions || [];
+  S.groups = data.groups || [];
+  S.sessions = S.groups.flatMap((g) => g.sessions || []);
+  S.activeWorkspaceId = data.active_workspace_id || '';
   renderSessions();
 }
 
-function renderSessions() {
-  const list = $('#session-list');
-  const current = S.sessions.find((s) => s.id === S.currentId);
-  if (current) $('#session-title').textContent = current.title;
-  if (!S.sessions.length) { list.innerHTML = '<div class="pane-empty">暂无会话</div>'; return; }
-  list.innerHTML = S.sessions.map((s) => `
+function sessionItemHtml(s) {
+  return `
     <div class="session-item ${s.id === S.currentId ? 'active' : ''}" data-id="${esc(s.id)}">
       <span class="s-icon">&#9671;</span>
       <span class="s-title">${esc(s.title)}</span>
@@ -198,6 +197,28 @@ function renderSessions() {
         <button class="s-act" data-act="rename" title="重命名">&#9998;</button>
         <button class="s-act delete" data-act="delete" title="删除会话">&#10005;</button>
       </span>
+    </div>`;
+}
+
+function renderSessions() {
+  const list = $('#session-list');
+  const current = S.sessions.find((s) => s.id === S.currentId);
+  if (current) $('#session-title').textContent = current.title;
+  if (!S.groups.length) {
+    list.innerHTML = '<div class="pane-empty">暂无工作区，请在设置中添加</div>';
+    return;
+  }
+  list.innerHTML = S.groups.map((g) => `
+    <div class="session-group">
+      <div class="group-head ${g.active ? 'active' : ''}" title="${esc(g.path)}">
+        <span class="g-dot"></span><span class="g-name">${esc(g.name)}</span>
+        ${g.active
+          ? '<span class="g-current">当前</span>'
+          : `<button class="g-activate" data-ws="${esc(g.id)}">切换</button>`}
+      </div>
+      ${(g.sessions || []).length
+        ? (g.sessions || []).map(sessionItemHtml).join('')
+        : '<div class="group-empty">暂无会话</div>'}
     </div>`).join('');
   list.querySelectorAll('.session-item').forEach((el) => {
     const meta = S.sessions.find((s) => s.id === el.dataset.id);
@@ -211,6 +232,20 @@ function renderSessions() {
       };
     });
   });
+  list.querySelectorAll('.g-activate').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); activateWorkspace(btn.dataset.ws); };
+  });
+}
+
+async function activateWorkspace(id) {
+  try {
+    await api(`/api/workspaces/${encodeURIComponent(id)}/activate`, { method: 'POST', body: '{}' });
+    S.activeWorkspaceId = id;
+    await Promise.all([loadConfig(), loadSessions(), loadTree()]);
+    $('#composer-hint').textContent = '已切换当前工作区';
+  } catch (err) {
+    appendNote(`切换工作区失败：${err.message}`, 'error');
+  }
 }
 
 // Inline rename: Enter / blur commits, Esc cancels. Re-render afterwards so
@@ -241,7 +276,7 @@ function startRename(el, meta) {
         appendNote(`重命名失败：${err.message}`, 'error');
       }
     }
-    renderSessions();
+    try { await loadSessions(); } catch (_) { renderSessions(); }
   };
   input.onclick = (e) => e.stopPropagation();
   input.onkeydown = (e) => {
@@ -256,14 +291,13 @@ async function deleteSession(meta) {
   if (!window.confirm(`删除会话「${meta.title}」？\n该会话的事件日志与上下文会一并删除，不可恢复。`)) return;
   try {
     await api(`/api/sessions/${encodeURIComponent(meta.id)}`, { method: 'DELETE' });
-    S.sessions = S.sessions.filter((s) => s.id !== meta.id);
-    if (S.currentId === meta.id) {
-      if (S.es) { S.es.close(); S.es = null; }
+    const wasCurrent = S.currentId === meta.id;
+    if (wasCurrent && S.es) { S.es.close(); S.es = null; }
+    await loadSessions();
+    if (wasCurrent) {
       S.currentId = null;
       const next = S.sessions[0] || await createSession();
       selectSession(next.id);
-    } else {
-      renderSessions();
     }
   } catch (err) {
     appendNote(`删除失败：${err.message}`, 'error');
@@ -272,14 +306,29 @@ async function deleteSession(meta) {
 
 async function createSession() {
   const meta = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ title: '新会话' }) });
-  S.sessions.unshift(meta);
-  renderSessions();
+  await loadSessions();
   return meta;
 }
 
-function selectSession(id) {
-  const meta = S.sessions.find((s) => s.id === id);
+async function selectSession(id) {
+  let meta = S.sessions.find((s) => s.id === id);
   if (!meta) return;
+  // Selecting a session from another workspace also makes that workspace
+  // active, so the file tree and new sessions follow the conversation.
+  if (meta.workspace_id && meta.workspace_id !== S.activeWorkspaceId) {
+    try {
+      await api(`/api/workspaces/${encodeURIComponent(meta.workspace_id)}/activate`, {
+        method: 'POST', body: '{}',
+      });
+      S.activeWorkspaceId = meta.workspace_id;
+      await loadConfig();
+      await loadSessions();
+      await loadTree();
+      meta = S.sessions.find((s) => s.id === id) || meta;
+    } catch (err) {
+      appendNote(`切换工作区失败：${err.message}`, 'error');
+    }
+  }
   if (S.es) { S.es.close(); S.es = null; }
   S.currentId = id;
   S.lastSeq = 0;
@@ -671,37 +720,124 @@ async function cancelRun() {
   } catch (err) { appendNote(`中断失败：${err.message}`, 'error'); }
 }
 
+// ── settings (global config.sqlite) ───────────────────────────────────────
+function settingsField(kind, idx, field, label, value, opts = {}) {
+  const control = opts.options
+    ? `<select data-kind="${kind}" data-idx="${idx}" data-field="${field}">${opts.options
+        .map(([v, t]) => `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(t)}</option>`)
+        .join('')}</select>`
+    : `<input type="${opts.type || 'text'}" data-kind="${kind}" data-idx="${idx}" data-field="${field}"
+         value="${esc(value ?? '')}" placeholder="${esc(opts.placeholder || '')}" autocomplete="off" />`;
+  return `<label class="field ${opts.wide ? 'wide' : ''}"><span>${esc(label)}</span>${control}</label>`;
+}
+
+function renderSettingsList() {
+  const st = S.settings;
+  if (!st) return;
+  const models = st.models || [];
+  $('#model-list').innerHTML = models.map((m, i) => `
+    <div class="settings-card ${m.id === st.active_model_id ? 'active' : ''}">
+      <div class="sc-head">
+        <button class="sc-current" data-kind="model" data-idx="${i}">
+          ${m.id === st.active_model_id ? '● 当前模型' : '○ 设为当前'}</button>
+        <span class="sc-meta">${esc(m.provider)} · ${esc(m.model_id || '—')}</span>
+        <button class="sc-del" data-kind="model" data-idx="${i}" title="删除模型">✕</button>
+      </div>
+      <div class="sc-grid">
+        ${settingsField('model', i, 'name', '名称', m.name)}
+        ${settingsField('model', i, 'provider', 'Provider', m.provider, {
+          options: [['faux', 'faux · 离线演示'], ['openai', 'openai · OpenAI 兼容']],
+        })}
+        ${settingsField('model', i, 'model_id', '模型 ID', m.model_id, { placeholder: 'deepseek-chat' })}
+        ${settingsField('model', i, 'base_url', 'Base URL', m.base_url, { placeholder: 'https://api.deepseek.com/v1' })}
+        ${settingsField('model', i, 'api_key',
+          `API Key ${m.api_key_set ? `已保存 ${m.api_key_masked}` : '未配置'}`,
+          m.api_key || '', { type: 'password', placeholder: '留空不修改 · 输入 - 清除', wide: true })}
+      </div>
+    </div>`).join('') || '<div class="pane-empty">暂无模型，点右上角新增</div>';
+
+  const workspaces = st.workspaces || [];
+  $('#workspace-list').innerHTML = workspaces.map((w, i) => `
+    <div class="settings-card ${w.id === st.active_workspace_id ? 'active' : ''}">
+      <div class="sc-head">
+        <button class="sc-current" data-kind="workspace" data-idx="${i}">
+          ${w.id === st.active_workspace_id ? '● 当前工作区' : '○ 设为当前'}</button>
+        <span class="sc-meta">${esc(w.path)}</span>
+        <button class="sc-del" data-kind="workspace" data-idx="${i}" title="删除工作区">✕</button>
+      </div>
+      <div class="sc-grid">
+        ${settingsField('workspace', i, 'name', '名称', w.name)}
+        ${settingsField('workspace', i, 'path', '绝对路径', w.path, { placeholder: 'D:\\workspace_rust\\rcode' })}
+      </div>
+    </div>`).join('') || '<div class="pane-empty">暂无工作区，点右上角新增</div>';
+
+  $$('#model-list [data-field], #workspace-list [data-field]').forEach((el) => {
+    const apply = () => {
+      const list = el.dataset.kind === 'model' ? S.settings.models : S.settings.workspaces;
+      const item = list[Number(el.dataset.idx)];
+      if (item) item[el.dataset.field] = el.value;
+    };
+    el.oninput = apply;
+    el.onchange = apply;
+  });
+  $$('.sc-current').forEach((btn) => {
+    btn.onclick = () => {
+      const isModel = btn.dataset.kind === 'model';
+      const list = isModel ? S.settings.models : S.settings.workspaces;
+      const key = isModel ? 'active_model_id' : 'active_workspace_id';
+      const item = list[Number(btn.dataset.idx)];
+      if (item) S.settings[key] = item.id;
+      renderSettingsList();
+    };
+  });
+  $$('.sc-del').forEach((btn) => {
+    btn.onclick = () => {
+      const isModel = btn.dataset.kind === 'model';
+      const list = isModel ? S.settings.models : S.settings.workspaces;
+      const key = isModel ? 'active_model_id' : 'active_workspace_id';
+      const [gone] = list.splice(Number(btn.dataset.idx), 1);
+      if (gone && S.settings[key] === gone.id) S.settings[key] = list[0]?.id || '';
+      renderSettingsList();
+    };
+  });
+}
+
 async function openSettings() {
   try {
-    const c = await api('/api/config');
-    S.config = c;
-    $('#cfg-provider').value = c.provider;
-    $('#cfg-model').value = c.model_id;
-    $('#cfg-base').value = c.base_url;
-    $('#cfg-key').value = '';
-    $('#cfg-workspace').value = c.workspace;
-    $('#cfg-prompt').value = c.system_prompt;
-    $('#cfg-auto').checked = c.auto_approve;
-    $('#cfg-status').textContent = c.api_key_set ? `已保存 ${c.api_key_masked}` : '未配置密钥';
+    S.settings = await api('/api/settings');
+    $('#cfg-prompt').value = S.settings.system_prompt || '';
+    $('#cfg-auto').checked = !!S.settings.auto_approve;
+    renderSettingsList();
+    $('#cfg-status').textContent =
+      `${S.settings.models.length} 个模型 · ${S.settings.workspaces.length} 个工作区`;
     $('#settings').classList.remove('hidden');
-  } catch (err) { appendNote(`读取配置失败：${err.message}`, 'error'); }
+  } catch (err) { appendNote(`读取设置失败：${err.message}`, 'error'); }
 }
 
 async function saveSettings() {
+  if (!S.settings) return;
   const patch = {
-    provider: $('#cfg-provider').value,
-    model_id: $('#cfg-model').value.trim(),
-    base_url: $('#cfg-base').value.trim(),
-    api_key: $('#cfg-key').value,
-    workspace: $('#cfg-workspace').value.trim(),
+    models: (S.settings.models || []).map((m) => ({
+      id: m.id, name: m.name, provider: m.provider, model_id: m.model_id || '',
+      base_url: m.base_url || '', api_key: m.api_key || '',
+      enabled: m.enabled !== false, sort_order: m.sort_order || 0,
+      created_at: m.created_at || 0,
+    })),
+    workspaces: (S.settings.workspaces || []).map((w) => ({
+      id: w.id, name: w.name, path: w.path, created_at: w.created_at || 0,
+      last_used_at: w.last_used_at || 0,
+    })),
+    active_model_id: S.settings.active_model_id,
+    active_workspace_id: S.settings.active_workspace_id,
     system_prompt: $('#cfg-prompt').value,
     auto_approve: $('#cfg-auto').checked,
   };
   try {
-    await api('/api/config', { method: 'PUT', body: JSON.stringify(patch) });
-    await loadConfig();
-    await loadTree();
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });
     $('#settings').classList.add('hidden');
+    await loadConfig();
+    await loadSessions();
+    await loadTree();
     appendNote('配置已保存，下一次提问起生效');
   } catch (err) {
     $('#cfg-status').textContent = `保存失败：${err.message}`;
@@ -719,6 +855,24 @@ function bindUI() {
     if (meta && el) startRename(el, meta);
   };
   $('#refresh-tree').onclick = loadTree;
+  $('#add-model').onclick = () => {
+    if (!S.settings) return;
+    const id = `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    S.settings.models.push({
+      id, name: '新模型', provider: 'openai', model_id: '', base_url: '',
+      api_key: '', api_key_set: false, api_key_masked: '', enabled: true,
+      sort_order: S.settings.models.length, created_at: 0,
+    });
+    renderSettingsList();
+  };
+  $('#add-workspace').onclick = () => {
+    if (!S.settings) return;
+    const id = `w-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    S.settings.workspaces.push({
+      id, name: '新工作区', path: '', created_at: 0, last_used_at: 0,
+    });
+    renderSettingsList();
+  };
   $('#btn-send').onclick = sendPrompt;
   $('#btn-cancel').onclick = cancelRun;
   $('#btn-settings').onclick = openSettings;

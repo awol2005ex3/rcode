@@ -7,16 +7,17 @@
 1. **用户自己测试**。助手不编写/运行端到端脚本、不做回归验证、不反复刷接口。交付前只需要保证 `cargo build` 通过（改了 `web/app.js` 可加一次 `node --check`），然后重启服务交给用户。用户反馈现象后按现象定位，不要先跑一遍复现。
 2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把三个静态文件编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。
 3. **本机产物路径**：全局 `~/.cargo/config.toml` 设了 `target-dir = "D:/cargo-target"`，可执行文件是 `D:/cargo-target/debug/rcode.exe`，**不在**项目 `target/`。别再去项目目录找 exe。
-4. 服务默认 `127.0.0.1:7878`；会话数据在项目 `.rcode/sessions/<id>/`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
+4. 服务默认 `127.0.0.1:7878`；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
 5. 后台任务里的长驻服务可能被宿主在轮次结束时回收，报 `exit 1` 且 stderr 为空时先查端口和进程再判断，不要当成崩溃去改代码。长时间测试建议用户自己在终端启动。
 
 ## 2. 产品边界
 
 - 目标：用 rpi 库替代 dsh 的插件内核，做 Web 形态编码 Agent。**明确不做插件体系**，不要引入插件注册、扩展点、动态加载。
 - 已交付的四大能力（会话回放、工具时间线、文件树与 diff、审批与取消）是验收基线，改动不得让其中任何一个失效。
-- 依赖只用 `rpi-ai` / `rpi-agent` / `rpi-tools` 三个核心 crate：
+- Agent 内核只用 `rpi-ai` / `rpi-agent` / `rpi-tools` 三个核心 crate：
   - 不要引入 `rpi-harness`（会话树/JSONL 面向 CLI，Web 场景过重）；
   - 不要依赖 `rpi-runtime::builtin_catalog()`（`pub(crate)`，外部不可用）。
+- 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `config` 三表 + 每工作区 `session` / `events` / `messages` 三表。
 - 前端保持零构建：原生 JS + CSS，不引入框架、打包器、CDN、npm 依赖。
 
 ## 3. 分层与模块职责
@@ -24,24 +25,27 @@
 ```
 浏览器 (web/app.js)  --SSE/REST-->  api.rs
                                       |
-             +------------------------+------------------------+
-             |                        |                        |
-         session.rs              workspace.rs              store.rs
-       (Agent 生命周期)         (文件树/diff)          (.rcode 落盘)
-             |                                             ^
-        events.rs (EventBus / ApprovalBroker / ToolTimings) |
-             |                                             |
-        tools.rs (GuardedTool + 平台命令工具) ---------------+
+             +------------------------+---------------------------+
+             |                        |                           |
+         session.rs              workspace.rs                 store.rs
+       (Agent 生命周期)         (文件树/diff)      GlobalDb ~/.rcode/config.sqlite
+             |                                    WorkspaceDb <ws>/.rcode/workspace.sqlite
+        events.rs (EventBus / ApprovalBroker / ToolTimings)   ^
+             |                                               |
+        tools.rs (GuardedTool + 平台命令工具) -----------------+
              |
         rpi-agent / rpi-ai / rpi-tools
 ```
+
+`AppState` 持有：`global: Arc<GlobalDb>`、`workspaces: RwLock<HashMap<workspace_id, Arc<WorkspaceDb>>>`、
+`config: SharedConfig`（由 DB 解析出的**内存投影**）、`sessions`（所有工作区的会话，扁平 map）。
 
 | 文件 | 唯一职责 | 不要往里塞 |
 | --- | --- | --- |
 | `main.rs` | 读环境变量、装配 `AppState`、恢复历史会话、绑定端口 | 业务逻辑、路由 |
 | `api.rs` | HTTP 路由、参数校验、`ApiError`、SSE 流编排、静态资源 | Agent 事件映射 |
-| `protocol.rs` | 前后端共享的数据结构、默认配置、系统提示词 | IO |
-| `store.rs` | `.rcode/` 下 config/meta/events/messages 的读写 | 事件编号、广播 |
+| `protocol.rs` | WireEvent、Model/Workspace/Settings 结构、默认提示词、脱敏 | IO |
+| `store.rs` | 两个 SQLite 库的表结构与全部 CRUD、effective config 解析 | 事件编号、广播 |
 | `events.rs` | 事件编号与广播、审批 broker、工具计时 | 业务语义 |
 | `session.rs` | Agent 构建与缓存、`AgentEvent` → `WireEvent`、取消、上下文恢复 | 文件 IO 细节 |
 | `tools.rs` | 工具组装、审批门、快照 diff、平台命令工具 | HTTP |
@@ -50,7 +54,7 @@
 
 ## 4. 不可破坏的不变量
 
-1. **事件日志 append-only**：`events.jsonl` 只追加，不重写、不删行、不重排。`EventBus::emit` 必须**先写盘成功再广播**，否则 SSE 重连会丢事件。`seq` 从 `store.last_seq()` 初始化、单调递增；前端靠 `seq > lastSeq` 去重。
+1. **事件流 append-only**：`events` 表只 INSERT，不 UPDATE / 不逐行 DELETE（删会话时整会话事务删除除外）。`EventBus::emit` 必须**先写库成功再广播**，否则 SSE 重连会丢事件。主键 `(session_id, seq)`；seq 由 `EventBus` 的 `AtomicU64` 分配、启动时用 `WorkspaceDb::last_seq(id)` 初始化、会话内单调递增；前端靠 `seq > lastSeq` 去重。
 2. **先订阅，再回放 / 再 prompt**：SSE 里 `bus.tx.subscribe()` 在遍历 `history_since` 之前；`session.rs` 里 `agent.subscribe()` 在 `prompt()` 之前。调换顺序会产生事件空洞。
 3. **广播滞后要补齐**：`RecvError::Lagged` 时用 `history_since(last)` 重放，不能只丢一句日志。
 4. **`AgentEvent` 不实现 `Serialize`**，一律经 `map_agent_event` 转成 `WireEvent`；不要把 rpi 内部类型直接塞进 payload 期望前端能解析。
@@ -60,11 +64,28 @@
 8. **取消要干净**：`cancel()` = `agent.abort()` + 保存消息 + `cancel_requested = true` + `approvals.reject_all()` + `cancelled` 事件。`do_run` 在 `cancel_requested` 为真时停止转发尾部事件，避免中断后继续刷空转轮次；下一轮 `run_prompt` 必须把标志复位。
 9. **`JoinHandle` 只能被 poll 一次**：`tokio::select!` 里已完成的任务若再 `timeout(handle).await` 会 panic `JoinHandle polled after completion`，导致 `save_messages` 和 `status idle` 静默不执行。用 `prompt_finished` 标志保护（当前实现已修，别改回去）。
 10. **拒绝审批返回 `Ok(...)`，不是 `Err`**：`GuardedTool` 用 `AgentToolResult::text("工具 X 未执行：原因…")` 让模型知道被拒并自行调整，不要抛 `AgentError` 触发重试风暴。审批等待有 300 秒超时。
-11. **API Key 不回显**：`GET /api/config` 只给 `ConfigView`（`api_key_set` + 掩码）；`PUT` 时 `""` 表示保持、`"-"` 表示清除。任何新增接口都不要把 `AppConfig` 整个 `Json(...)` 出去。
+11. **API Key 不回显**：`GET /api/settings` 只给 `ModelView`（`api_key_set` + `api_key_masked`），`GET /api/config` 给 `ConfigView`；`PUT /api/settings` 中 `api_key` 为空表示保留库中原值、`"-"` 表示清除。任何接口都不要把 `AppConfig` / `ModelConfig` 整个 `Json(...)` 出去。
 12. **路径安全**：Web 文件 API 一律走 `workspace::safe_join`（拒绝绝对路径、`..`、越界）。Windows `canonicalize()` 会返回 `\\?\` 前缀，`main.rs` 已做回落，别在 UI 里直接显示 verbatim 路径。
-13. **上下文恢复与界面回放是两套数据**：`messages.json`（`Vec<AgentMessage>`）喂给 `AgentBuilder::messages`，`events.jsonl` 供前端重建。不要合并、不要从事件日志反推上下文。
-14. **删除会话的顺序不可调换**：`DELETE /api/sessions/{id}` 必须 `cancel()`（中断运行中的 Agent）→ 等待 `running` 结束 → `bus.mark_deleted()` → `store.delete_session()`。否则后台任务收尾的 `save_messages` / `emit` 会把刚删掉的 `events.jsonl`、`messages.json` 和目录重新创建出来。`EventBus::emit`（含 `io_lock` 内的二次检查）与 `Session` 的 `invalidate` / `do_run` 收尾都要判断 `is_deleted()`。`Store::delete_session` 对 id 有 `[A-Za-z0-9_-]` 白名单校验，**不要去掉**——它阻止构造 id 逃出 `sessions_dir`。
-15. **重命名只改 `meta.json`，不碰事件日志**：`Session::rename` 更新内存 title 并重写 meta；`list_sessions` 从磁盘读 meta，所以不要只改内存。首次 prompt 的自动命名只在 title 仍为「新会话」时触发，用户手动改名后不得被覆盖。
+13. **上下文恢复与界面回放是两套数据**：`messages` 表（一行一条 `AgentMessage`，按 `idx` 排序）喂给 `AgentBuilder::messages`，`events` 表供前端重建。不要合并、不要从事件流反推上下文。
+14. **删除会话的顺序不可调换**：`DELETE /api/sessions/{id}` 必须 `cancel()`（中断运行中的 Agent）→ 等待 `running` 结束 → `bus.mark_deleted()` → `WorkspaceDb::delete_session()`（单事务删 `session` / `events` / `messages` 三张表的对应行）。否则后台任务收尾的 `save_messages` / `emit` 会写入孤儿行。`EventBus::emit` 与 `Session` 的 `invalidate` / `do_run` 收尾都要判断 `is_deleted()`。
+15. **重命名只改 `session.title`**：`Session::rename` 更新内存 title 并 `UPDATE session`；`GET /api/sessions` 直接从各 `WorkspaceDb` 读表（权威数据源），不要只改内存、不要重建事件流。首次 prompt 的自动命名只在 title 仍为「新会话」时触发，用户手动改名后不得被覆盖。
+16. **配置只在 SQLite，不在内存常量里**：`AppConfig` 是 `GlobalDb::effective_config()` 从 `models` / `workspaces` / `config` 三表解析出的**内存投影**，不是持久化对象。运行期改配置必须走 `PUT /api/settings` → `replace_settings`（单事务）→ `refresh_config`（更新 `SharedConfig`、`auto_approve`、invalidate 所有 Agent）。
+17. **模型/工作区可多条，active id 必须有效**：`active_model_id` / `active_workspace_id` 存在 `config` 表；`active_ids()` 会校验并在失效时回退到第一行。`put_settings` 保存后必须重新解析并回写这两个 id，避免指向被删掉的行。
+18. **会话始终绑定自己的工作区**：每个 `Session` 持有自己的 `Arc<WorkspaceDb>` 和 `workspace_path`，Agent 工具在该会话**创建时**的工作区运行，不要改用全局 active workspace。active workspace 只决定「新建会话的归属」与「文件树/文件预览根目录」；点选别的分组的会话时，前端先 `POST /api/workspaces/{id}/activate` 同步。
+19. **设置保存后必须重建工作区连接与会话内存**：`put_settings` 要 `retain` 掉不属于新列表的 session、`WorkspaceDb::open` 新路径，再从所有 DB `list_sessions()` 补齐内存 Session（否则前端看得到会话但 `find_session` 返回 404）。移除工作区**不删磁盘上的 `workspace.sqlite`**，重新添加同一路径可恢复会话。
+
+### 4.1 SQLite 表结构速查
+
+| 库 | 表 | 关键列 |
+| --- | --- | --- |
+| 全局 `~/.rcode/config.sqlite` | `models` | `id, name, provider, model_id, base_url, api_key, enabled, sort_order, created_at` |
+| | `workspaces` | `id, name, path, created_at, last_used_at` |
+| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `system_prompt` / `auto_approve`） |
+| 工作区 `<path>/.rcode/workspace.sqlite` | `session` | `id, title, created_at, updated_at, provider, model, workspace_id, workspace, status` |
+| | `events` | `session_id, seq, ts, type, payload`，主键 `(session_id, seq)` |
+| | `messages` | `session_id, idx, json`，主键 `(session_id, idx)` |
+
+首次建库由 `GlobalDb::seed()` 播种一个 `faux` 模型和以启动目录为路径的工作区；`OPENAI_*` 环境变量只在首次播种时额外生成一个 `openai` 模型，**之后不再读环境变量覆盖 DB**。旧 `config.json` / `sessions/` 数据不迁移。所有连接用 `Arc<Mutex<Connection>>`，锁毒化时用 `unwrap_or_else(|e| e.into_inner())`；批量写用事务。
 
 ## 5. 平台命令工具（用户明确指定，不得改回 bash-only）
 
@@ -90,15 +111,16 @@
 6. `README.md` 的事件表 — 补一行；
 7. 若事件代表运行态变化，确认 `setState` / `replay_end` 的状态恢复逻辑仍正确。
 
-`replay_end` 是 SSE 流里现造的控制事件，**不落盘、不经过 EventBus**，payload 只有 `{"running": bool}`。别把它当成需要持久化的业务事件。
+`replay_end` 是 SSE 流里现造的控制事件，**不写入 `events` 表、不经过 EventBus**，payload 只有 `{"running": bool}`。别把它当成需要持久化的业务事件。
 
 ## 7. 扩展指南
 
 - **加工具**：在 `tools.rs::build_tools` 里 `create_*_tool(&ctx, ...)` 加入 `raw`，`GuardedTool` 会自动包装；判断是否需要进 `needs_approval`；若会改文件，扩展 `GuardedTool::snapshot`（当前只识别 `write` / `edit` 且依赖 `params["path"]`）才能生成 diff；同步 `README.md` 与 `DEFAULT_SYSTEM_PROMPT` 的工具列表。
-- **加 provider**：在 `session.rs::build_agent` 的 `(provider, model)` 分支里加；`provider` 必须能转成 `Arc<dyn Provider>`，模型用 `Model::new(...)` 并配好 `Api`；`protocol.rs` 的 `AppConfig.provider` 和设置页下拉同步加选项。注意 `make_stream_fn` 负责把 async `stream_simple` 桥接到同步 `StreamFn`（返回 consumer 立刻交回、spawn 任务推事件），换 provider 不要破坏这个桥。
+- **加 provider**：在 `session.rs::build_agent` 的 `(provider, model)` 分支里加；`provider` 必须能转成 `Arc<dyn Provider>`，模型用 `Model::new(...)` 并配好 `Api`；同时把新值加进设置页 `renderSettingsList` 的 provider 下拉（`models.provider` 是自由文本，DB 不校验枚举）。注意 `make_stream_fn` 负责把 async `stream_simple` 桥接到同步 `StreamFn`（返回 consumer 立刻交回、spawn 任务推事件），换 provider 不要破坏这个桥。
 - **加 REST 接口**：`api.rs::router` 注册路由，返回 `Result<Json<Value>, ApiError>`（错误统一 400 + `{"error":...}`）；文件相关一律走 `workspace_path()` + `safe_join`。
-- **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`delete_session` 的 id 校验与目录删除）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写盘）、`web/app.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
-- **加配置字段**：`AppConfig`（含 `Default`）、`ConfigPatch`、`ConfigView::from_config`、`api.rs::put_config`、`store.rs` 无需改（整份 JSON 存取）、设置页表单 + `web/app.js` 的保存逻辑，五处都要动。
+- **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`WorkspaceDb::rename` / `delete_session` 三表事务）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写库）、`web/app.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
+- **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `SettingsView` / `SettingsPatch`、`GlobalDb::effective_config()` / `settings_view()`、`api.rs::put_settings` 里 `kv` 的组装，以及设置页 `index.html` 表单 + `web/app.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。
+- **改设置面板**：模型/工作区列表由 `renderSettingsList()` 渲染，`data-kind` / `data-idx` / `data-field` 三个属性驱动就地编辑；重渲染会重建 DOM，所以输入值必须实时写回 `S.settings`（`oninput` / `onchange`），否则「设为当前」「删除」后用户填写的内容会丢。新增行要给一个非空临时 id，否则无法被设为当前。
 - **改 `faux` 演示**：`demo_steps` 里每个 `FauxStep` 对应一次 `stream_simple` 调用（一次工具回合 = 一步），改动步数要确认最后一轮仍是文本回复，否则 Agent 可能不停调用工具；每次 prompt 前会 `script.set_responses(...)` 重置共享队列。
 
 ## 8. 编码风格
@@ -129,8 +151,11 @@
 | 改了 `web/app.js` 页面没变化 | 忘记 `cargo build` + 重启 |
 | 界面显示 `\\?\D:\...` | `canonicalize()` 的 verbatim 路径，用 `main.rs` 的回落逻辑 |
 | 回放后出现还能点的「允许执行」 | `S.replaying` / `replay_end` 逻辑被破坏（见不变量 7） |
-| 旧会话里仍显示历史报错 | 事件日志是 append-only 历史，重启不会抹掉；测试请新建会话 |
-| 删除会话后目录/事件日志又出现 | 后台任务尾部写盘重建；按不变量 14 的顺序处理并置 `mark_deleted()` |
+| 旧会话里仍显示历史报错 | `events` 表是 append-only 历史，重启不会抹掉；测试请新建会话 |
+| 删除会话后出现孤儿事件/消息行 | 后台任务尾部写库；按不变量 14 的顺序处理并置 `mark_deleted()` |
+| 保存设置后点会话报「会话不存在」 | `put_settings` 重建工作区连接后没有从各 DB 补齐内存 Session（见不变量 19） |
+| 切换模型后下一次提问仍用旧模型 | 忘记 `refresh_config()` / `Session::invalidate()`；`AppConfig` 只是内存投影 |
+| 多标签页同时保存设置互相覆盖 | `/api/settings` 是整份列表提交，没有版本号或合并逻辑；当前设计如此 |
 | 演示没生成 diff | `faux` 写入内容带时间戳，通常只在上一次内容完全相同时才不产生 diff（属正常） |
 | `cargo add 多 crate --features pkg/feat` 报错 | 本机 cargo 1.99 上的已知行为，直接编辑 `Cargo.toml` 更省事 |
 
@@ -139,11 +164,12 @@
 提交/交付前逐项确认：
 
 - [ ] `cargo build` 通过、无新增警告；改过 JS 时 `node --check web/app.js` 通过。
-- [ ] 事件日志仍 append-only、seq 单调、先写盘再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`。
+- [ ] `events` 表仍 append-only、seq 单调、先写库再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`。
 - [ ] 审批门覆盖新增的敏感工具；审批卡片渲染仍然幂等、null-safe。
 - [ ] 取消路径仍然 `abort` + `reject_all` + 抑制尾部事件 + 复位标志。
-- [ ] 会话删除仍是「先中断 → `mark_deleted` → 删目录」，id 白名单未被绕过；重命名仍同步 `meta.json` 且不改事件日志。
-- [ ] 配置变更后 `Session::invalidate()` 生效；新字段未泄漏 `api_key`。
+- [ ] 会话删除仍是「先中断 → `mark_deleted` → 三表事务删除」；重命名仍 `UPDATE session.title` 且不改 `events`。
+- [ ] 设置保存走 `replace_settings` 单事务，`active_*_id` 已校验回写，工作区连接与内存 Session 已补齐；新字段未泄漏 `api_key`。
+- [ ] 每个 Session 仍用自己的 `workspace_path` 构建 Agent，未被全局 active workspace 覆盖。
 - [ ] 平台命令工具策略未被破坏，POSIX 无 bash 的容器仍可降级。
 - [ ] `README.md` 的 API/事件/配置表与本文件的不变量描述同步更新。
 - [ ] 没有引入插件体系、`rpi-harness`、`rpi-runtime`、前端构建工具或无关依赖。

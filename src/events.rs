@@ -11,31 +11,29 @@ use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::protocol::WireEvent;
-use crate::store::Store;
+use crate::store::WorkspaceDb;
 
 const BROADCAST_CAPACITY: usize = 512;
 
 pub struct EventBus {
     pub tx: broadcast::Sender<WireEvent>,
     seq: AtomicU64,
-    store: Store,
+    store: Arc<WorkspaceDb>,
     session_id: String,
-    io_lock: Mutex<()>,
-    /// Once a session is deleted, its still-running task must not recreate
-    /// `events.jsonl` / `messages.json` after the directory was removed.
+    /// Once a session is deleted, its still-running task must not write new
+    /// `events` / `messages` rows for the removed session id.
     deleted: AtomicBool,
 }
 
 impl EventBus {
-    pub fn open(store: Store, session_id: &str) -> Self {
+    pub fn open(store: Arc<WorkspaceDb>, session_id: &str) -> Self {
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
-        let last = store.last_seq(session_id);
+        let last = store.last_seq(session_id).unwrap_or(0);
         Self {
             tx,
             seq: AtomicU64::new(last),
             store,
             session_id: session_id.to_string(),
-            io_lock: Mutex::new(()),
             deleted: AtomicBool::new(false),
         }
     }
@@ -54,16 +52,10 @@ impl EventBus {
         if self.is_deleted() {
             return event;
         }
-        {
-            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Re-check under the IO lock: a delete may have landed between the
-            // fast check above and actually opening the log file.
-            if self.is_deleted() {
-                return event;
-            }
-            if let Err(err) = self.store.append_event(&self.session_id, &event) {
-                tracing::warn!("event log write failed: {err:#}");
-            }
+        // Writes are serialized by the DB connection mutex; the row key
+        // (session_id, seq) keeps the stream append-only and seq-ordered.
+        if let Err(err) = self.store.append_event(&self.session_id, &event) {
+            tracing::warn!("event insert failed: {err:#}");
         }
         // No subscribers is normal (browser tab closed), so errors are ignored.
         let _ = self.tx.send(event.clone());
@@ -71,7 +63,9 @@ impl EventBus {
     }
 
     pub fn history_since(&self, since: u64) -> Vec<WireEvent> {
-        self.store.read_events(&self.session_id, since)
+        self.store
+            .read_events(&self.session_id, since)
+            .unwrap_or_default()
     }
 }
 

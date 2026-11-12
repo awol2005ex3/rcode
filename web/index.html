@@ -102,43 +102,35 @@
         <button id="btn-close-settings" class="icon-btn">✕</button>
       </div>
       <div class="modal-body">
-        <label class="field">
-          <span>Provider</span>
-          <select id="cfg-provider">
-            <option value="faux">faux · 离线演示（无需密钥）</option>
-            <option value="openai">openai · OpenAI 兼容接口</option>
-          </select>
-        </label>
-        <div class="field-row">
+        <div class="settings-section">
+          <div class="settings-head">
+            <div><strong>模型</strong><em>可配置多个并随时切换；API Key 留空表示不修改，输入 - 清除</em></div>
+            <button id="add-model" class="btn ghost small">＋ 新增模型</button>
+          </div>
+          <div id="model-list" class="settings-list"></div>
+        </div>
+        <div class="settings-section">
+          <div class="settings-head">
+            <div><strong>工作区</strong><em>每个工作区一份 workspace.sqlite；当前工作区决定新建会话的归属与文件树根目录</em></div>
+            <button id="add-workspace" class="btn ghost small">＋ 新增工作区</button>
+          </div>
+          <div id="workspace-list" class="settings-list"></div>
+        </div>
+        <div class="settings-section">
+          <div class="settings-head"><div><strong>其他配置</strong></div></div>
           <label class="field">
-            <span>模型 ID</span>
-            <input id="cfg-model" placeholder="deepseek-chat" />
+            <span>系统提示词</span>
+            <textarea id="cfg-prompt" rows="3"></textarea>
           </label>
-          <label class="field">
-            <span>Base URL</span>
-            <input id="cfg-base" placeholder="https://api.deepseek.com/v1" />
+          <label class="switch-row">
+            <input id="cfg-auto" type="checkbox" />
+            <span><strong>自动批准工具调用</strong><em>关闭时，写文件与执行命令会先弹出确认卡片</em></span>
           </label>
         </div>
-        <label class="field">
-          <span>API Key <em>留空表示不修改，输入 - 可清除</em></span>
-          <input id="cfg-key" type="password" autocomplete="off" placeholder="••••••••••••" />
-        </label>
-        <label class="field">
-          <span>工作区根目录</span>
-          <input id="cfg-workspace" placeholder="D:\workspace_rust\rcode" />
-        </label>
-        <label class="field">
-          <span>系统提示词</span>
-          <textarea id="cfg-prompt" rows="3"></textarea>
-        </label>
-        <label class="switch-row">
-          <input id="cfg-auto" type="checkbox" />
-          <span><strong>自动批准工具调用</strong><em>关闭时，写文件与执行命令会先弹出确认卡片</em></span>
-        </label>
         <div class="about">
-          <strong>运行说明</strong>
-          <p>服务由 Rust (axum) 直接托管，静态资源编译进二进制，无需 Node。会话保存在工作区 <code>.rcode/sessions/&lt;id&gt;/events.jsonl</code>，刷新页面会从 seq 0 完整回放；上下文由 <code>rpi-agent</code> 的 <code>AgentMessage</code> 持久化恢复。</p>
-          <p>环境变量：<code>RCODE_ADDR</code>、<code>RCODE_WORKSPACE</code>、<code>OPENAI_API_KEY</code>、<code>OPENAI_BASE_URL</code>、<code>OPENAI_MODEL</code>。</p>
+          <strong>存储位置</strong>
+          <p>全局配置：<code>&lt;用户目录&gt;/.rcode/config.sqlite</code>（<code>models</code> / <code>workspaces</code> / <code>config</code> 表）；会话与事件流：<code>&lt;工作区&gt;/.rcode/workspace.sqlite</code>（<code>session</code> / <code>events</code> / <code>messages</code> 表）。</p>
+          <p>环境变量：<code>RCODE_ADDR</code>、<code>RCODE_WORKSPACE</code>、<code>RCODE_SHELL</code>；<code>OPENAI_*</code> 只在首次创建配置库时作为初始数据。</p>
         </div>
       </div>
       <div class="modal-foot">

@@ -23,7 +23,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use crate::events::{ApprovalBroker, EventBus, SharedApprovals, SharedBus, ToolTimings};
 use crate::faux::demo_steps;
 use crate::protocol::{AppConfig, SessionMeta};
-use crate::store::Store;
+use crate::store::WorkspaceDb;
 use crate::tools::{ToolRuntime, build_tools, shell_kind};
 
 pub type SharedConfig = Arc<AsyncRwLock<AppConfig>>;
@@ -35,12 +35,15 @@ pub struct Session {
     pub bus: SharedBus,
     pub approvals: SharedApprovals,
     pub timings: Arc<ToolTimings>,
+    /// Per-workspace SQLite handle; also tells the API where to delete/rename.
+    pub store: Arc<WorkspaceDb>,
+    /// This session's own workspace root (not the globally active one).
+    pub workspace_path: PathBuf,
     agent: AsyncMutex<Option<Arc<Agent>>>,
     running: AtomicBool,
     /// After a cancel, suppress the agent loop's tail events so the transcript
     /// ends at the interruption instead of replaying empty wrap-up turns.
     cancel_requested: AtomicBool,
-    store: Store,
     config: SharedConfig,
     auto_approve: SharedFlag,
     /// Per-session faux script. `FauxScript` shares its step queue across
@@ -50,22 +53,24 @@ pub struct Session {
 
 impl Session {
     pub fn new(
-        store: Store,
+        store: Arc<WorkspaceDb>,
         meta: SessionMeta,
         config: SharedConfig,
         auto_approve: SharedFlag,
     ) -> Arc<Self> {
         let bus = Arc::new(EventBus::open(store.clone(), &meta.id));
+        let workspace_path = PathBuf::from(&meta.workspace);
         Arc::new(Self {
             title: RwLock::new(meta.title.clone()),
             meta,
             bus,
             approvals: Arc::new(ApprovalBroker::default()),
             timings: Arc::new(ToolTimings::default()),
+            store,
+            workspace_path,
             agent: AsyncMutex::new(None),
             running: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
-            store,
             config,
             auto_approve,
             script: FauxScript::new(),
@@ -82,9 +87,7 @@ impl Session {
 
     pub fn rename(&self, title: String) {
         *self.title.write().unwrap_or_else(|e| e.into_inner()) = title.clone();
-        let mut meta = self.meta.clone();
-        meta.title = title;
-        let _ = self.store.save_meta(&meta);
+        let _ = self.store.rename(&self.meta.id, &title);
     }
 
     /// Drop the cached Agent so the next prompt picks up a changed config.
@@ -202,7 +205,9 @@ impl Session {
 
     async fn build_agent(&self) -> Result<Arc<Agent>> {
         let cfg = self.config.read().await.clone();
-        let workspace = PathBuf::from(&cfg.workspace);
+        // Tools always run in the workspace this session belongs to, even when
+        // the globally active workspace points somewhere else.
+        let workspace = self.workspace_path.clone();
 
         let (provider, model): (Arc<dyn Provider>, Model) = if cfg.provider == "faux" {
             let provider: Arc<dyn Provider> = FauxProvider::new(self.script.clone());
@@ -238,7 +243,10 @@ impl Session {
             auto_approve: self.auto_approve.clone(),
         };
         let tools = build_tools(&runtime);
-        let messages = self.store.read_messages(&self.meta.id);
+        let messages = self
+            .store
+            .read_messages(&self.meta.id)
+            .unwrap_or_default();
 
         let agent = AgentBuilder::new()
             .model(model)

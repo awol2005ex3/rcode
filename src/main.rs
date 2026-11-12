@@ -1,12 +1,8 @@
 //! rcode — a Web coding agent built on the rpi (pi-rust) library stack.
 //!
-//!   rpi-ai     model adapters + message/stream types
-//!   rpi-agent  the agent loop, events, tools, cancellation
-//!   rpi-tools  read/write/edit/bash/grep/find/ls + execution environment
-//!
-//! The Web layer adds: multi-session management, an append-only replayable
-//! event log (SSE), human approval gates, file tree and diff views.
-//! No plugin system is involved.
+//! Configuration lives in `~/.rcode/config.sqlite` (models / workspaces /
+//! misc config); each workspace owns `<workspace>/.rcode/workspace.sqlite`
+//! (session / events / messages). No plugin system is involved.
 
 mod api;
 mod events;
@@ -27,7 +23,7 @@ use tokio::sync::RwLock;
 
 use crate::api::AppState;
 use crate::session::{Session, SharedConfig};
-use crate::store::Store;
+use crate::store::{GlobalDb, WorkspaceDb};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -49,39 +45,40 @@ async fn main() -> Result<()> {
         Err(_) => raw_workspace,
     };
 
-    let store = Store::new(&workspace)?;
-    let env_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-    let mut config = store.load_config(&workspace, &env_key);
-    if let Ok(base) = std::env::var("OPENAI_BASE_URL") {
-        if config.provider != "faux" || config.base_url.is_empty() {
-            config.base_url = base;
-        }
-    }
-    if let Ok(model) = std::env::var("OPENAI_MODEL") {
-        if !env_key.is_empty() {
-            config.model_id = model;
-        }
-    }
+    let global = Arc::new(GlobalDb::open(&workspace)?);
+    let effective = global.effective_config()?;
+    let auto_approve = Arc::new(AtomicBool::new(effective.auto_approve));
+    let shared_config: SharedConfig = Arc::new(RwLock::new(effective));
 
-    let auto_approve = Arc::new(AtomicBool::new(config.auto_approve));
-    let shared_config: SharedConfig = Arc::new(RwLock::new(config));
+    let mut workspace_dbs = HashMap::new();
+    for ws in global.workspaces()? {
+        match WorkspaceDb::open(&ws) {
+            Ok(db) => {
+                workspace_dbs.insert(ws.id.clone(), Arc::new(db));
+            }
+            Err(err) => tracing::warn!("workspace {} unavailable: {err:#}", ws.path),
+        }
+    }
 
     let mut sessions = HashMap::new();
-    for meta in store.list_sessions() {
-        sessions.insert(
-            meta.id.clone(),
-            Session::new(
-                store.clone(),
-                meta,
-                shared_config.clone(),
-                auto_approve.clone(),
-            ),
-        );
+    for db in workspace_dbs.values() {
+        for meta in db.list_sessions()? {
+            sessions.insert(
+                meta.id.clone(),
+                Session::new(
+                    db.clone(),
+                    meta,
+                    shared_config.clone(),
+                    auto_approve.clone(),
+                ),
+            );
+        }
     }
 
     let addr = std::env::var("RCODE_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".into());
     let state = Arc::new(AppState {
-        store,
+        global: global.clone(),
+        workspaces: RwLock::new(workspace_dbs),
         config: shared_config,
         auto_approve,
         sessions: RwLock::new(sessions),
@@ -90,8 +87,12 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("rcode web  ->  http://{addr}");
-    println!("workspace  ->  {}", workspace.display());
-    println!("mode       ->  faux (offline demo) by default; Settings -> openai for a real model");
+    println!("config db  ->  {}", global.path.display());
+    println!(
+        "workspaces ->  {} registered, {} models",
+        global.workspaces()?.len(),
+        global.models()?.len()
+    );
     axum::serve(listener, api::router(state)).await?;
     Ok(())
 }

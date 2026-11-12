@@ -43,11 +43,15 @@ pub struct SessionMeta {
     pub created_at: i64,
     pub provider: String,
     pub model: String,
+    /// Id of the row in the global `workspaces` table this session belongs to.
+    pub workspace_id: String,
+    /// Absolute workspace path at creation time.
     pub workspace: String,
 }
 
-/// Host configuration. `api_key` lives on disk under `.rcode/config.json` and
-/// is never echoed back to the browser (only a masked hint is returned).
+/// Effective runtime config, resolved from the global SQLite DB: the currently
+/// selected row of `models` + `workspaces` + the misc `config` KV table.
+/// It is an in-memory projection, never persisted as a whole.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// "faux" (offline demo) or "openai" (any OpenAI-compatible endpoint).
@@ -79,6 +83,21 @@ Be concise and concrete. Inspect files before changing them, prefer small edits,
 Tools: read, write, edit, grep, find, ls, plus one platform-specific command tool. Paths are relative to the workspace root.\n\
 Never claim a change was made unless the corresponding tool call succeeded.";
 
+pub fn mask_key(key: &str) -> String {
+    if key.is_empty() {
+        return String::new();
+    }
+    let tail: String = key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("sk-••••••••{tail}")
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigView {
     pub provider: String,
@@ -94,13 +113,7 @@ pub struct ConfigView {
 
 impl ConfigView {
     pub fn from_config(c: &AppConfig, addr: &str) -> Self {
-        let masked = if c.api_key.is_empty() {
-            String::new()
-        } else {
-            let tail: String = c.api_key.chars().rev().take(4).collect::<Vec<_>>()
-                .into_iter().rev().collect();
-            format!("sk-••••••••{}", tail)
-        };
+        let masked = mask_key(&c.api_key);
         Self {
             provider: c.provider.clone(),
             model_id: c.model_id.clone(),
@@ -115,15 +128,10 @@ impl ConfigView {
     }
 }
 
-/// Partial update: `None` keeps the previous value. An empty `api_key` means
-/// "keep the stored key"; send `api_key: "-"` to explicitly clear it.
+/// Legacy `/api/config` patch: only misc KV settings. Model and workspace
+/// profiles are managed through `/api/settings`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ConfigPatch {
-    pub provider: Option<String>,
-    pub model_id: Option<String>,
-    pub base_url: Option<String>,
-    pub api_key: Option<String>,
-    pub workspace: Option<String>,
     pub system_prompt: Option<String>,
     pub auto_approve: Option<bool>,
 }
@@ -157,4 +165,99 @@ pub struct SinceQuery {
 #[derive(Debug, Deserialize)]
 pub struct PathQuery {
     pub path: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// settings: rows of the global config.sqlite
+// ---------------------------------------------------------------------------
+
+/// One selectable model profile (`models` table). `api_key` is only sent to
+/// the server, never back to the browser; empty means "keep stored value".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelConfig {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelView {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub model_id: String,
+    pub base_url: String,
+    pub api_key_set: bool,
+    pub api_key_masked: String,
+    pub enabled: bool,
+    pub sort_order: i64,
+    pub created_at: i64,
+}
+
+impl ModelView {
+    pub fn from_config(m: &ModelConfig) -> Self {
+        Self {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            provider: m.provider.clone(),
+            model_id: m.model_id.clone(),
+            base_url: m.base_url.clone(),
+            api_key_set: !m.api_key.is_empty(),
+            api_key_masked: mask_key(&m.api_key),
+            enabled: m.enabled,
+            sort_order: m.sort_order,
+            created_at: m.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceConfig {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_used_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsView {
+    pub models: Vec<ModelView>,
+    pub workspaces: Vec<WorkspaceConfig>,
+    pub active_model_id: String,
+    pub active_workspace_id: String,
+    pub system_prompt: String,
+    pub auto_approve: bool,
+}
+
+/// Whole-settings replacement: the browser sends the complete lists back.
+/// `None` fields keep their current value.
+#[derive(Debug, Deserialize)]
+pub struct SettingsPatch {
+    pub models: Vec<ModelConfig>,
+    pub workspaces: Vec<WorkspaceConfig>,
+    pub active_model_id: Option<String>,
+    pub active_workspace_id: Option<String>,
+    pub system_prompt: Option<String>,
+    pub auto_approve: Option<bool>,
 }
