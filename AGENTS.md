@@ -63,6 +63,8 @@
 11. **API Key 不回显**：`GET /api/config` 只给 `ConfigView`（`api_key_set` + 掩码）；`PUT` 时 `""` 表示保持、`"-"` 表示清除。任何新增接口都不要把 `AppConfig` 整个 `Json(...)` 出去。
 12. **路径安全**：Web 文件 API 一律走 `workspace::safe_join`（拒绝绝对路径、`..`、越界）。Windows `canonicalize()` 会返回 `\\?\` 前缀，`main.rs` 已做回落，别在 UI 里直接显示 verbatim 路径。
 13. **上下文恢复与界面回放是两套数据**：`messages.json`（`Vec<AgentMessage>`）喂给 `AgentBuilder::messages`，`events.jsonl` 供前端重建。不要合并、不要从事件日志反推上下文。
+14. **删除会话的顺序不可调换**：`DELETE /api/sessions/{id}` 必须 `cancel()`（中断运行中的 Agent）→ 等待 `running` 结束 → `bus.mark_deleted()` → `store.delete_session()`。否则后台任务收尾的 `save_messages` / `emit` 会把刚删掉的 `events.jsonl`、`messages.json` 和目录重新创建出来。`EventBus::emit`（含 `io_lock` 内的二次检查）与 `Session` 的 `invalidate` / `do_run` 收尾都要判断 `is_deleted()`。`Store::delete_session` 对 id 有 `[A-Za-z0-9_-]` 白名单校验，**不要去掉**——它阻止构造 id 逃出 `sessions_dir`。
+15. **重命名只改 `meta.json`，不碰事件日志**：`Session::rename` 更新内存 title 并重写 meta；`list_sessions` 从磁盘读 meta，所以不要只改内存。首次 prompt 的自动命名只在 title 仍为「新会话」时触发，用户手动改名后不得被覆盖。
 
 ## 5. 平台命令工具（用户明确指定，不得改回 bash-only）
 
@@ -95,6 +97,7 @@
 - **加工具**：在 `tools.rs::build_tools` 里 `create_*_tool(&ctx, ...)` 加入 `raw`，`GuardedTool` 会自动包装；判断是否需要进 `needs_approval`；若会改文件，扩展 `GuardedTool::snapshot`（当前只识别 `write` / `edit` 且依赖 `params["path"]`）才能生成 diff；同步 `README.md` 与 `DEFAULT_SYSTEM_PROMPT` 的工具列表。
 - **加 provider**：在 `session.rs::build_agent` 的 `(provider, model)` 分支里加；`provider` 必须能转成 `Arc<dyn Provider>`，模型用 `Model::new(...)` 并配好 `Api`；`protocol.rs` 的 `AppConfig.provider` 和设置页下拉同步加选项。注意 `make_stream_fn` 负责把 async `stream_simple` 桥接到同步 `StreamFn`（返回 consumer 立刻交回、spawn 任务推事件），换 provider 不要破坏这个桥。
 - **加 REST 接口**：`api.rs::router` 注册路由，返回 `Result<Json<Value>, ApiError>`（错误统一 400 + `{"error":...}`）；文件相关一律走 `workspace_path()` + `safe_join`。
+- **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`delete_session` 的 id 校验与目录删除）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写盘）、`web/app.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
 - **加配置字段**：`AppConfig`（含 `Default`）、`ConfigPatch`、`ConfigView::from_config`、`api.rs::put_config`、`store.rs` 无需改（整份 JSON 存取）、设置页表单 + `web/app.js` 的保存逻辑，五处都要动。
 - **改 `faux` 演示**：`demo_steps` 里每个 `FauxStep` 对应一次 `stream_simple` 调用（一次工具回合 = 一步），改动步数要确认最后一轮仍是文本回复，否则 Agent 可能不停调用工具；每次 prompt 前会 `script.set_responses(...)` 重置共享队列。
 
@@ -127,6 +130,7 @@
 | 界面显示 `\\?\D:\...` | `canonicalize()` 的 verbatim 路径，用 `main.rs` 的回落逻辑 |
 | 回放后出现还能点的「允许执行」 | `S.replaying` / `replay_end` 逻辑被破坏（见不变量 7） |
 | 旧会话里仍显示历史报错 | 事件日志是 append-only 历史，重启不会抹掉；测试请新建会话 |
+| 删除会话后目录/事件日志又出现 | 后台任务尾部写盘重建；按不变量 14 的顺序处理并置 `mark_deleted()` |
 | 演示没生成 diff | `faux` 写入内容带时间戳，通常只在上一次内容完全相同时才不产生 diff（属正常） |
 | `cargo add 多 crate --features pkg/feat` 报错 | 本机 cargo 1.99 上的已知行为，直接编辑 `Cargo.toml` 更省事 |
 
@@ -138,6 +142,7 @@
 - [ ] 事件日志仍 append-only、seq 单调、先写盘再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`。
 - [ ] 审批门覆盖新增的敏感工具；审批卡片渲染仍然幂等、null-safe。
 - [ ] 取消路径仍然 `abort` + `reject_all` + 抑制尾部事件 + 复位标志。
+- [ ] 会话删除仍是「先中断 → `mark_deleted` → 删目录」，id 白名单未被绕过；重命名仍同步 `meta.json` 且不改事件日志。
 - [ ] 配置变更后 `Session::invalidate()` 生效；新字段未泄漏 `api_key`。
 - [ ] 平台命令工具策略未被破坏，POSIX 无 bash 的容器仍可降级。
 - [ ] `README.md` 的 API/事件/配置表与本文件的不变量描述同步更新。

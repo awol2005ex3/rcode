@@ -134,6 +134,11 @@ pub struct CreateSessionRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct RenameSessionRequest {
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct PromptRequest {
     pub text: String,
 }

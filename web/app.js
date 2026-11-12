@@ -194,10 +194,80 @@ function renderSessions() {
       <span class="s-icon">&#9671;</span>
       <span class="s-title">${esc(s.title)}</span>
       <span class="s-time">${fmtTime(s.created_at)}</span>
+      <span class="s-actions">
+        <button class="s-act" data-act="rename" title="重命名">&#9998;</button>
+        <button class="s-act delete" data-act="delete" title="删除会话">&#10005;</button>
+      </span>
     </div>`).join('');
   list.querySelectorAll('.session-item').forEach((el) => {
+    const meta = S.sessions.find((s) => s.id === el.dataset.id);
     el.onclick = () => selectSession(el.dataset.id);
+    el.querySelectorAll('[data-act]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        if (!meta) return;
+        if (btn.dataset.act === 'rename') startRename(el, meta);
+        else deleteSession(meta);
+      };
+    });
   });
+}
+
+// Inline rename: Enter / blur commits, Esc cancels. Re-render afterwards so
+// the label always reflects the server-backed meta, even on failure.
+function startRename(el, meta) {
+  const label = el.querySelector('.s-title');
+  if (!label || el.querySelector('.s-edit')) return;
+  const input = document.createElement('input');
+  input.className = 's-edit';
+  input.value = meta.title;
+  input.maxLength = 80;
+  label.replaceWith(input);
+  input.focus();
+  input.select();
+  let settled = false;
+  const finish = async (save) => {
+    if (settled) return;
+    settled = true;
+    const next = input.value.trim();
+    if (save && next && next !== meta.title) {
+      try {
+        await api(`/api/sessions/${encodeURIComponent(meta.id)}`, {
+          method: 'PUT', body: JSON.stringify({ title: next }),
+        });
+        meta.title = next;
+        if (S.currentId === meta.id) $('#session-title').textContent = next;
+      } catch (err) {
+        appendNote(`重命名失败：${err.message}`, 'error');
+      }
+    }
+    renderSessions();
+  };
+  input.onclick = (e) => e.stopPropagation();
+  input.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  };
+  input.onblur = () => finish(true);
+}
+
+async function deleteSession(meta) {
+  if (!window.confirm(`删除会话「${meta.title}」？\n该会话的事件日志与上下文会一并删除，不可恢复。`)) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(meta.id)}`, { method: 'DELETE' });
+    S.sessions = S.sessions.filter((s) => s.id !== meta.id);
+    if (S.currentId === meta.id) {
+      if (S.es) { S.es.close(); S.es = null; }
+      S.currentId = null;
+      const next = S.sessions[0] || await createSession();
+      selectSession(next.id);
+    } else {
+      renderSessions();
+    }
+  } catch (err) {
+    appendNote(`删除失败：${err.message}`, 'error');
+  }
 }
 
 async function createSession() {
@@ -642,6 +712,11 @@ function bindUI() {
   $('#new-session').onclick = async () => {
     const meta = await createSession();
     selectSession(meta.id);
+  };
+  $('#session-title').ondblclick = () => {
+    const meta = S.sessions.find((s) => s.id === S.currentId);
+    const el = $$('.session-item').find((node) => node.dataset.id === S.currentId);
+    if (meta && el) startRename(el, meta);
   };
   $('#refresh-tree').onclick = loadTree;
   $('#btn-send').onclick = sendPrompt;

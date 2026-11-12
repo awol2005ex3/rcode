@@ -91,7 +91,9 @@ impl Session {
     pub async fn invalidate(&self) {
         let mut guard = self.agent.lock().await;
         if let Some(agent) = guard.take() {
-            let _ = self.store.save_messages(&self.meta.id, &agent.state().messages);
+            if !self.bus.is_deleted() {
+                let _ = self.store.save_messages(&self.meta.id, &agent.state().messages);
+            }
         }
     }
 
@@ -180,9 +182,11 @@ impl Session {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
 
-        let messages = agent.state().messages;
-        self.store.save_messages(&self.meta.id, &messages)?;
-        self.bus.emit("status", json!({ "state": "idle", "text": "空闲" }));
+        if !self.bus.is_deleted() {
+            let messages = agent.state().messages;
+            self.store.save_messages(&self.meta.id, &messages)?;
+            self.bus.emit("status", json!({ "state": "idle", "text": "空闲" }));
+        }
         Ok(())
     }
 

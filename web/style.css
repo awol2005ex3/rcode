@@ -74,6 +74,23 @@ button { cursor: pointer; }
 .session-item.active .s-icon { color: var(--accent); }
 .session-item .s-title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
 .session-item .s-time { font-size: 10px; color: var(--dim); flex: 0 0 auto; }
+.session-item .s-actions { display: none; flex: 0 0 auto; gap: 2px; }
+.session-item:hover .s-actions { display: flex; }
+.session-item:hover .s-time { display: none; }
+.s-act {
+  width: 19px; height: 19px; padding: 0; border: 0; border-radius: 4px;
+  background: transparent; color: var(--dim); font-size: 11px; line-height: 1;
+  display: grid; place-items: center; cursor: pointer; transition: .15s;
+}
+.s-act:hover { background: var(--panel-3); color: var(--text); }
+.s-act.delete:hover { color: var(--red); }
+.session-item .s-edit {
+  flex: 1; min-width: 0; font: 12.5px var(--mono); color: var(--text);
+  background: var(--bg); border: 1px solid var(--accent); border-radius: 4px;
+  padding: 2px 5px; outline: none;
+}
+#session-title { cursor: text; }
+#session-title:hover { color: var(--accent); }
 
 .tree { overflow-y: auto; font: 11.5px/1.9 var(--mono); padding-bottom: 8px; }
 .tree-row { display: flex; gap: 6px; padding: 1px 6px; border-radius: 5px; white-space: nowrap; cursor: pointer; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }

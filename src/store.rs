@@ -82,6 +82,25 @@ impl Store {
         self.sessions_dir.join(id)
     }
 
+    /// Remove a whole session directory. Ids are generated as `s-<uuid>`;
+    /// reject anything else so a crafted id cannot escape `sessions_dir`.
+    pub fn delete_session(&self, id: &str) -> Result<()> {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            anyhow::bail!("invalid session id");
+        }
+        let dir = self.session_dir(id);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("remove {}", dir.display())),
+        }
+    }
+
     pub fn events_path(&self, id: &str) -> PathBuf {
         self.session_dir(id).join("events.jsonl")
     }

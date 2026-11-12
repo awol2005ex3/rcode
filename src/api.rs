@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::events::EventBus;
 use crate::protocol::{
     ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, PathQuery, PromptRequest,
-    SessionMeta, SinceQuery, WireEvent, now_ms,
+    RenameSessionRequest, SessionMeta, SinceQuery, WireEvent, now_ms,
 };
 use crate::session::{Session, SharedConfig, SharedFlag};
 use crate::store::Store;
@@ -70,6 +70,10 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/sessions",
             get(list_sessions).post(create_session),
+        )
+        .route(
+            "/api/sessions/{id}",
+            axum::routing::put(rename_session).delete(delete_session),
         )
         .route("/api/sessions/{id}/events", get(sse_events))
         .route("/api/sessions/{id}/prompt", axum::routing::post(post_prompt))
@@ -212,6 +216,43 @@ async fn create_session(
         .await
         .insert(meta.id.clone(), session);
     Ok(Json(json!(meta)))
+}
+
+async fn rename_session(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    Json(req): Json<RenameSessionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let title: String = req.title.trim().chars().take(80).collect();
+    if title.is_empty() {
+        return Err(ApiError(anyhow!("会话名称不能为空")));
+    }
+    let session = find_session(&state, &id).await?;
+    session.rename(title.clone());
+    let mut meta = session.meta.clone();
+    meta.title = title;
+    Ok(Json(json!(meta)))
+}
+
+async fn delete_session(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let session = state.sessions.write().await.remove(&id);
+    if let Some(session) = session.as_ref() {
+        // Abort first: a running agent's tail events would otherwise recreate
+        // events.jsonl / messages.json after the directory was removed.
+        session.cancel().await;
+        for _ in 0..100 {
+            if !session.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.bus.mark_deleted();
+    }
+    state.store.delete_session(&id)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 fn short_title(text: &str) -> String {

@@ -4,7 +4,7 @@
 //! reconnects with `?since=<seq>` can replay the exact same stream.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -21,6 +21,9 @@ pub struct EventBus {
     store: Store,
     session_id: String,
     io_lock: Mutex<()>,
+    /// Once a session is deleted, its still-running task must not recreate
+    /// `events.jsonl` / `messages.json` after the directory was removed.
+    deleted: AtomicBool,
 }
 
 impl EventBus {
@@ -33,14 +36,31 @@ impl EventBus {
             store,
             session_id: session_id.to_string(),
             io_lock: Mutex::new(()),
+            deleted: AtomicBool::new(false),
         }
+    }
+
+    pub fn mark_deleted(&self) {
+        self.deleted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::SeqCst)
     }
 
     pub fn emit(&self, kind: impl Into<String>, payload: Value) -> WireEvent {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let event = WireEvent::new(seq, kind, payload);
+        if self.is_deleted() {
+            return event;
+        }
         {
             let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Re-check under the IO lock: a delete may have landed between the
+            // fast check above and actually opening the log file.
+            if self.is_deleted() {
+                return event;
+            }
             if let Err(err) = self.store.append_event(&self.session_id, &event) {
                 tracing::warn!("event log write failed: {err:#}");
             }

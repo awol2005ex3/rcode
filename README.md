@@ -10,7 +10,7 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 会话与事件流回放 | 多会话；每个会话一份 append-only `events.jsonl`；SSE 支持 `?since=<seq>` 增量回放，刷新页面从 seq 0 重建界面 |
+| 会话与事件流回放 | 多会话，支持新建、重命名（列表 ✎ 或双击顶栏标题）、删除（列表 ✕，需二次确认）；每个会话一份 append-only `events.jsonl`；SSE 支持 `?since=<seq>` 增量回放，刷新页面从 seq 0 重建界面 |
 | 工具调用时间线 | 右侧面板记录每次调用的参数、状态、耗时；消息流内是可展开的工具卡片（参数 + 输出） |
 | 文件树与 diff | 工作区文件树、内容预览；`write` / `edit` 成功前后自动快照，生成结构化 unified diff |
 | 权限确认与取消 | 敏感工具执行前在 Web 上询问批准；随时中断，中断会 `abort()` 并拒绝所有待审批调用 |
@@ -87,7 +87,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
     └── messages.json           # rpi AgentMessage 数组，用于恢复上下文
 ```
 
-`events.jsonl` 是界面回放的唯一数据源；`messages.json` 只用于给 `AgentBuilder::messages` 恢复对话上下文，两者不要混用。想清空历史，停掉服务后删除 `.rcode/sessions/` 即可（保留 `config.json` 可保留配置）。
+`events.jsonl` 是界面回放的唯一数据源；`messages.json` 只用于给 `AgentBuilder::messages` 恢复对话上下文，两者不要混用。界面里删除会话会移除整个 `<id>/` 目录（不可恢复）；想批量清空历史，停掉服务后删除 `.rcode/sessions/` 即可（保留 `config.json` 可保留配置）。
 
 ## HTTP API
 
@@ -98,6 +98,8 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 | PUT | `/api/config` | 局部更新配置；会让所有会话的 Agent 缓存失效 |
 | GET | `/api/sessions` | 会话列表 |
 | POST | `/api/sessions` | 新建会话，body 可选 `{"title":"..."}` |
+| PUT | `/api/sessions/{id}` | 重命名 `{"title":"..."}`（trim 后 1–80 字），返回更新后的 SessionMeta |
+| DELETE | `/api/sessions/{id}` | 删除整个会话目录（meta / 事件日志 / 上下文）；运行中会先中断并等待收尾 |
 | GET | `/api/sessions/{id}/events?since=N` | SSE：先回放 seq > N 的历史，再推实时事件 |
 | POST | `/api/sessions/{id}/prompt` | 发送任务 `{"text":"..."}`，异步执行 |
 | POST | `/api/sessions/{id}/approve` | 审批 `{"request_id":"...","allow":true}`，返回 `{"ok":<是否命中待审批>}` |
