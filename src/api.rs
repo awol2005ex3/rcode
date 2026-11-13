@@ -91,6 +91,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/roles/reset", axum::routing::post(reset_roles))
         .route("/api/agents", get(get_agents).post(reload_agents))
+        .route("/api/agents/mcp-tools", axum::routing::post(list_mcp_tools))
         .route(
             "/api/workspaces/{id}/activate",
             axum::routing::post(activate_workspace),
@@ -497,6 +498,29 @@ async fn reload_agents(State(state): State<SharedState>) -> Result<Json<Value>, 
         session.invalidate().await;
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+/// List one MCP server's tools on demand (the capabilities panel's expand
+/// action). Unlike `GET /api/agents` this DOES connect — spawn an stdio child
+/// or open an HTTP session — but only because the user explicitly asked; the
+/// connection is dropped again once the list is returned.
+async fn list_mcp_tools(
+    State(state): State<SharedState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少 name 参数"))?
+        .to_string();
+    let workspace = state.workspace_path().await;
+    let cfg = state.config.read().await.clone();
+    let timeout = Duration::from_secs(cfg.connect_timeout_secs.max(60));
+    let tools = crate::mcp::list_server_tools(&workspace, &name, timeout)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    Ok(Json(json!({ "name": name, "tools": tools })))
 }
 
 async fn activate_workspace(

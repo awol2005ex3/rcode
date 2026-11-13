@@ -80,6 +80,7 @@ pub fn report(workspace: &Path) -> Value {
     json!({
         "workspace": workspace.to_string_lossy(),
         "roots": roots,
+        "builtin_tools": crate::tools::builtin_tool_views(workspace),
         "skills": skills.iter().map(|s| s.view()).collect::<Vec<_>>(),
         "mcp_servers": servers,
         "errors": errors,

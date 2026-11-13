@@ -151,10 +151,59 @@ async function openFile(path, row) {
 }
 
 // ── capabilities (.agents/skills + .agents/mcp.json) ──────────────────────
+// MCP server cards expand on demand: expanding POSTs /api/agents/mcp-tools,
+// which is allowed to connect because the user clicked for it. Expansion
+// state lives in S.mcpExpanded / S.mcpTools so a re-render keeps it open.
+function builtinToolRows(tools) {
+  if (!tools.length) return '<div class="pane-empty">未发现内置工具</div>';
+  return tools.map((t) => `
+    <div class="cap-tool">
+      <div class="cap-tool-head">
+        <code>${esc(t.name)}</code>
+        ${t.approval ? '<span class="cap-approve">需审批</span>' : '<span class="cap-safe">自动</span>'}
+      </div>
+      <div class="cap-desc">${esc(t.description || '')}</div>
+    </div>`).join('');
+}
+
+function mcpServerCard(s) {
+  const open = S.mcpExpanded.has(s.name);
+  const cache = S.mcpTools.get(s.name);
+  let body = '';
+  if (open) {
+    if (!cache || cache.state === 'loading') {
+      body = '<div class="mcp-hint">正在连接并列出工具…</div>';
+    } else if (cache.state === 'error') {
+      body = `<div class="mcp-hint err">连接失败：${esc(cache.error)}</div>`;
+    } else if (!cache.tools.length) {
+      body = '<div class="mcp-hint">该服务没有提供工具</div>';
+    } else {
+      body = cache.tools.map((t) => `
+        <div class="cap-tool">
+          <div class="cap-tool-head"><code>${esc(t.name)}</code></div>
+          <div class="cap-desc">${esc(t.description || '')}</div>
+          <code class="mcp-exposed">调用名：${esc(t.exposed)}</code>
+        </div>`).join('');
+    }
+  }
+  return `
+    <div class="cap-card cap-server${open ? ' open' : ''}" data-server="${esc(s.name)}">
+      <div class="cap-head">
+        <span class="cap-caret">${open ? '▾' : '▸'}</span>
+        <strong>${esc(s.name)}</strong>
+        <span class="cap-tag">${esc(s.transport)} · ${esc(s.source)}</span>
+        ${s.disabled ? '<span class="cap-off">已禁用</span>' : ''}
+      </div>
+      <div class="cap-desc">${esc(s.status || '待首次提问连接')}${s.error ? ` · ${esc(s.error)}` : ''}</div>
+      ${open ? `<div class="mcp-tools">${body}</div>` : ''}
+    </div>`;
+}
+
 function renderCapabilities() {
   const d = S.capabilities;
   const pane = $('#pane-agents');
   if (!d || !pane) return;
+  const builtin = d.builtin_tools || [];
   const skills = d.skills || [];
   const servers = d.mcp_servers || [];
   const errors = d.errors || [];
@@ -173,15 +222,8 @@ function renderCapabilities() {
       <div class="cap-desc">${esc(s.description || '')}</div>
       <code>${esc(s.path)}</code>
     </div>`).join('') : '<div class="pane-empty">未发现技能（skills/&lt;name&gt;/SKILL.md）</div>';
-  const serverCards = servers.length ? servers.map((s) => `
-    <div class="cap-card">
-      <div class="cap-head">
-        <strong>${esc(s.name)}</strong>
-        <span class="cap-tag">${esc(s.transport)} · ${esc(s.source)}</span>
-        ${s.disabled ? '<span class="cap-off">已禁用</span>' : ''}
-      </div>
-      <div class="cap-desc">${esc(s.status || '待首次提问连接')}${s.error ? ` · ${esc(s.error)}` : ''}</div>
-    </div>`).join('') : '<div class="pane-empty">未配置 MCP server</div>';
+  const serverCards = servers.length ? servers.map(mcpServerCard).join('')
+    : '<div class="pane-empty">未配置 MCP server</div>';
   const errorBlock = errors.length
     ? `<div class="cap-errors">${errors.map((e) => `<div>· ${esc(e)}</div>`).join('')}</div>` : '';
 
@@ -192,11 +234,38 @@ function renderCapabilities() {
     </div>
     <div class="cap-roots">${roots}</div>
     ${errorBlock}
+    <div class="pane-title">内置工具 · ${builtin.length}</div>${builtinToolRows(builtin)}
     <div class="pane-title">技能 · ${skills.length}</div>${skillCards}
     <div class="pane-title">MCP 服务 · ${servers.length}</div>${serverCards}
-    <div class="cap-foot">技能由 <code>load_skill</code> 按需读取；MCP 工具名带 <code>mcp_</code> 前缀，调用前会弹出审批卡片。</div>`;
+    <div class="cap-foot">技能由 <code>load_skill</code> 按需读取；MCP 工具名带 <code>mcp_</code> 前缀，调用前会弹出审批卡片。点击 MCP 服务行可展开查看其工具列表（会实际连接一次）。</div>`;
   const btn = $('#btn-reload-agents');
   if (btn) btn.onclick = reloadCapabilities;
+  pane.querySelectorAll('.cap-server').forEach((el) => {
+    const head = el.querySelector('.cap-head');
+    if (head) head.onclick = () => toggleMcpServer(el.dataset.server);
+  });
+}
+
+async function toggleMcpServer(name) {
+  if (!name) return;
+  if (S.mcpExpanded.has(name)) {
+    S.mcpExpanded.delete(name);
+    renderCapabilities();
+    return;
+  }
+  S.mcpExpanded.add(name);
+  S.mcpTools.set(name, { state: 'loading' });
+  renderCapabilities();
+  try {
+    const data = await api('/api/agents/mcp-tools', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    S.mcpTools.set(name, { state: 'ok', tools: data.tools || [] });
+  } catch (err) {
+    S.mcpTools.set(name, { state: 'error', error: err.message });
+  }
+  renderCapabilities();
 }
 
 async function loadCapabilities() {

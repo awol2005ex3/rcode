@@ -310,6 +310,20 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .cap-errors { border: 1px solid rgba(227,179,65,.35); background: var(--amber-soft); color: var(--amber); border-radius: 7px; padding: 7px 10px; font-size: 11px; margin-bottom: 12px; word-break: break-word; }
 .cap-foot { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-soft); font-size: 11px; color: var(--dim); line-height: 1.7; }
 .cap-foot code { font: 10.5px var(--mono); color: #c8b6ff; }
+.cap-tool { padding: 7px 9px; margin-bottom: 6px; background: var(--panel-3); border: 1px solid var(--border-soft); border-radius: 7px; }
+.cap-tool-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.cap-tool-head code { font: 11px var(--mono); color: var(--text); }
+.cap-tool .cap-desc { margin: 4px 0 0; font-size: 11px; }
+.cap-approve { font-size: 9.5px; color: var(--amber); background: var(--amber-soft); padding: 1px 5px; border-radius: 4px; }
+.cap-safe { font-size: 9.5px; color: var(--green); background: rgba(74,222,128,.12); padding: 1px 5px; border-radius: 4px; }
+.cap-server { cursor: pointer; }
+.cap-server > .cap-head:hover strong { color: var(--accent); }
+.cap-caret { font-size: 10px; color: var(--dim); flex: 0 0 auto; }
+.cap-server.open { border-color: var(--accent); }
+.mcp-tools { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border-soft); }
+.mcp-exposed { font: 10px var(--mono); color: #c8b6ff; word-break: break-all; }
+.mcp-hint { font-size: 11px; color: var(--dim); padding: 4px 2px; }
+.mcp-hint.err { color: var(--red); }
 
 .tl-item { display: flex; gap: 9px; align-items: flex-start; padding: 8px 8px; border-radius: 7px; cursor: pointer; border: 1px solid transparent; }
 .tl-item:hover { background: var(--panel-2); border-color: var(--border-soft); }

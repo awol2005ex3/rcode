@@ -643,6 +643,43 @@ pub async fn connect_servers(
     (tools, reports, errors)
 }
 
+/// One-shot `tools/list` for the capabilities panel: connects to a single
+/// named server, lists its tools, then drops the connection again (a stdio
+/// child is killed by the drop, an HTTP session just goes away). This is the
+/// on-demand path behind `POST /api/agents/mcp-tools` — `GET /api/agents`
+/// stays process-free.
+pub async fn list_server_tools(
+    workspace: &Path,
+    server: &str,
+    timeout: Duration,
+) -> Result<Vec<Value>, String> {
+    let (configs, _) = load_configs(workspace);
+    let config = configs
+        .into_iter()
+        .find(|config| config.name == server)
+        .ok_or_else(|| format!("MCP `{server}` 未在 mcp.json 中配置"))?;
+    if config.disabled {
+        return Err(format!("MCP `{server}` 已禁用，启用后再试"));
+    }
+    let (client, specs) = handshake(&config, workspace, timeout).await?;
+    let mut used = HashSet::new();
+    let tools = specs
+        .iter()
+        .map(|spec| {
+            json!({
+                "name": spec.name,
+                "exposed": exposed_name(&spec.server, &spec.name, &mut used),
+                "description": spec.description,
+            })
+        })
+        .collect();
+    // Drop both holders so the subprocess from this probe is reaped instead
+    // of lingering until the next agent rebuild.
+    drop(client);
+    drop(specs);
+    Ok(tools)
+}
+
 /// OpenAI-compatible tool names: `[A-Za-z0-9_-]`, <= 64 chars, unique.
 fn sanitize(value: &str) -> String {
     let mut out = String::new();

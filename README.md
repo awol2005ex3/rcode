@@ -178,7 +178,7 @@ description: >
 
 连接发生在**会话首次提问（或重载后的下一次提问）**：`initialize` → `notifications/initialized` → `tools/list`，各 server 并行、单独超时；某个 server 挂掉只记错误，不阻断 Agent 构建。每个 MCP tool 变成一个名为 `mcp_<server>_<tool>` 的 Agent 工具（只留 `[A-Za-z0-9_-]`、≤64 字符、去重），`tools/call` 的 `content` 转成文本返回；`isError` 也以文本返回而不是抛错，避免触发错误重试风暴。MCP 工具**一律经过审批门**（除非开启自动批准），因为可能操作外部系统。
 
-MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate()` / 会话删除 / 服务退出时结束。`GET /api/agents` 只做静态发现（不启动任何进程），右侧「能力」面板展示来源、技能清单、server 状态与错误；改动 `.agents` 后点「重新加载」清除所有 Agent 缓存，下一次提问重新扫描，无需重启服务。`env` / `headers` 中的密钥不回显到浏览器或事件流。
+MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate()` / 会话删除 / 服务退出时结束。`GET /api/agents` 只做静态发现（不启动任何进程），右侧「能力」面板展示内置工具清单、来源、技能清单、server 状态与错误；点击某个 MCP server 行可**按需连接**列出其工具（`POST /api/agents/mcp-tools`，用完即断开）。改动 `.agents` 后点「重新加载」清除所有 Agent 缓存，下一次提问重新扫描，无需重启服务。`env` / `headers` 中的密钥不回显到浏览器或事件流。
 
 > MCP server 以宿主用户权限运行、没有沙箱，只连接可信来源。stdio 首轮握手最多等 `max(connect_timeout_secs, 60)` 秒，`tools/call` 单次 120 秒。每个会话各自建立连接。
 
@@ -206,8 +206,9 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
 | PUT | `/api/settings` | 整体替换模型、工作区与角色列表 + 杂项配置；同步重建工作区连接与会话内存 |
 | POST | `/api/roles/reset` | 恢复被删 / 被改的内置角色（自定义角色保留）；重置 active 与镜像提示词 |
-| GET | `/api/agents` | 静态发现：两个 `.agents` 根目录、技能清单、MCP server 配置（脱敏）与解析错误；**不启动** MCP 进程 |
-| POST | `/api/agents/reload` | 使所有会话的缓存 Agent 失效，下一次提问重新扫描 `.agents` 并连接 MCP |
+| GET | `/api/agents` | 静态发现：两个 `.agents` 根目录、内置工具清单（名称 / 描述 / 是否需审批）、技能清单、MCP server 配置（脱敏）与解析错误；**不启动** MCP 进程 |
+| POST | `/api/agents` | 使所有会话的缓存 Agent 失效，下一次提问重新扫描 `.agents` 并连接 MCP |
+| POST | `/api/agents/mcp-tools` | 按需列出单个 MCP server 的工具 `{"name":"..."}`；**会实际连接**（stdio 起子进程 / HTTP 建会话），列出后立即断开。能力面板展开 MCP 行时调用 |
 | POST | `/api/workspaces/{id}/activate` | 切换当前工作区 |
 | GET | `/api/sessions` | 按工作区分组的会话列表 `{ groups, active_workspace_id }` |
 | POST | `/api/sessions` | 在**当前工作区**新建会话，body 可选 `{"title":"..."}` |

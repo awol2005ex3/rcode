@@ -192,9 +192,11 @@ fn push_shell_tool(raw: &mut Vec<Arc<dyn AgentTool>>, ctx: &ExecutionToolContext
     raw.push(create_bash_tool(ctx, None));
 }
 
-/// Assemble the rpi built-in tool set and guard each one.
-pub fn build_tools(runtime: &ToolRuntime) -> Vec<Arc<dyn AgentTool>> {
-    let env = Arc::new(build_execution_env(&runtime.workspace));
+/// The unguarded rpi built-ins. `build_tools` wraps these with the approval
+/// gate; `builtin_tool_views` reuses the same list for the capabilities panel
+/// so the two can never drift apart. Pure construction, no side effects.
+fn builtin_raw_tools(workspace: &Path) -> Vec<Arc<dyn AgentTool>> {
+    let env = Arc::new(build_execution_env(workspace));
     let read_only: Arc<dyn ExecutionEnv> = env.clone();
     let mutating: Arc<dyn MutatingEnv> = env.clone();
     let ctx = ExecutionToolContext::new(read_only, Some(mutating));
@@ -207,10 +209,32 @@ pub fn build_tools(runtime: &ToolRuntime) -> Vec<Arc<dyn AgentTool>> {
         create_find_tool(&ctx, None),
         create_ls_tool(&ctx, None),
     ];
-    push_shell_tool(&mut raw, &ctx, &runtime.workspace);
+    push_shell_tool(&mut raw, &ctx, workspace);
+    raw
+}
 
-    raw.into_iter()
+/// Assemble the rpi built-in tool set and guard each one.
+pub fn build_tools(runtime: &ToolRuntime) -> Vec<Arc<dyn AgentTool>> {
+    builtin_raw_tools(&runtime.workspace)
+        .into_iter()
         .map(|inner| wrap_tool(inner, runtime, false))
+        .collect()
+}
+
+/// Name / description / approval flag of every built-in tool, for the
+/// capabilities panel (`GET /api/agents`). Reads the real tool schemas, so
+/// the shell tool name follows the platform and `RCODE_SHELL` automatically.
+pub fn builtin_tool_views(workspace: &Path) -> Vec<Value> {
+    builtin_raw_tools(workspace)
+        .iter()
+        .map(|tool| {
+            let schema = tool.schema();
+            json!({
+                "name": schema.name,
+                "description": schema.description,
+                "approval": needs_approval(&schema.name),
+            })
+        })
         .collect()
 }
 
