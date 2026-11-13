@@ -17,7 +17,7 @@
 - Agent 内核只用 `rpi-ai` / `rpi-agent` / `rpi-tools` 三个核心 crate：
   - 不要引入 `rpi-harness`（会话树/JSONL 面向 CLI，Web 场景过重）；
   - 不要依赖 `rpi-runtime::builtin_catalog()`（`pub(crate)`，外部不可用）。
-- 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `config` 三表 + 每工作区 `session` / `events` / `messages` 三表。
+- 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `roles` / `config` 四表 + 每工作区 `session` / `events` / `messages` 三表。
 - 前端保持零构建：原生 JS + CSS，不引入框架、打包器、CDN、npm 依赖。
 - `.agents/skills` 与 `.agents/mcp.json` 是**数据驱动的能力**（提示词片段 + 工具），不是代码插件：不允许注册扩展点、动态加载库或执行技能文件里的代码。`mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍只在 SQLite，不得把两者混成一套存储。
 
@@ -76,7 +76,7 @@
 13. **上下文恢复与界面回放是两套数据**：`messages` 表（一行一条 `AgentMessage`，按 `idx` 排序）喂给 `AgentBuilder::messages`，`events` 表供前端重建。不要合并、不要从事件流反推上下文。
 14. **删除会话的顺序不可调换**：`DELETE /api/sessions/{id}` 必须 `cancel()`（中断运行中的 Agent）→ 等待 `running` 结束 → `bus.mark_deleted()` → `WorkspaceDb::delete_session()`（单事务删 `session` / `events` / `messages` 三张表的对应行）。否则后台任务收尾的 `save_messages` / `emit` 会写入孤儿行。`EventBus::emit` 与 `Session` 的 `invalidate` / `do_run` 收尾都要判断 `is_deleted()`。
 15. **重命名只改 `session.title`**：`Session::rename` 更新内存 title 并 `UPDATE session`；`GET /api/sessions` 直接从各 `WorkspaceDb` 读表（权威数据源），不要只改内存、不要重建事件流。首次 prompt 的自动命名只在 title 仍为「新会话」时触发，用户手动改名后不得被覆盖。
-16. **配置只在 SQLite，不在内存常量里**：`AppConfig` 是 `GlobalDb::effective_config()` 从 `models` / `workspaces` / `config` 三表解析出的**内存投影**，不是持久化对象。运行期改配置必须走 `PUT /api/settings` → `replace_settings`（单事务）→ `refresh_config`（更新 `SharedConfig`、`auto_approve`、invalidate 所有 Agent）。
+16. **配置只在 SQLite，不在内存常量里**：`AppConfig` 是 `GlobalDb::effective_config()` 从 `models` / `workspaces` / `roles` / `config` 解析出的**内存投影**（角色的提示词与名称来自 `roles` 表，`config.system_prompt` 仅作兼容镜像），不是持久化对象。运行期改配置必须走 `PUT /api/settings` → `replace_settings`（单事务）→ `refresh_config`（更新 `SharedConfig`、`auto_approve`、invalidate 所有 Agent）。
 17. **模型/工作区可多条，active id 必须有效**：`active_model_id` / `active_workspace_id` 存在 `config` 表；`active_ids()` 会校验并在失效时回退到第一行。`put_settings` 保存后必须重新解析并回写这两个 id，避免指向被删掉的行。
 18. **会话始终绑定自己的工作区**：每个 `Session` 持有自己的 `Arc<WorkspaceDb>` 和 `workspace_path`，Agent 工具在该会话**创建时**的工作区运行，不要改用全局 active workspace。active workspace 只决定「新建会话的归属」与「文件树/文件预览根目录」；点选别的分组的会话时，前端先 `POST /api/workspaces/{id}/activate` 同步。
 19. **设置保存后必须重建工作区连接与会话内存**：`put_settings` 要 `retain` 掉不属于新列表的 session、`WorkspaceDb::open` 新路径，再从所有 DB `list_sessions()` 补齐内存 Session（否则前端看得到会话但 `find_session` 返回 404）。移除工作区**不删磁盘上的 `workspace.sqlite`**，重新添加同一路径可恢复会话。
@@ -87,6 +87,7 @@
 24. **能力发现失败不能阻断提问**：技能解析失败、`mcp.json` 损坏、单个 server 握手失败一律记入 `errors` / `tracing::warn`，`build_agent()` 仍要成功。MCP 工具必须经 `tools.rs::wrap_tool(..., force_approval = true)` 包装；工具名 `mcp_<server>_<tool>` 要 sanitize、≤64 字符、跨 server 去重；`env` / `headers`（常含密钥）绝不回显到 `/api/agents`、事件流或日志。
 25. **MCP 子进程随 Agent 回收**：stdio `Child` 由后台 pump task 持有并 `kill_on_drop(true)`，task 的 `JoinHandle` 用 `DropTask` 在最后一个 `Arc<Client>` 释放时 abort。不要改成全局长驻连接池，否则 `invalidate()` 后子进程泄漏。Windows 上 `npx` 等 `.cmd` shim 必须走 `cmd.exe /C`（见第 9 节）。
 26. **MCP `isError` 以文本返回**：`tools/call` 结果里的 `isError` 用 `AgentToolResult::text(...)` 让模型自行调整，不要抛 `AgentError` 触发重试风暴（同不变量 10）；传输层 / JSON-RPC 层的失败才返回 `Err(AgentError::Tool)`。`load_skill` 找不到技能时也返回带目录清单的 `Ok(...)`。
+27. **文件树默认折叠、按层懒加载**：`workspace::tree` 每次只返回 `rel` 的**直接子项**（`WalkDir` `min_depth(1).max_depth(1)`，`depth` 是相对工作区的绝对层级），不要退回深度 3 的全量平铺，否则左侧栏会被深层目录撑满。前端 `S.treeExpanded` / `S.treeChildren` 维护展开态与缓存，`loadTree()` 时清空（刷新、切工作区都回到全折叠），`renderTree()` 必须同时更新 `#side-tree` 与 `#pane-tree`；行点击用 `document` 上的事件委托，因为每次展开都会重建行 DOM。
 
 ### 4.1 SQLite 表结构速查
 

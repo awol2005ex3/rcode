@@ -42,18 +42,31 @@ pub fn safe_join(workspace: &Path, rel: &str) -> Result<PathBuf> {
     Ok(joined)
 }
 
-/// Flat, depth-annotated listing; the client renders indentation from `depth`.
+/// One-level listing of `rel` (defaults to the workspace root). The Web UI
+/// expands directories on demand, so both panes start collapsed and deep trees
+/// never hit the entry cap or the old 3-level walk limit.
 pub fn tree(workspace: &Path, rel: Option<&str>) -> Result<Value> {
-    let base = safe_join(workspace, rel.unwrap_or(""))?;
+    let rel = rel.unwrap_or("").trim();
+    let base = safe_join(workspace, rel)?;
     if !base.is_dir() {
         bail!("not a directory: {}", base.display());
     }
+    // `depth` is workspace-relative, not relative to `base`, so an expanded
+    // child can be indented consistently no matter which request returned it.
+    let child_depth = rel
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .count();
     let mut items = Vec::new();
     for entry in WalkDir::new(&base)
-        .max_depth(3)
+        .min_depth(1)
+        .max_depth(1)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             !IGNORED.contains(&name.as_ref())
         })
@@ -63,27 +76,29 @@ pub fn tree(workspace: &Path, rel: Option<&str>) -> Result<Value> {
             break;
         }
         let path = entry.path();
-        if path == base {
-            continue;
-        }
         let Ok(stripped) = path.strip_prefix(workspace) else {
             continue;
         };
         let rel_path = stripped.to_string_lossy().replace('\\', "/");
-        let depth = entry.depth().saturating_sub(1);
         items.push(json!({
             "name": entry.file_name().to_string_lossy(),
             "path": rel_path,
-            "depth": depth,
+            "depth": child_depth,
             "dir": entry.file_type().is_dir(),
         }));
     }
     items.sort_by(|a, b| {
-        let pa = a["path"].as_str().unwrap_or("").to_lowercase();
-        let pb = b["path"].as_str().unwrap_or("").to_lowercase();
-        pa.cmp(&pb)
+        let dir_a = a["dir"].as_bool().unwrap_or(false);
+        let dir_b = b["dir"].as_bool().unwrap_or(false);
+        dir_b.cmp(&dir_a).then_with(|| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
+        })
     });
-    Ok(json!({ "root": workspace.to_string_lossy(), "items": items }))
+    Ok(json!({ "root": workspace.to_string_lossy(), "path": rel, "items": items }))
 }
 
 pub fn read_file(workspace: &Path, rel: &str) -> Result<Value> {

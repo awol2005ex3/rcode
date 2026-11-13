@@ -18,6 +18,7 @@
 | 多模型 / 多工作区 | 模型和工作区都可在设置里配置多条并随时切换；会话按工作区分组展示 |
 | 技能（Skills） | 发现 `<工作区>/.agents/skills` 与 `<用户目录>/.agents/skills` 下的 `SKILL.md`；系统提示词只放名称与描述清单，模型用只读 `load_skill` 工具按需取回正文 |
 | MCP 工具 | 读取两处 `.agents/mcp.json`，连接 stdio / Streamable HTTP server，把 `tools/list` 的每个工具映射成带 `mcp_` 前缀、走审批门的 Agent 工具 |
+| 消息渲染 | 助手消息支持 Markdown 渲染（标题 / 列表 / 表格 / 引用 / 代码块 / 任务列表 / 链接 / 图片 / 分隔线，默认转义防 XSS）；` ```mermaid ` 代码块通过内嵌的官方 Mermaid 库（本地、按需懒加载、无运行时 CDN）渲染成图表 |
 
 界面是深色 IDE 风格单页应用：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件」三个标签页，另有设置面板。
 
@@ -50,12 +51,13 @@ cargo run
 | --- | --- | --- |
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`system_prompt`、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs` |
+| 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs` |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
 
-设置面板可新增 / 编辑 / 删除模型和工作区，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
+设置面板可新增 / 编辑 / 删除模型、工作区和角色，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**角色**即系统提示词的预设人格（编码助手 / 架构设计 / 代码审查 / 测试工程师 / 调试排障 / 技术文档），顶栏下拉可快速切换当前角色；内置角色可在「恢复内置角色」按钮一键还原（自定义角色保留）。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型、工作区、角色或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
 
 左侧会话列表按工作区分组展示所有已登记工作区的会话；点某个会话会自动把该工作区设为当前（文件树、新建会话随之切换），分组标题上的「切换」按钮可以只切工作区而不换会话。每个会话的 Agent 始终在**它创建时所属的工作区**里运行，与当前激活的工作区无关。
 
@@ -186,10 +188,11 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/`、`/app.js`、`/style.css` | 编译进二进制的静态资源 |
-| GET | `/api/config` | 当前生效配置（脱敏投影，供顶栏显示） |
-| PUT | `/api/config` | 兼容接口，只写杂项 KV：`system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` |
-| GET | `/api/settings` | 全部模型 / 工作区 / 杂项配置（API Key 脱敏） |
-| PUT | `/api/settings` | 整体替换模型与工作区列表 + 杂项配置；同步重建工作区连接与会话内存 |
+| GET | `/api/config` | 当前生效配置（脱敏投影，含 `roles` 列表与 `active_role_id`，供顶栏显示） |
+| PUT | `/api/config` | 兼容接口，写杂项 KV 与角色切换：`active_role_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
+| GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
+| PUT | `/api/settings` | 整体替换模型、工作区与角色列表 + 杂项配置；同步重建工作区连接与会话内存 |
+| POST | `/api/roles/reset` | 恢复被删 / 被改的内置角色（自定义角色保留）；重置 active 与镜像提示词 |
 | GET | `/api/agents` | 静态发现：两个 `.agents` 根目录、技能清单、MCP server 配置（脱敏）与解析错误；**不启动** MCP 进程 |
 | POST | `/api/agents/reload` | 使所有会话的缓存 Agent 失效，下一次提问重新扫描 `.agents` 并连接 MCP |
 | POST | `/api/workspaces/{id}/activate` | 切换当前工作区 |
@@ -202,7 +205,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/sessions/{id}/approve` | 审批 `{"request_id":"...","allow":true}`，返回 `{"ok":<是否命中待审批>}` |
 | POST | `/api/sessions/{id}/cancel` | 中断当前运行 |
 | GET | `/api/sessions/{id}/diffs` | 该会话的全部 diff 事件 |
-| GET | `/api/workspace/tree?path=` | 文件树（最多 600 项、深度 3、忽略常见构建目录） |
+| GET | `/api/workspace/tree?path=` | 单层目录列表（省略 `path` 为根目录；展开目录时按 `path` 懒加载，目录优先排序，每层最多 600 项、忽略常见构建目录）。前端默认全部折叠 |
 | GET | `/api/workspace/file?path=` | 文件内容预览（上限 512 KiB，UTF-8） |
 
 错误统一返回 `400 {"error":"..."}`。SSE 回放结束后会推一个**不写入 `events` 表**的控制事件 `replay_end`，其 `payload.running` 告诉前端当前是否仍在运行；心跳 15 秒一次。

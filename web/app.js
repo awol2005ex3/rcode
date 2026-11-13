@@ -31,6 +31,7 @@ const S = {
   busy: false, tab: 'timeline', streaming: null, replaying: true,
   tools: [], toolIndex: new Map(), approvals: new Map(), diffs: [],
   domCounter: 0, tree: [], selectedFile: null,
+  treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),
 };
 
 // ── helpers ────────────────────────────────────────────────────────────────
@@ -48,37 +49,297 @@ function esc(value) {
   })[c]);
 }
 
+// ---------------------------------------------------------------------------
+// markdown renderer (zero-dependency, HTML-escaped by default) + mermaid glue
+// ---------------------------------------------------------------------------
+
 function md(source) {
-  const lines = String(source ?? '').split('\n');
+  const text = String(source ?? '').replace(/\r\n?/g, '\n');
+  const lines = text.split('\n');
   const out = [];
-  let inCode = false, codeLang = '', codeBuf = [], inList = false;
-  const inline = (text) => esc(text)
-    .replace(/`([^`]+)`/g, '<code class="inline">$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
-  for (const line of lines) {
-    if (line.startsWith('```')) {
-      if (!inCode) { closeList(); inCode = true; codeLang = line.slice(3).trim(); codeBuf = []; }
-      else {
-        inCode = false;
-        out.push(`<pre class="code"><div class="code-lang">${esc(codeLang || 'text')}</div><code>${esc(codeBuf.join('\n'))}</code></pre>`);
+  let i = 0;
+  const N = lines.length;
+
+  const isFence = (l) => l.match(/^(\s*)(`{3,}|~{3,})\s*([^\s`~]*)\s*$/);
+  const isHr = (l) => /^([-*_])(\s*\1){2,}\s*$/.test(l.trim());
+  const isHeading = (l) => /^#{1,6}\s+/.test(l);
+  const isQuote = (l) => /^>\s?/.test(l);
+  const isTableSep = (l) => l.includes('-') && /^\s*\|?[\s:|-]+\|?\s*$/.test(l);
+
+  while (i < N) {
+    const line = lines[i];
+    if (line.trim() === '') { i++; continue; }
+
+    const fence = isFence(line);
+    if (fence) {
+      const marker = fence[2][0];
+      const minLen = fence[2].length;
+      const lang = (fence[3] || '').toLowerCase();
+      i++;
+      const buf = [];
+      while (i < N) {
+        const close = isFence(lines[i]);
+        if (close && close[2][0] === marker && close[2].length >= minLen) break;
+        buf.push(lines[i]);
+        i++;
       }
+      i++; // consume closing fence
+      const code = buf.join('\n');
+      if (lang === 'mermaid') out.push(mermaidBlock(code));
+      else out.push(`<pre class="code"><div class="code-lang">${esc(lang || 'text')}</div><code>${esc(code)}</code></pre>`);
       continue;
     }
-    if (inCode) { codeBuf.push(line); continue; }
-    const heading = line.match(/^(#{1,3}) (.*)$/);
-    if (heading) { closeList(); out.push(`<h${heading[1].length}>${inline(heading[2])}</h${heading[1].length}>`); continue; }
-    if (/^[-*] /.test(line)) {
-      if (!inList) { out.push('<ul>'); inList = true; }
-      out.push(`<li>${inline(line.slice(2))}</li>`);
+
+    if (isHr(line)) { out.push('<hr>'); i++; continue; }
+    if (isHeading(line)) {
+      const m = line.match(/^(#{1,6})\s+(.*)$/);
+      out.push(`<h${m[1].length}>${inline(m[2].trim())}</h${m[1].length}>`);
+      i++; continue;
+    }
+    if (isQuote(line)) {
+      const buf = [];
+      while (i < N && isQuote(lines[i])) { buf.push(lines[i].replace(/^>\s?/, '')); i++; }
+      out.push(`<blockquote>${md(buf.join('\n'))}</blockquote>`);
       continue;
     }
-    closeList();
-    out.push(line.trim() === '' ? '' : `<p>${inline(line)}</p>`);
+    if (line.includes('|') && i + 1 < N && isTableSep(lines[i + 1])) {
+      const header = splitRow(line);
+      const aligns = splitRow(lines[i + 1]).map((c) => {
+        const t = c.trim();
+        const l = t.startsWith(':'), r = t.endsWith(':');
+        return l && r ? 'center' : r ? 'right' : l ? 'left' : '';
+      });
+      i += 2;
+      const rows = [];
+      while (i < N && lines[i].includes('|') && lines[i].trim() !== '' && !isHr(lines[i])) {
+        rows.push(splitRow(lines[i])); i++;
+      }
+      let t = '<table><thead><tr>';
+      header.forEach((c, idx) => { t += `<th${aligns[idx] ? ` style="text-align:${aligns[idx]}"` : ''}>${inline(c.trim())}</th>`; });
+      t += '</tr></thead><tbody>';
+      rows.forEach((r) => {
+        t += '<tr>';
+        header.forEach((_, idx) => { t += `<td${aligns[idx] ? ` style="text-align:${aligns[idx]}"` : ''}>${inline((r[idx] || '').trim())}</td>`; });
+        t += '</tr>';
+      });
+      t += '</tbody></table>';
+      out.push(t);
+      continue;
+    }
+    if (isListItemLine(line, 0)) {
+      const res = parseList(lines, i, 0);
+      out.push(res.html);
+      i = res.next;
+      continue;
+    }
+
+    // paragraph
+    const para = [];
+    while (i < N && lines[i].trim() !== '' &&
+           !isFence(lines[i]) && !isHr(lines[i]) && !isHeading(lines[i]) &&
+           !isQuote(lines[i]) && !isListItemLine(lines[i], 0) &&
+           !(lines[i].includes('|') && i + 1 < N && isTableSep(lines[i + 1]))) {
+      para.push(lines[i]); i++;
+    }
+    out.push(`<p>${inline(para.join('\n'))}</p>`);
   }
-  closeList();
-  if (inCode) out.push(`<pre class="code"><div class="code-lang">${esc(codeLang || 'text')}</div><code>${esc(codeBuf.join('\n'))}</code></pre>`);
-  return out.join('\n').replace(/\n{2,}/g, '\n');
+  return out.join('\n');
+}
+
+function splitRow(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  const out = []; let cur = ''; let esc = false;
+  for (const ch of s) {
+    if (esc) { cur += ch; esc = false; continue; }
+    if (ch === '\\') { esc = true; continue; }
+    if (ch === '|') { out.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+function isWord(ch) { return ch != null && /[A-Za-z0-9]/.test(ch); }
+
+const isListItemLine = (l, base) => {
+  const m = l.match(/^(\s*)([-*+]|\d+[.)])\s+/);
+  return m ? m[1].length >= (base == null ? 0 : base) : false;
+};
+
+function parseList(lines, i, base) {
+  const ordered = /^\s*\d+[.)]\s+/.test(lines[i]);
+  const items = [];
+  let cur = null;
+  const N = lines.length;
+  while (i < N) {
+    const line = lines[i];
+    if (line.trim() === '') {
+      let j = i + 1;
+      while (j < N && lines[j].trim() === '') j++;
+      if (j < N && isListItemLine(lines[j], base)) { i = j; continue; }
+      break;
+    }
+    const m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (!m) break;
+    const indent = m[1].length;
+    if (indent < base) break;
+    if (indent > base) {
+      if (cur) { const sub = parseList(lines, i, indent); cur.children.push(sub.html); i = sub.next; }
+      else i++;
+      continue;
+    }
+    const itemOrdered = /^\s*\d+[.)]\s+/.test(lines[i]);
+    if (itemOrdered !== ordered) break; // marker type switched at same level -> start a new list
+    cur = { html: renderListItem(m[3]), children: [] };
+    items.push(cur);
+    i++;
+  }
+  let html = ordered ? '<ol>' : '<ul>';
+  for (const it of items) {
+    html += `<li>${it.html}`;
+    if (it.children.length) html += it.children.join('');
+    html += '</li>';
+  }
+  html += ordered ? '</ol>' : '</ul>';
+  return { html, next: i };
+}
+
+function renderListItem(content) {
+  const task = content.match(/^\[([ xX])\]\s+(.*)$/);
+  if (task) {
+    return `<label class="task"><input type="checkbox" disabled${task[1].toLowerCase() === 'x' ? ' checked' : ''}> ${inline(task[2])}</label>`;
+  }
+  return inline(content);
+}
+
+// inline-level markdown: escapes everything, emits only the tags we generate.
+function inline(text) {
+  let out = '';
+  let buf = '';
+  const n = text.length;
+  let i = 0;
+  const flush = () => { out += esc(buf).replace(/\n/g, '<br>'); buf = ''; };
+  while (i < n) {
+    const c = text[i];
+    if (c === '`') {
+      const end = text.indexOf('`', i + 1);
+      if (end !== -1) { flush(); out += `<code class="inline">${esc(text.slice(i + 1, end))}</code>`; i = end + 1; continue; }
+    }
+    if (c === '!' && text[i + 1] === '[') {
+      const m = matchLink(text, i + 1);
+      if (m) { flush(); out += `<img src="${esc(sanitizeUrl(m.url))}" alt="${esc(m.text)}">`; i = m.end; continue; }
+    }
+    if (c === '[') {
+      const m = matchLink(text, i);
+      if (m) { flush(); out += `<a href="${esc(sanitizeUrl(m.url))}" target="_blank" rel="noopener noreferrer">${inline(m.text)}</a>`; i = m.end; continue; }
+    }
+    if ((c === '*' && text[i + 1] === '*') || (c === '_' && text[i + 1] === '_')) {
+      const marker = c + c;
+      const end = text.indexOf(marker, i + 2);
+      if (end !== -1 && end > i + 1) { flush(); out += `<strong>${inline(text.slice(i + 2, end))}</strong>`; i = end + 2; continue; }
+    }
+    if ((c === '*' || c === '_') && !isWord(text[i - 1])) {
+      const end = text.indexOf(c, i + 1);
+      if (end !== -1 && end > i + 1 && !isWord(text[end + 1]) && text[end - 1] !== '\\') {
+        flush(); out += `<em>${inline(text.slice(i + 1, end))}</em>`; i = end + 1; continue;
+      }
+    }
+    if (c === '~' && text[i + 1] === '~') {
+      const end = text.indexOf('~~', i + 2);
+      if (end !== -1) { flush(); out += `<del>${inline(text.slice(i + 2, end))}</del>`; i = end + 2; continue; }
+    }
+    if (c === '\\' && i + 1 < n) { buf += text[i + 1]; i += 2; continue; }
+    buf += c;
+    i++;
+  }
+  flush();
+  return out;
+}
+
+function matchLink(text, i) {
+  if (text[i] !== '[') return null;
+  let depth = 0, k = i + 1;
+  while (k < text.length) {
+    const ch = text[k];
+    if (ch === '\\') { k += 2; continue; }
+    if (ch === '[') depth++;
+    else if (ch === ']') { if (depth === 0) break; depth--; }
+    k++;
+  }
+  if (k >= text.length || text[k] !== ']') return null;
+  const linkText = text.slice(i + 1, k);
+  let p = k + 1;
+  if (text[p] !== '(') return null;
+  let r = p + 1, url = '';
+  if (text[r] === '<') {
+    const end = text.indexOf('>', r);
+    if (end === -1) return null;
+    url = text.slice(r + 1, end);
+    r = end + 1;
+  } else {
+    while (r < text.length && text[r] !== ')') {
+      if (text[r] === '\\' && text[r + 1]) { url += text[r + 1]; r += 2; continue; }
+      url += text[r]; r++;
+    }
+  }
+  if (text[r] !== ')') return null;
+  return { text: linkText, url: url.trim(), end: r + 1 };
+}
+
+function sanitizeUrl(url) {
+  const u = String(url).trim();
+  if (/^(https?:|mailto:|tel:)/i.test(u)) return u;
+  if (/^data:image\//i.test(u)) return u;
+  if (/^[\/#.]/.test(u)) return u;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return '#'; // unknown scheme (e.g. javascript:) -> drop
+  return u;
+}
+
+let mermaidSeq = 0;
+function mermaidBlock(code) {
+  const id = 'mmd-' + (++mermaidSeq);
+  return `<div class="mermaid-block"><pre class="mermaid-src" hidden>${esc(code)}</pre><div class="mermaid-render" data-rid="${id}"></div></div>`;
+}
+
+let mermaidPromise = null;
+function ensureMermaid() {
+  if (window.mermaid) return Promise.resolve(window.mermaid);
+  if (mermaidPromise) return mermaidPromise;
+  mermaidPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = '/vendor/mermaid.min.js';
+    s.onload = () => {
+      try {
+        window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark' });
+        resolve(window.mermaid);
+      } catch (e) { reject(e); }
+    };
+    s.onerror = () => reject(new Error('mermaid 脚本加载失败'));
+    document.head.appendChild(s);
+  });
+  return mermaidPromise;
+}
+
+async function renderDiagrams(root) {
+  const scope = root || document;
+  const nodes = scope.querySelectorAll('.mermaid-render');
+  for (const node of nodes) {
+    if (node.dataset.done) continue;
+    const src = node.previousElementSibling;
+    if (!src || !src.classList.contains('mermaid-src')) { node.dataset.done = '1'; continue; }
+    const code = src.textContent;
+    node.dataset.done = '1';
+    try {
+      const mermaid = await ensureMermaid();
+      const id = 'mmd-svg-' + Math.random().toString(36).slice(2);
+      const { svg } = await mermaid.render(id, code);
+      node.innerHTML = svg;
+    } catch (e) {
+      node.innerHTML = `<pre class="mermaid-error">⚠ 图表渲染失败：${esc(e && e.message ? e.message : e)}\n\n${esc(code)}</pre>`;
+    }
+  }
 }
 
 function resultText(result) {
@@ -177,6 +438,17 @@ async function loadConfig() {
   $('#model-chip').textContent = c.provider === 'faux' ? 'faux · 离线演示' : `${c.provider} · ${c.model_id}`;
   $('#mode-label').textContent = c.provider === 'faux' ? 'faux · 离线演示' : 'openai · 真实模型';
   $('#mode-dot').className = `dot ${c.provider === 'faux' ? '' : 'live'}`;
+  renderRoleSelect(c);
+}
+
+function renderRoleSelect(c) {
+  const sel = $('#role-select');
+  if (!sel) return;
+  const roles = c.roles || [];
+  const active = c.active_role_id || '';
+  sel.innerHTML = roles
+    .map((r) => `<option value="${esc(r.id)}" title="${esc(r.description || '')}" ${r.id === active ? 'selected' : ''}>${esc(r.name)}</option>`)
+    .join('');
 }
 
 async function loadSessions() {
@@ -377,6 +649,7 @@ function applyEvent(event) {
     setState(event.payload && event.payload.running ? 'running' : 'idle',
       event.payload && event.payload.running ? '运行中（已恢复）' : '空闲');
     $('#composer-hint').textContent = 'rpi-agent · 事件流已连接';
+    renderDiagrams(document.getElementById('transcript-inner')).catch(() => {});
     return;
   }
   if (!event.seq || event.seq <= S.lastSeq) return;
@@ -417,7 +690,7 @@ function applyEvent(event) {
           S.streaming = { el: node, text: '' };
         }
         const target = streamingMd();
-        if (target) target.innerHTML = md(p.text || S.streaming.text);
+        if (target) { target.innerHTML = md(p.text || S.streaming.text); renderDiagrams(target).catch(() => {}); }
         S.streaming = null;
         scrollToBottom();
       }
@@ -452,7 +725,7 @@ function applyEvent(event) {
     case 'agent_end':
       if (S.streaming) {
         const target = streamingMd();
-        if (target) target.innerHTML = md(S.streaming.text);
+        if (target) { target.innerHTML = md(S.streaming.text); renderDiagrams(target).catch(() => {}); }
         S.streaming = null;
       }
       break;
@@ -665,24 +938,85 @@ function renderChanges() {
 }
 
 // ── workspace files ────────────────────────────────────────────────────────
-function treeHtml(items) {
-  return items.map((i) => `
-    <div class="tree-row ${i.dir ? 'dir' : ''}" data-path="${esc(i.path)}" style="padding-left:${6 + Number(i.depth || 0) * 12}px">
-      <span class="t-glyph">${i.dir ? '&#9656;' : '&#183;'}</span><span>${esc(i.name)}</span>
-    </div>`).join('');
+// The server returns one directory level per request. `treeExpanded` holds the
+// open directory paths (empty on load / refresh / workspace switch), and both
+// the sidebar tree and the files pane render from the same state.
+function treeRows(items, depth) {
+  return items.map((i) => {
+    const isDir = !!i.dir;
+    const expanded = isDir && S.treeExpanded.has(i.path);
+    const loading = isDir && S.treeLoading.has(i.path);
+    const glyph = isDir ? (loading ? '&#8943;' : expanded ? '&#9662;' : '&#9656;') : '&#183;';
+    const cls = `tree-row${isDir ? ' dir' : ''}${expanded ? ' open' : ''}${S.selectedFile === i.path ? ' selected' : ''}`;
+    let html = `
+    <div class="${cls}" data-path="${esc(i.path)}" data-dir="${isDir ? '1' : ''}" style="padding-left:${6 + depth * 12}px">
+      <span class="t-glyph">${glyph}</span><span>${esc(i.name)}</span>
+    </div>`;
+    if (expanded) {
+      const hintStyle = `padding-left:${6 + (depth + 1) * 12}px`;
+      if (loading) {
+        html += `<div class="tree-hint" style="${hintStyle}">加载中…</div>`;
+      } else {
+        const kids = S.treeChildren.get(i.path) || [];
+        html += kids.length ? treeRows(kids, depth + 1)
+          : `<div class="tree-hint" style="${hintStyle}">（空目录）</div>`;
+      }
+    }
+    return html;
+  }).join('');
+}
+
+function renderTree() {
+  const html = treeRows(S.tree, 0) || '<div class="pane-empty">工作区为空</div>';
+  const side = $('#side-tree');
+  const pane = $('#pane-tree');
+  if (side) side.innerHTML = html;
+  if (pane) pane.innerHTML = html;
+}
+
+async function toggleTreeDir(path) {
+  if (S.treeExpanded.has(path)) {
+    S.treeExpanded.delete(path);
+    renderTree();
+    return;
+  }
+  S.treeExpanded.add(path);
+  renderTree();
+  if (S.treeChildren.has(path) || S.treeLoading.has(path)) return;
+  S.treeLoading.add(path);
+  renderTree();
+  try {
+    const data = await api(`/api/workspace/tree?path=${encodeURIComponent(path)}`);
+    S.treeChildren.set(path, data.items || []);
+  } catch (err) {
+    S.treeChildren.set(path, []);
+    appendNote(`展开目录失败：${err.message}`, 'error');
+  } finally {
+    S.treeLoading.delete(path);
+    renderTree();
+  }
 }
 
 async function loadTree() {
   try {
     const data = await api('/api/workspace/tree');
     S.tree = data.items || [];
-    $('#side-tree').innerHTML = treeHtml(S.tree) || '<div class="pane-empty">工作区为空</div>';
-    $('#pane-files').innerHTML = `<div class="pane-title">${esc(data.root || '')}</div>
-      <div id="pane-tree">${treeHtml(S.tree)}</div>
+    S.treeRoot = data.root || '';
+    S.treeChildren.clear();
+    S.treeExpanded.clear();
+    S.treeLoading.clear();
+    S.selectedFile = null;
+    const pane = $('#pane-files');
+    if (pane) pane.innerHTML = `<div class="pane-title">${esc(S.treeRoot)}</div>
+      <div id="pane-tree"></div>
       <div class="file-preview" id="file-preview"><div class="fp-path">点击任意文件预览内容</div></div>`;
-    $$('.tree-row').forEach((el) => { el.onclick = () => openFile(el.dataset.path, el); });
+    renderTree();
   } catch (err) {
-    $('#side-tree').innerHTML = `<div class="pane-empty">${esc(err.message)}</div>`;
+    const msg = `<div class="pane-empty">${esc(err.message)}</div>`;
+    const side = $('#side-tree');
+    const pane = $('#pane-tree');
+    if (side) side.innerHTML = msg;
+    if (pane) pane.innerHTML = msg;
   }
 }
 
@@ -806,12 +1140,17 @@ async function cancelRun() {
 
 // ── settings (global config.sqlite) ───────────────────────────────────────
 function settingsField(kind, idx, field, label, value, opts = {}) {
-  const control = opts.options
-    ? `<select data-kind="${kind}" data-idx="${idx}" data-field="${field}">${opts.options
-        .map(([v, t]) => `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(t)}</option>`)
-        .join('')}</select>`
-    : `<input type="${opts.type || 'text'}" data-kind="${kind}" data-idx="${idx}" data-field="${field}"
+  let control;
+  if (opts.textarea) {
+    control = `<textarea data-kind="${kind}" data-idx="${idx}" data-field="${field}" rows="${opts.rows || 6}" placeholder="${esc(opts.placeholder || '')}">${esc(value ?? '')}</textarea>`;
+  } else if (opts.options) {
+    control = `<select data-kind="${kind}" data-idx="${idx}" data-field="${field}">${opts.options
+      .map(([v, t]) => `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(t)}</option>`)
+      .join('')}</select>`;
+  } else {
+    control = `<input type="${opts.type || 'text'}" data-kind="${kind}" data-idx="${idx}" data-field="${field}"
          value="${esc(value ?? '')}" placeholder="${esc(opts.placeholder || '')}" autocomplete="off" />`;
+  }
   return `<label class="field ${opts.wide ? 'wide' : ''}"><span>${esc(label)}</span>${control}</label>`;
 }
 
@@ -855,9 +1194,28 @@ function renderSettingsList() {
       </div>
     </div>`).join('') || '<div class="pane-empty">暂无工作区，点右上角新增</div>';
 
-  $$('#model-list [data-field], #workspace-list [data-field]').forEach((el) => {
+  const roles = st.roles || [];
+  $('#role-list').innerHTML = roles.map((r, i) => `
+    <div class="settings-card ${r.id === st.active_role_id ? 'active' : ''}">
+      <div class="sc-head">
+        <button class="sc-current" data-kind="role" data-idx="${i}">
+          ${r.id === st.active_role_id ? '● 当前角色' : '○ 设为当前'}</button>
+        <span class="sc-meta">${r.builtin ? '内置' : '自定义'}</span>
+        <button class="sc-del" data-kind="role" data-idx="${i}" title="删除角色">✕</button>
+      </div>
+      <div class="sc-grid">
+        ${settingsField('role', i, 'name', '名称', r.name)}
+        ${settingsField('role', i, 'description', '描述（Markdown）', r.description, { wide: true, textarea: true, rows: 2, placeholder: '一句话说明该角色用途，支持 Markdown' })}
+        ${settingsField('role', i, 'prompt', '系统提示词', r.prompt, { wide: true, textarea: true, rows: 10, placeholder: '该角色的系统提示词' })}
+      </div>
+    </div>`).join('') || '<div class="pane-empty">暂无角色，点右上角新增</div>';
+
+  $$('#model-list [data-field], #workspace-list [data-field], #role-list [data-field]').forEach((el) => {
     const apply = () => {
-      const list = el.dataset.kind === 'model' ? S.settings.models : S.settings.workspaces;
+      const kind = el.dataset.kind;
+      const list = kind === 'model' ? S.settings.models
+        : kind === 'workspace' ? S.settings.workspaces
+        : S.settings.roles;
       const item = list[Number(el.dataset.idx)];
       if (item) item[el.dataset.field] = el.value;
     };
@@ -866,9 +1224,11 @@ function renderSettingsList() {
   });
   $$('.sc-current').forEach((btn) => {
     btn.onclick = () => {
-      const isModel = btn.dataset.kind === 'model';
-      const list = isModel ? S.settings.models : S.settings.workspaces;
-      const key = isModel ? 'active_model_id' : 'active_workspace_id';
+      const kind = btn.dataset.kind;
+      let list, key;
+      if (kind === 'model') { list = S.settings.models; key = 'active_model_id'; }
+      else if (kind === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
+      else { list = S.settings.roles; key = 'active_role_id'; }
       const item = list[Number(btn.dataset.idx)];
       if (item) S.settings[key] = item.id;
       renderSettingsList();
@@ -876,9 +1236,11 @@ function renderSettingsList() {
   });
   $$('.sc-del').forEach((btn) => {
     btn.onclick = () => {
-      const isModel = btn.dataset.kind === 'model';
-      const list = isModel ? S.settings.models : S.settings.workspaces;
-      const key = isModel ? 'active_model_id' : 'active_workspace_id';
+      const kind = btn.dataset.kind;
+      let list, key;
+      if (kind === 'model') { list = S.settings.models; key = 'active_model_id'; }
+      else if (kind === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
+      else { list = S.settings.roles; key = 'active_role_id'; }
       const [gone] = list.splice(Number(btn.dataset.idx), 1);
       if (gone && S.settings[key] === gone.id) S.settings[key] = list[0]?.id || '';
       renderSettingsList();
@@ -889,7 +1251,6 @@ function renderSettingsList() {
 async function openSettings() {
   try {
     S.settings = await api('/api/settings');
-    $('#cfg-prompt').value = S.settings.system_prompt || '';
     $('#cfg-auto').checked = !!S.settings.auto_approve;
     $('#cfg-connect-timeout').value = S.settings.connect_timeout_secs ?? 30;
     $('#cfg-idle-timeout').value = S.settings.stream_idle_timeout_secs ?? 90;
@@ -915,9 +1276,13 @@ async function saveSettings() {
       id: w.id, name: w.name, path: w.path, created_at: w.created_at || 0,
       last_used_at: w.last_used_at || 0,
     })),
+    roles: (S.settings.roles || []).map((r) => ({
+      id: r.id, name: r.name, prompt: r.prompt || '', description: r.description || '',
+      builtin: !!r.builtin, sort_order: r.sort_order || 0, created_at: r.created_at || 0,
+    })),
     active_model_id: S.settings.active_model_id,
     active_workspace_id: S.settings.active_workspace_id,
-    system_prompt: $('#cfg-prompt').value,
+    active_role_id: S.settings.active_role_id,
     auto_approve: $('#cfg-auto').checked,
     connect_timeout_secs: Number($('#cfg-connect-timeout').value) || 30,
     stream_idle_timeout_secs: Number($('#cfg-idle-timeout').value) || 90,
@@ -948,6 +1313,13 @@ function bindUI() {
     if (meta && el) startRename(el, meta);
   };
   $('#refresh-tree').onclick = loadTree;
+  // Delegated because renderTree() rebuilds the rows on every expand/collapse.
+  document.addEventListener('click', (e) => {
+    const row = e.target.closest && e.target.closest('.tree-row');
+    if (!row) return;
+    if (row.dataset.dir) toggleTreeDir(row.dataset.path);
+    else openFile(row.dataset.path, row);
+  });
   $('#add-model').onclick = () => {
     if (!S.settings) return;
     const id = `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -965,6 +1337,35 @@ function bindUI() {
       id, name: '新工作区', path: '', created_at: 0, last_used_at: 0,
     });
     renderSettingsList();
+  };
+  $('#add-role').onclick = () => {
+    if (!S.settings) return;
+    const id = `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    S.settings.roles.push({
+      id, name: '新角色', prompt: '', description: '', builtin: false,
+      sort_order: (S.settings.roles || []).length, created_at: 0,
+    });
+    renderSettingsList();
+  };
+  $('#reset-roles').onclick = async () => {
+    try {
+      await api('/api/roles/reset', { method: 'POST', body: '{}' });
+      S.settings = await api('/api/settings');
+      renderSettingsList();
+      await loadConfig();
+      appendNote('已恢复内置角色（自定义角色保留）');
+    } catch (err) {
+      appendNote(`恢复内置角色失败：${err.message}`, 'error');
+    }
+  };
+  $('#role-select').onchange = async (e) => {
+    const id = e.target.value;
+    try {
+      await api('/api/config', { method: 'PUT', body: JSON.stringify({ active_role_id: id }) });
+      await loadConfig();
+    } catch (err) {
+      appendNote(`切换角色失败：${err.message}`, 'error');
+    }
   };
   $('#btn-send').onclick = sendPrompt;
   $('#btn-cancel').onclick = cancelRun;

@@ -21,15 +21,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use rpi_agent::AgentMessage;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::protocol::{
     AppConfig, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_RETRY_INTERVAL_SECS,
-    DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, DEFAULT_SYSTEM_PROMPT,
-    ModelConfig, ModelView, SessionMeta, WorkspaceConfig, WireEvent, clamp_retry_attempts,
-    clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
+    DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_ROLE_ID, DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+    DEFAULT_SYSTEM_PROMPT, LEGACY_SYSTEM_PROMPT, ModelConfig, ModelView, RoleConfig, SessionMeta,
+    WorkspaceConfig, WireEvent, builtin_roles, clamp_retry_attempts, clamp_retry_interval_secs,
+    clamp_timeout_secs, now_ms,
 };
 
 /// Read a timeout from the `config` KV table, falling back on a missing or
@@ -68,6 +69,15 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
 }
 
+fn upsert_kv(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO config (key,value) VALUES (?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // global config database
 // ---------------------------------------------------------------------------
@@ -90,6 +100,15 @@ CREATE TABLE IF NOT EXISTS workspaces (
   path          TEXT NOT NULL,
   created_at    INTEGER NOT NULL,
   last_used_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS roles (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  prompt      TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  builtin     INTEGER NOT NULL DEFAULT 0,
+  sort_order  INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS config (
   key    TEXT PRIMARY KEY,
@@ -122,6 +141,21 @@ impl GlobalDb {
 
     fn seed(&self, default_workspace: &Path) -> Result<()> {
         let conn = lock(&self.conn);
+        // An older install may already have a `roles` table created before the
+        // `description` column existed; add it in place without dropping rows.
+        let has_desc: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('roles') WHERE name='description'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_desc == 0 {
+            conn.execute(
+                "ALTER TABLE roles ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         let model_count: i64 = conn.query_row("SELECT COUNT(*) FROM models", [], |r| r.get(0))?;
         let ws_count: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))?;
 
@@ -183,6 +217,55 @@ impl GlobalDb {
                 "INSERT OR IGNORE INTO config (key,value) VALUES ('active_workspace_id',?1)",
                 params![wid],
             )?;
+        }
+        // One-time role migration. An upgraded install has a single
+        // `system_prompt` KV value: an untouched legacy prompt becomes the new
+        // optimised coding persona, while a customised one is preserved as its
+        // own active role so no user text is lost.
+        let role_count: i64 = conn.query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0))?;
+        if role_count == 0 {
+            for role in builtin_roles() {
+                conn.execute(
+                    "INSERT INTO roles (id,name,prompt,description,builtin,sort_order,created_at)
+                     VALUES (?1,?2,?3,?4,1,?5,?6)",
+                    params![role.id, role.name, role.prompt, role.description, role.sort_order, now_ms()],
+                )?;
+            }
+            let legacy_prompt: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM config WHERE key='system_prompt'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let (active_id, prompt) = match legacy_prompt {
+                Some(old) if !old.trim().is_empty() && old != LEGACY_SYSTEM_PROMPT => {
+                    conn.execute(
+                        "INSERT INTO roles (id,name,prompt,description,builtin,sort_order,created_at)
+                         VALUES ('r-custom','自定义',?1,'',0,?2,?3)",
+                        params![old, builtin_roles().len() as i64, now_ms()],
+                    )?;
+                    ("r-custom".to_string(), old)
+                }
+                _ => (DEFAULT_ROLE_ID.to_string(), DEFAULT_SYSTEM_PROMPT.to_string()),
+            };
+            upsert_kv(&conn, "active_role_id", &active_id)?;
+            upsert_kv(&conn, "system_prompt", &prompt)?;
+        }
+        let has_active_role: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM config WHERE key='active_role_id')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_active_role {
+            let first: String = conn
+                .query_row(
+                    "SELECT id FROM roles ORDER BY sort_order, created_at LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| DEFAULT_ROLE_ID.to_string());
+            upsert_kv(&conn, "active_role_id", &first)?;
         }
         conn.execute(
             "INSERT OR IGNORE INTO config (key,value) VALUES ('system_prompt',?1)",
@@ -250,6 +333,140 @@ impl GlobalDb {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    pub fn roles(&self) -> Result<Vec<RoleConfig>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,name,prompt,description,builtin,sort_order,created_at
+             FROM roles ORDER BY sort_order, created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(RoleConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                prompt: r.get(2)?,
+                description: r.get(3)?,
+                builtin: r.get::<_, i64>(4)? != 0,
+                sort_order: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Resolve the active role id, falling back to the first row when the
+    /// stored id points at a role that was deleted.
+    pub fn active_role_id(&self) -> Result<String> {
+        let roles = self.roles()?;
+        let kv = self.config_map()?;
+        Ok(kv
+            .get("active_role_id")
+            .filter(|id| roles.iter().any(|r| &r.id == *id))
+            .cloned()
+            .or_else(|| roles.first().map(|r| r.id.clone()))
+            .unwrap_or_default())
+    }
+
+    /// The role library + `active_role_id` are the source of truth for the
+    /// runtime prompt; `config.system_prompt` is only a compatibility mirror.
+    pub fn effective_prompt(&self) -> Result<String> {
+        let roles = self.roles()?;
+        if roles.is_empty() {
+            let kv = self.config_map()?;
+            return Ok(kv
+                .get("system_prompt")
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.into()));
+        }
+        let active = self.active_role_id()?;
+        Ok(roles
+            .iter()
+            .find(|r| r.id == active)
+            .map(|r| r.prompt.clone())
+            .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.into()))
+    }
+
+    /// Switch roles: both the id and the mirrored prompt move in one tx.
+    pub fn set_active_role(&self, id: &str) -> Result<()> {
+        let prompt = self
+            .roles()?
+            .into_iter()
+            .find(|r| r.id == id)
+            .map(|r| r.prompt)
+            .ok_or_else(|| anyhow::anyhow!("角色 {id} 不存在"))?;
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        upsert_kv(&tx, "active_role_id", id)?;
+        upsert_kv(&tx, "system_prompt", &prompt)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Legacy `/api/config` prompt edit: rewrite the active role row too, so
+    /// the library and the runtime projection can never drift apart.
+    pub fn set_active_role_prompt(&self, prompt: &str) -> Result<()> {
+        let active = self.active_role_id()?;
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        if !active.is_empty() {
+            tx.execute(
+                "UPDATE roles SET prompt=?2 WHERE id=?1",
+                params![active, prompt],
+            )?;
+        }
+        upsert_kv(&tx, "system_prompt", prompt)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// After a wholesale role replacement (or a built-in restore), validate
+    /// the active id and refresh the mirrored prompt.
+    pub fn normalize_active_role(&self) -> Result<()> {
+        let roles = self.roles()?;
+        if roles.is_empty() {
+            return Ok(());
+        }
+        let kv = self.config_map()?;
+        let active = kv
+            .get("active_role_id")
+            .filter(|id| roles.iter().any(|r| &r.id == *id))
+            .cloned()
+            .or_else(|| roles.first().map(|r| r.id.clone()))
+            .unwrap_or_default();
+        let prompt = roles
+            .iter()
+            .find(|r| r.id == active)
+            .map(|r| r.prompt.clone())
+            .unwrap_or_default();
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        upsert_kv(&tx, "active_role_id", &active)?;
+        upsert_kv(&tx, "system_prompt", &prompt)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Re-add deleted built-ins and reset edited built-in prompts/names.
+    /// Custom roles are left untouched.
+    pub fn restore_builtin_roles(&self) -> Result<()> {
+        {
+            let mut conn = lock(&self.conn);
+            let tx = conn.transaction()?;
+            for role in builtin_roles() {
+                tx.execute(
+                    "INSERT INTO roles (id,name,prompt,description,builtin,sort_order,created_at)
+                     VALUES (?1,?2,?3,?4,1,?5,?6)
+                     ON CONFLICT(id) DO UPDATE SET
+                       name=excluded.name, prompt=excluded.prompt,
+                       description=excluded.description,
+                       builtin=1, sort_order=excluded.sort_order",
+                    params![role.id, role.name, role.prompt, role.description, role.sort_order, now_ms()],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.normalize_active_role()
+    }
+
     pub fn config_map(&self) -> Result<HashMap<String, String>> {
         let conn = lock(&self.conn);
         let mut stmt = conn.prepare("SELECT key,value FROM config")?;
@@ -292,9 +509,9 @@ impl GlobalDb {
         if let Some(w) = ws {
             out.workspace = w.path.clone();
         }
-        if let Some(prompt) = kv.get("system_prompt") {
-            out.system_prompt = prompt.clone();
-        }
+        // Roles + active id own the prompt; the KV row is only a mirror for
+        // legacy clients, so resolve from the role table instead.
+        out.system_prompt = self.effective_prompt()?;
         out.auto_approve = kv
             .get("auto_approve")
             .map(|v| v == "true" || v == "1")
@@ -339,12 +556,11 @@ impl GlobalDb {
         Ok(crate::protocol::SettingsView {
             models: self.models()?.iter().map(ModelView::from_config).collect(),
             workspaces: self.workspaces()?,
+            roles: self.roles()?,
             active_model_id,
             active_workspace_id,
-            system_prompt: kv
-                .get("system_prompt")
-                .cloned()
-                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.into()),
+            active_role_id: self.active_role_id()?,
+            system_prompt: self.effective_prompt()?,
             auto_approve: kv
                 .get("auto_approve")
                 .map(|v| v == "true" || v == "1")
@@ -370,6 +586,7 @@ impl GlobalDb {
         &self,
         models: Vec<ModelConfig>,
         workspaces: Vec<WorkspaceConfig>,
+        roles: Option<Vec<RoleConfig>>,
         kv: HashMap<String, String>,
     ) -> Result<()> {
         if models.is_empty() {
@@ -377,6 +594,11 @@ impl GlobalDb {
         }
         if workspaces.is_empty() {
             bail!("至少需要一个工作区");
+        }
+        if let Some(roles) = &roles {
+            if roles.is_empty() {
+                bail!("至少需要一个角色");
+            }
         }
         let old_keys: HashMap<String, String> = self
             .models()?
@@ -431,12 +653,38 @@ impl GlobalDb {
                 params![w.id, w.name, w.path, w.created_at, w.last_used_at],
             )?;
         }
+        if let Some(roles) = roles {
+            tx.execute("DELETE FROM roles", [])?;
+            for (i, mut role) in roles.into_iter().enumerate() {
+                if role.id.trim().is_empty() {
+                    role.id = new_id("r");
+                }
+                if role.name.trim().is_empty() {
+                    role.name = format!("角色 {}", i + 1);
+                }
+                if role.prompt.trim().is_empty() {
+                    role.prompt = DEFAULT_SYSTEM_PROMPT.into();
+                }
+                if role.created_at == 0 {
+                    role.created_at = now_ms();
+                }
+                tx.execute(
+                    "INSERT INTO roles (id,name,prompt,description,builtin,sort_order,created_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        role.id,
+                        role.name,
+                        role.prompt,
+                        role.description,
+                        i64::from(role.builtin),
+                        i as i64,
+                        role.created_at
+                    ],
+                )?;
+            }
+        }
         for (key, value) in kv {
-            tx.execute(
-                "INSERT INTO config (key,value) VALUES (?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key, value],
-            )?;
+            upsert_kv(&tx, &key, &value)?;
         }
         tx.commit()?;
         Ok(())

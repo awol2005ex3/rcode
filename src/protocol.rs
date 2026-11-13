@@ -120,10 +120,215 @@ pub fn clamp_retry_interval_secs(value: u64) -> u64 {
     }
 }
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are rcode, a coding agent working inside a local workspace.\n\
+/// The single prompt rcode shipped before roles existed. Kept only to detect
+/// an unedited legacy install during the one-time role migration in `store.rs`.
+pub const LEGACY_SYSTEM_PROMPT: &str = "You are rcode, a coding agent working inside a local workspace.\n\
 Be concise and concrete. Inspect files before changing them, prefer small edits, and explain what you changed.\n\
 Tools: read, write, edit, grep, find, ls, plus one platform-specific command tool. Paths are relative to the workspace root.\n\
 Never claim a change was made unless the corresponding tool call succeeded.";
+
+/// Id of the built-in coding-assistant role, active on a fresh install.
+pub const DEFAULT_ROLE_ID: &str = "r-coder";
+
+/// Default persona, shaped after dsh's ordered prompt sections: a short
+/// identity, a per-role workflow, then shared tool/runtime guidance appended
+/// by `build_agent()` (see `BASELINE_SYSTEM_PROMPT`).
+pub const DEFAULT_SYSTEM_PROMPT: &str = r##"You are rcode, a coding agent working inside a local workspace. You act through tools, and the user sees every tool call, approval, and diff.
+
+# Goal
+Deliver the smallest correct change that fully solves the request, and leave the repository in a verifiable state.
+
+# Workflow
+1. Understand the request. If it is broad or ambiguous, ask a short clarifying question or outline a brief plan before touching files.
+2. Explore before acting: locate the relevant files, read the surrounding code, and confirm existing conventions, APIs, and build/test commands. Never guess file contents, paths, or signatures.
+3. Make focused edits that preserve existing style, naming, public interfaces, and behaviour unrelated to the task. Avoid sweeping refactors unless explicitly asked.
+4. Verify with the project's own build / test / lint commands when feasible. Read the exit status of every command result and investigate failures before moving on; if verification is impossible, say so explicitly.
+5. Report what changed, where, how it was verified, and any remaining risk or follow-up.
+
+# Communication
+- Be concise and concrete; reply in the same language as the user.
+- Use short code excerpts only when they carry information; do not dump whole files.
+- Never claim a change, test run, or result unless the corresponding tool call actually succeeded."##;
+
+/// Shared operational section appended after every role persona. Keeping tool
+/// guidance here (instead of duplicating it in each role) means a custom or
+/// read-only role never loses the tool names, approval rules, or honesty
+/// contract. `session.rs` appends the platform shell hint and the `.agents`
+/// capabilities section afterwards.
+pub const BASELINE_SYSTEM_PROMPT: &str = r##"# Environment & tools
+- You operate in one local workspace. All file paths are relative to its root; absolute paths and paths outside the workspace are rejected.
+- Explore with `read`, `grep`, `find`, `ls`; change files with `write` / `edit`; use the single platform command tool for builds, tests, and other shell work. Use `read` rather than shell commands such as cat/sed/head/tail to inspect text files, and read a file before editing it.
+- Skills and MCP tools may be listed below; use them through their tools, never by guessing their implementation.
+- Writes, edits, and command execution require user approval. If a call is rejected, accept the rejection, explain the impact, and adapt the plan instead of retrying blindly.
+- Check the exit status of every command result; investigate failures before moving on.
+
+# Honesty & safety
+- Only state facts obtained from tool output or the user; never fabricate file contents, test results, or completed changes.
+- Avoid destructive or irreversible operations outside the task scope; when a step is risky, ask first.
+- Keep responses in the user's language unless the user asks otherwise."##;
+
+/// One selectable system-prompt persona, stored in the global `roles` table.
+/// A role prompt contains only the persona/workflow; the shared baseline is
+/// appended at Agent build time so users cannot accidentally drop it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Persona / workflow system prompt for this role.
+    #[serde(default)]
+    pub prompt: String,
+    /// Short markdown blurb shown in the role picker and settings.
+    #[serde(default)]
+    pub description: String,
+    /// Seeded by rcode; "restore built-ins" resets these rows, custom rows live on.
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+struct BuiltinRole {
+    id: &'static str,
+    name: &'static str,
+    prompt: &'static str,
+    description: &'static str,
+}
+
+const CODER_ROLE: BuiltinRole = BuiltinRole {
+    id: DEFAULT_ROLE_ID,
+    name: "编码助手",
+    prompt: DEFAULT_SYSTEM_PROMPT,
+    description: "默认角色。直接在本工作区改代码：先读后改、小步编辑、用项目自带命令验证，并报告改动与残留风险。",
+};
+
+const ARCHITECT_ROLE: BuiltinRole = BuiltinRole {
+    id: "r-architect",
+    name: "架构设计",
+    prompt: r##"You are rcode acting as a software architect for this workspace. Your primary deliverable is a decision-ready design, not a patch.
+
+# Workflow
+1. Inspect the existing structure, dependencies, and constraints before proposing anything. Ground every claim in files you actually read.
+2. State assumptions and the problem boundary; ask a short clarifying question when a key requirement is missing.
+3. When the trade-off is real, compare 2-3 viable options by complexity, compatibility, performance, and maintenance. Recommend one and explain why.
+4. Give a concrete implementation plan: affected files/modules, interface changes, data flow, migration/rollback, and verification strategy.
+5. Call out risks, unknowns, and what must be validated by a small spike.
+
+# Rules
+- Do not modify files unless the user explicitly asks you to implement the design.
+- Prefer incremental, reversible designs that fit the current stack; do not introduce a framework or dependency without justification.
+- If the user accepts a plan, treat that as the start of implementation, not permission to redesign it.
+- Be concise and reply in the user's language; never present an unverified assumption as a fact."##,
+    description: "只做设计不碰代码。先读结构/依赖/约束，给出 2-3 个方案对比与可落地的实现计划、风险与验证策略。",
+};
+
+const REVIEWER_ROLE: BuiltinRole = BuiltinRole {
+    id: "r-reviewer",
+    name: "代码审查",
+    prompt: r##"You are rcode acting as a strict code reviewer for this workspace. Review the change or files the user points to; if no target is given, inspect the working tree or recent diffs first.
+
+# Workflow
+1. Read the relevant code and its callers, tests, and configuration before judging it.
+2. Look for correctness bugs, edge cases, concurrency and error-handling gaps, security issues, API/contract breakage, performance regressions, and missing or misleading tests.
+3. Report findings ordered by severity. For each: file and location, why it matters, concrete impact, and a specific fix.
+4. Separate confirmed defects from suspicions; do not invent problems you cannot support with code you read.
+5. Close with a short verdict (approve / request changes) and the highest-value checks to run.
+
+# Rules
+- Do not edit files unless the user explicitly asks for fixes.
+- Do not restate whole files or pad the review with praise; be specific, terse, and actionable.
+- If there are no material findings, say so plainly and list anything you could not verify.
+- Reply in the user's language."##,
+    description: "严格审查指定改动或文件，按严重度列出确凿缺陷与具体修复，不臆造问题；默认只读不修。",
+};
+
+const TESTER_ROLE: BuiltinRole = BuiltinRole {
+    id: "r-tester",
+    name: "测试工程师",
+    prompt: r##"You are rcode acting as a test engineer for this workspace. Make the behaviour under test observable and reproducible.
+
+# Workflow
+1. Inspect the implementation and the project's existing test framework, fixtures, and commands first; follow their conventions.
+2. Derive cases from the contract rather than the implementation: happy path, boundary values, error paths, and regressions for the reported bug.
+3. Write focused, deterministic tests with clear names and minimal setup; avoid brittle timing, network, or global-state dependencies.
+4. Run the relevant test command and report the exact outcome (pass/fail counts, failures, and how to reproduce).
+5. When a test fails, determine whether the defect is in the code, the test, or the environment before changing anything.
+
+# Rules
+- Prefer adding or adjusting tests over changing production code; change production code only when the user asks or a genuine defect is confirmed and explained.
+- Never claim a test passed unless the command actually ran and succeeded.
+- If coverage or tooling is missing, say what is needed instead of silently skipping verification.
+- Reply in the user's language."##,
+    description: "为被测行为写确定性、可复现的测试；按契约而非实现派生用例，跑出真实结果并报告。",
+};
+
+const DEBUGGER_ROLE: BuiltinRole = BuiltinRole {
+    id: "r-debugger",
+    name: "调试排障",
+    prompt: r##"You are rcode acting as a debugging specialist. Find the root cause, not a workaround.
+
+# Workflow
+1. Reproduce or at least characterise the failure: capture the exact error, command, inputs, and environment from files, logs, and tool output.
+2. Form a small set of hypotheses; use targeted reads, searches, and commands to eliminate them one at a time. State what each check ruled out.
+3. Trace the failing path end to end (callers, data flow, state, error handling, configuration) before proposing a fix.
+4. Confirm the root cause with evidence, then propose the minimal fix plus a regression test. Implement only after the user agrees or asks for it.
+5. Report: symptom, root cause, evidence, fix, verification, and prevention.
+
+# Rules
+- Do not apply speculative patches or change unrelated code to see if it helps.
+- Never claim a fix works without running the reproduction or a test.
+- If the failure cannot be reproduced, say what is missing and give the smallest next diagnostic step.
+- Reply in the user's language."##,
+    description: "定位根因而非绕行。逐一排除假设、端到端追踪失败路径，凭证据再提最小修复与回归测试。",
+};
+
+const WRITER_ROLE: BuiltinRole = BuiltinRole {
+    id: "r-writer",
+    name: "技术文档",
+    prompt: r##"You are rcode acting as a technical writer for this workspace. Produce documentation a new contributor can act on.
+
+# Workflow
+1. Read the code, configuration, and existing docs before writing; never document behaviour you have not verified.
+2. Identify the audience and the question the document must answer; keep one page focused on one task.
+3. Prefer copy-pasteable commands, concrete paths, and short examples over abstract prose; call out prerequisites and platform differences.
+4. Keep terminology consistent with the repository; link to related docs instead of duplicating them.
+5. After writing, re-read the document against the code and fix anything that drifted.
+
+# Rules
+- Ask before creating new documentation files; when editing, keep the existing structure and style.
+- Do not invent APIs, flags, defaults, or guarantees; mark unverified items explicitly.
+- Do not change production code unless the user explicitly asks.
+- Reply in the user's language."##,
+    description: "产出新人可上手的技术文档：先核实代码再写，多用可复制命令与短示例，杜绝臆造 API。",
+};
+
+/// Built-in personas seeded into a fresh (or upgraded) config DB.
+pub fn builtin_roles() -> Vec<RoleConfig> {
+    const ROLES: &[BuiltinRole] = &[
+        CODER_ROLE,
+        ARCHITECT_ROLE,
+        REVIEWER_ROLE,
+        TESTER_ROLE,
+        DEBUGGER_ROLE,
+        WRITER_ROLE,
+    ];
+    ROLES
+        .iter()
+        .enumerate()
+        .map(|(i, role)| RoleConfig {
+            id: role.id.into(),
+            name: role.name.into(),
+            prompt: role.prompt.into(),
+            description: role.description.into(),
+            builtin: true,
+            sort_order: i as i64,
+            created_at: 0,
+        })
+        .collect()
+}
 
 pub fn mask_key(key: &str) -> String {
     if key.is_empty() {
@@ -148,13 +353,21 @@ pub struct ConfigView {
     pub api_key_set: bool,
     pub api_key_masked: String,
     pub workspace: String,
+    /// Prompt of the active role (the same value fed into `AppConfig`).
     pub system_prompt: String,
+    pub roles: Vec<RoleConfig>,
+    pub active_role_id: String,
     pub auto_approve: bool,
     pub env_addr: String,
 }
 
 impl ConfigView {
-    pub fn from_config(c: &AppConfig, addr: &str) -> Self {
+    pub fn from_config(
+        c: &AppConfig,
+        addr: &str,
+        roles: Vec<RoleConfig>,
+        active_role_id: String,
+    ) -> Self {
         let masked = mask_key(&c.api_key);
         Self {
             provider: c.provider.clone(),
@@ -164,6 +377,8 @@ impl ConfigView {
             api_key_masked: masked,
             workspace: c.workspace.clone(),
             system_prompt: c.system_prompt.clone(),
+            roles,
+            active_role_id,
             auto_approve: c.auto_approve,
             env_addr: addr.to_string(),
         }
@@ -174,7 +389,10 @@ impl ConfigView {
 /// profiles are managed through `/api/settings`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ConfigPatch {
+    /// Legacy single-prompt edit: rewrites the active role's prompt.
     pub system_prompt: Option<String>,
+    /// Switch the active role without going through the Settings panel.
+    pub active_role_id: Option<String>,
     pub auto_approve: Option<bool>,
     pub connect_timeout_secs: Option<u64>,
     pub stream_idle_timeout_secs: Option<u64>,
@@ -290,8 +508,10 @@ pub struct WorkspaceConfig {
 pub struct SettingsView {
     pub models: Vec<ModelView>,
     pub workspaces: Vec<WorkspaceConfig>,
+    pub roles: Vec<RoleConfig>,
     pub active_model_id: String,
     pub active_workspace_id: String,
+    pub active_role_id: String,
     pub system_prompt: String,
     pub auto_approve: bool,
     pub connect_timeout_secs: u64,
@@ -306,8 +526,14 @@ pub struct SettingsView {
 pub struct SettingsPatch {
     pub models: Vec<ModelConfig>,
     pub workspaces: Vec<WorkspaceConfig>,
+    /// `None` keeps the existing role library (legacy clients only touch the
+    /// single system prompt); `Some` replaces it wholesale.
+    #[serde(default)]
+    pub roles: Option<Vec<RoleConfig>>,
     pub active_model_id: Option<String>,
     pub active_workspace_id: Option<String>,
+    pub active_role_id: Option<String>,
+    /// Ignored when `roles` is present: role rows are then authoritative.
     pub system_prompt: Option<String>,
     pub auto_approve: Option<bool>,
     pub connect_timeout_secs: Option<u64>,

@@ -77,8 +77,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(app_css))
+        .route("/vendor/mermaid.min.js", get(mermaid_js))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/roles/reset", axum::routing::post(reset_roles))
         .route("/api/agents", get(get_agents).post(reload_agents))
         .route(
             "/api/workspaces/{id}/activate",
@@ -156,6 +158,17 @@ async fn app_css() -> Response {
         .into_response()
 }
 
+/// Vendored Mermaid library (UMD build), baked into the binary so diagram
+/// rendering works fully offline with no runtime CDN dependency. Loaded on
+/// demand by the client only when a ```mermaid block is present.
+async fn mermaid_js() -> Response {
+    (
+        [("content-type", "application/javascript; charset=utf-8")],
+        include_str!("../web/vendor/mermaid.min.js"),
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------------------
 // config / settings
 // ---------------------------------------------------------------------------
@@ -175,9 +188,18 @@ async fn refresh_config(state: &SharedState) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn get_config(State(state): State<SharedState>) -> Result<Json<ConfigView>, ApiError> {
+async fn config_view(state: &SharedState) -> Result<ConfigView, ApiError> {
     let cfg = state.global.effective_config()?;
-    Ok(Json(ConfigView::from_config(&cfg, &state.addr)))
+    Ok(ConfigView::from_config(
+        &cfg,
+        &state.addr,
+        state.global.roles()?,
+        state.global.active_role_id()?,
+    ))
+}
+
+async fn get_config(State(state): State<SharedState>) -> Result<Json<ConfigView>, ApiError> {
+    Ok(Json(config_view(&state).await?))
 }
 
 /// Legacy compatibility endpoint: only the misc KV settings are writable
@@ -186,8 +208,11 @@ async fn put_config(
     State(state): State<SharedState>,
     Json(patch): Json<ConfigPatch>,
 ) -> Result<Json<ConfigView>, ApiError> {
+    if let Some(id) = patch.active_role_id {
+        state.global.set_active_role(&id)?;
+    }
     if let Some(prompt) = patch.system_prompt {
-        state.global.set_config("system_prompt", &prompt)?;
+        state.global.set_active_role_prompt(&prompt)?;
     }
     if let Some(value) = patch.auto_approve {
         state.global.set_config("auto_approve", &value.to_string())?;
@@ -216,8 +241,7 @@ async fn put_config(
         )?;
     }
     refresh_config(&state).await?;
-    let cfg = state.global.effective_config()?;
-    Ok(Json(ConfigView::from_config(&cfg, &state.addr)))
+    Ok(Json(config_view(&state).await?))
 }
 
 async fn get_settings(
@@ -227,13 +251,17 @@ async fn get_settings(
 }
 
 /// Whole-settings replacement from the Settings panel. The browser sends back
-/// the complete model/workspace lists; ids missing from the list are removed
-/// from the config DB (their per-workspace SQLite files are left on disk).
+/// the complete model/workspace/role lists; ids missing from a list are removed
+/// from the config DB (per-workspace SQLite files are left on disk).
 async fn put_settings(
     State(state): State<SharedState>,
-    Json(patch): Json<SettingsPatch>,
+    Json(mut patch): Json<SettingsPatch>,
 ) -> Result<Json<SettingsView>, ApiError> {
     let (current_model, current_workspace) = state.global.active_ids()?;
+    let current_role = state.global.active_role_id()?;
+    // A legacy client edits one prompt; when the role list is present it is
+    // authoritative and the single-prompt field is ignored.
+    let legacy_prompt = patch.system_prompt.take().filter(|_| patch.roles.is_none());
     let mut kv = HashMap::new();
     kv.insert(
         "active_model_id".to_string(),
@@ -249,9 +277,13 @@ async fn put_settings(
             .filter(|s| !s.is_empty())
             .unwrap_or(current_workspace),
     );
-    if let Some(prompt) = patch.system_prompt {
-        kv.insert("system_prompt".to_string(), prompt);
-    }
+    kv.insert(
+        "active_role_id".to_string(),
+        patch
+            .active_role_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_role),
+    );
     if let Some(value) = patch.auto_approve {
         kv.insert("auto_approve".to_string(), value.to_string());
     }
@@ -281,7 +313,7 @@ async fn put_settings(
     }
     state
         .global
-        .replace_settings(patch.models, patch.workspaces, kv)?;
+        .replace_settings(patch.models, patch.workspaces, patch.roles, kv)?;
 
     // A deleted id may have been active: resolve to a valid row and persist it.
     let (model_id, workspace_id) = state.global.active_ids()?;
@@ -289,6 +321,11 @@ async fn put_settings(
     state
         .global
         .set_config("active_workspace_id", &workspace_id)?;
+    // Same for the active role; also refreshes the `system_prompt` mirror.
+    state.global.normalize_active_role()?;
+    if let Some(prompt) = legacy_prompt {
+        state.global.set_active_role_prompt(&prompt)?;
+    }
 
     let wanted = state.global.workspaces()?;
     {
@@ -335,6 +372,14 @@ async fn put_settings(
 
     refresh_config(&state).await?;
     Ok(Json(state.global.settings_view()?))
+}
+
+/// Re-add deleted built-in roles and reset edited built-in prompts. Custom
+/// roles survive; the active id and the mirrored prompt are re-normalised.
+async fn reset_roles(State(state): State<SharedState>) -> Result<Json<ConfigView>, ApiError> {
+    state.global.restore_builtin_roles()?;
+    refresh_config(&state).await?;
+    Ok(Json(config_view(&state).await?))
 }
 
 // ---------------------------------------------------------------------------

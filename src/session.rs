@@ -22,7 +22,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
 use crate::events::{ApprovalBroker, EventBus, SharedApprovals, SharedBus, ToolTimings};
 use crate::faux::demo_steps;
-use crate::protocol::{AppConfig, SessionMeta, now_ms};
+use crate::protocol::{AppConfig, BASELINE_SYSTEM_PROMPT, SessionMeta, now_ms};
 use crate::store::WorkspaceDb;
 use crate::tools::{ToolRuntime, build_tools, shell_kind};
 
@@ -345,9 +345,14 @@ impl Session {
 
         let agent = AgentBuilder::new()
             .model(model)
+            // Ordered sections, dsh-style: role persona → shared tool/safety
+            // baseline → platform shell hint → `.agents` capabilities addon.
+            // The user-editable role prompt always comes first and is never
+            // replaced by these append-only sections.
             .system_prompt(format!(
-                "{}\n{}\n{}",
+                "{}\n\n{}\n{}\n{}",
                 cfg.system_prompt,
+                BASELINE_SYSTEM_PROMPT,
                 shell_kind().hint(),
                 caps.system_prompt
             ))
