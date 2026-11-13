@@ -39,13 +39,37 @@ button { cursor: pointer; }
 ::-webkit-scrollbar-thumb { background: #26313e; border-radius: 6px; border: 2px solid transparent; background-clip: content-box; }
 ::-webkit-scrollbar-thumb:hover { background: #344252; background-clip: content-box; }
 
-#app { display: grid; grid-template-columns: 248px minmax(0, 1fr) 340px; height: 100vh; }
+#app {
+  display: grid;
+  grid-template-columns: var(--side-w, 248px) 6px minmax(0, 1fr) 6px var(--insp-w, 340px);
+  height: 100vh;
+}
+
+/* ── splitters: drag to resize · chevron button or double-click folds ── */
+.splitter { cursor: col-resize; touch-action: none; position: relative; z-index: 2; }
+.splitter:hover, .splitter.dragging { background: var(--accent-soft); }
+.split-btn {
+  position: absolute; top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  width: 16px; height: 32px;
+  padding: 0; border: 1px solid var(--border); border-radius: 5px;
+  background: var(--panel-2); color: var(--dim);
+  font: 10px/1 var(--mono); user-select: none;
+  display: grid; place-items: center;
+  cursor: pointer; transition: .15s;
+  z-index: 3;
+}
+.split-btn:hover { color: var(--text); border-color: #35445a; background: var(--panel-3); }
+body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none; }
+/* folded sides collapse to zero width; hide their border so no ghost line stays */
+#app.side-folded .sidebar { border-right-color: transparent; }
+#app.insp-folded .inspector { border-left-color: transparent; }
 
 /* ── sidebar ─────────────────────────────────────────────── */
 .sidebar {
   background: var(--panel);
   border-right: 1px solid var(--border);
-  display: flex; flex-direction: column; min-height: 0;
+  display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden;
 }
 .brand { height: 62px; display: flex; align-items: center; gap: 11px; padding: 0 16px; border-bottom: 1px solid var(--border-soft); }
 .brand-mark {
@@ -246,7 +270,11 @@ button { cursor: pointer; }
 .hint { font-size: 10.5px; color: var(--dim); }
 
 /* ── inspector ───────────────────────────────────────────── */
-.inspector { background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+.inspector {
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+  display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden;
+}
 .tabs { height: 44px; flex: 0 0 auto; display: flex; border-bottom: 1px solid var(--border-soft); padding: 0 8px; gap: 2px; }
 .tab { flex: 1; border: 0; background: transparent; color: var(--dim); font-size: 11px; position: relative; padding: 0 2px; white-space: nowrap; }
 .tab.active { color: var(--text); }

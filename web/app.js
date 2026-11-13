@@ -87,6 +87,7 @@ function bindUI() {
 async function init() {
   bindUI();
   bindSuggestions();
+  bindLayout();
   try {
     await loadConfig();
     await loadSessions();

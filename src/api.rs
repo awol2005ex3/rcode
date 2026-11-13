@@ -82,6 +82,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/panels.js", get(panels_js))
         .route("/sessions.js", get(sessions_js))
         .route("/settings.js", get(settings_js))
+        .route("/layout.js", get(layout_js))
         .route("/style.css", get(app_css))
         .route("/vendor/mermaid.min.js", get(mermaid_js))
         .route("/api/config", get(get_config).put(put_config))
@@ -132,17 +133,18 @@ async fn no_store(req: Request, next: Next) -> Response {
 fn asset_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-        let assets: [&[u8]; 9] = [
-            include_str!("../web/index.html").as_bytes(),
-            include_str!("../web/app.js").as_bytes(),
-            include_str!("../web/core.js").as_bytes(),
-            include_str!("../web/markdown.js").as_bytes(),
-            include_str!("../web/transcript.js").as_bytes(),
-            include_str!("../web/panels.js").as_bytes(),
-            include_str!("../web/sessions.js").as_bytes(),
-            include_str!("../web/settings.js").as_bytes(),
-            include_str!("../web/style.css").as_bytes(),
-        ];
+    let assets: [&[u8]; 10] = [
+        include_str!("../web/index.html").as_bytes(),
+        include_str!("../web/app.js").as_bytes(),
+        include_str!("../web/core.js").as_bytes(),
+        include_str!("../web/markdown.js").as_bytes(),
+        include_str!("../web/transcript.js").as_bytes(),
+        include_str!("../web/panels.js").as_bytes(),
+        include_str!("../web/sessions.js").as_bytes(),
+        include_str!("../web/settings.js").as_bytes(),
+        include_str!("../web/layout.js").as_bytes(),
+        include_str!("../web/style.css").as_bytes(),
+    ];
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for bytes in assets {
             for byte in bytes {
@@ -192,6 +194,10 @@ async fn sessions_js() -> Response {
 
 async fn settings_js() -> Response {
     js_response(include_str!("../web/settings.js"))
+}
+
+async fn layout_js() -> Response {
+    js_response(include_str!("../web/layout.js"))
 }
 
 async fn app_css() -> Response {

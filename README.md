@@ -27,7 +27,7 @@
 
 - **内核**：`rpi-ai` 0.22.1（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 0.22.1（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 0.22.1（read / write / edit / grep / find / ls / bash / powershell 及执行环境）。
 - **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树。
-- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成多个模块文件（`core` / `markdown` / `transcript` / `panels` / `sessions` / `settings` + 入口 `app.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号。
+- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成多个模块文件（`core` / `markdown` / `transcript` / `panels` / `sessions` / `settings` / `layout` + 入口 `app.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
 > 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only `events` 表 + `messages` 表持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
@@ -188,7 +188,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/`、`/app.js`、`/core.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/style.css` | 编译进二进制的静态资源 |
+| GET | `/`、`/app.js`、`/core.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/style.css` | 编译进二进制的静态资源 |
 | GET | `/api/config` | 当前生效配置（脱敏投影，含 `roles` 列表与 `active_role_id`，供顶栏显示） |
 | PUT | `/api/config` | 兼容接口，写杂项 KV 与角色切换：`active_role_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
 | GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
@@ -278,7 +278,7 @@ src/
 web/
   index.html / style.css
   core.js（状态与工具）/ markdown.js（渲染）/ transcript.js（消息流与事件）
-  panels.js（右侧面板）/ sessions.js（会话与导出）/ settings.js（设置）/ app.js（入口）
+  panels.js（右侧面板）/ sessions.js（会话与导出）/ settings.js（设置）/ layout.js（三栏分隔条）/ app.js（入口）
 ```
 
 后续开发规范（不变量、扩展步骤、历史坑）见 [AGENTS.md](AGENTS.md)。
