@@ -53,7 +53,7 @@ cargo run
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio` |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
@@ -115,6 +115,18 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 重试等待是**预期静默**，不算卡死：`first_event_deadline_ms` 在每次重试时被推到「间隔 + 一整个连接窗口」之后，watchdog 据此顺延，直到该绝对时刻仍无响应才报超时。等待期间状态依次显示「连接模型中（Ns 超时 · 限流重试 M 次 / Ks）」→「模型限流/繁忙，Ks 后重试 k/M」→「第 k 次重试连接中」→「Agent 运行中」。工具审批等待不受 watchdog 影响。
 
 **只在首个模型事件之前失败才重试**：若已经向前端推过任意内容，重试会产生半截重复文本，此时直接停止。这是「首次连接」策略，不是整轮任务的总时长限制；慢推理模型请调大 `connect_timeout_secs`。服务端不解析 `Retry-After`，一律用固定间隔。
+
+### 上下文自动压缩（compaction）
+
+长会话的历史会不断逼近模型窗口上限。每次提问前（`Session::maybe_compact`，设计参照 dsh 的 `compaction-basic`）用启发式估算全部历史消息的 tokens（UTF-8 字节 / 3，图片按固定 4k 计），超过触发阈值就把**除最近一段原文以外**的全部历史压缩成一条结构化检查点：
+
+1. **触发**：估算 tokens ≥ `compaction_threshold_ratio` × 模型窗口（128k）；
+2. **选区**：从尾部向前累积到 `compaction_retain_ratio` × 窗口为止，边界不会切开 assistant 工具调用与其结果；
+3. **摘要**：把被压缩区消息原样重放 + 追加一条压缩指令，作为最终 user 消息发给同一模型（单次调用、不重试、180s 上限），按固定 Markdown 结构生成检查点（原始请求 / 技术概念 / 文件与代码 / 错误与修复 / 待办 / 当前工作 / 下一步 / 关键上下文）；
+4. **替换**：检查点包在 `<compacted-summary>` 标签里作为一条 user 消息，替换被压缩区写入 `messages` 表——事件流回放不受影响（`events` 表是完整历史），下一次 `build_agent()` 起就用压缩后的上下文；
+5. **失败不阻断**：摘要调用失败（网络 / 限流 / 超时 / 取消）只推一条 `status`，本轮按完整历史照常运行。
+
+设置页「其他配置」新增三项（存 `config` 表）：`compaction_enabled`（默认开）、`compaction_threshold_ratio`（默认 0.8）、`compaction_retain_ratio`（默认 0.16）。`faux` 演示模式不参与压缩。
 
 ## 技能与 MCP（`.agents` 目录）
 

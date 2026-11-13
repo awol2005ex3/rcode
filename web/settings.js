@@ -131,6 +131,9 @@ async function openSettings() {
     $('#cfg-idle-timeout').value = S.settings.stream_idle_timeout_secs ?? 90;
     $('#cfg-retry-attempts').value = S.settings.retry_max_attempts ?? 3;
     $('#cfg-retry-interval').value = S.settings.retry_interval_secs ?? 5;
+    $('#cfg-compaction').checked = S.settings.compaction_enabled !== false;
+    $('#cfg-compaction-threshold').value = S.settings.compaction_threshold_ratio ?? 0.8;
+    $('#cfg-compaction-retain').value = S.settings.compaction_retain_ratio ?? 0.16;
     renderSettingsList();
     $('#cfg-status').textContent =
       `${S.settings.models.length} 个模型 · ${S.settings.workspaces.length} 个工作区`;
@@ -164,6 +167,9 @@ async function saveSettings() {
     stream_idle_timeout_secs: Number($('#cfg-idle-timeout').value) || 90,
     retry_max_attempts: Number($('#cfg-retry-attempts').value),
     retry_interval_secs: Number($('#cfg-retry-interval').value) || 5,
+    compaction_enabled: $('#cfg-compaction').checked,
+    compaction_threshold_ratio: Number($('#cfg-compaction-threshold').value) || 0.8,
+    compaction_retain_ratio: Number($('#cfg-compaction-retain').value) || 0.16,
   };
   try {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });

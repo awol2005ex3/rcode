@@ -14,8 +14,8 @@ use rpi_ai::event_stream::create_assistant_message_event_stream;
 use rpi_ai::providers::faux::{FauxProvider, FauxScript};
 use rpi_ai::providers::openai_completions::OpenAiCompletionsProvider;
 use rpi_ai::{
-    Api, AssistantMessageEvent, Content, Context as AiContext, Model, Provider,
-    SimpleStreamOptions, UserContent,
+    Api, AssistantMessageEvent, Content, Context as AiContext, Message as AiMessage, Model,
+    Provider, SimpleStreamOptions, UserContent, UserMessage,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
@@ -28,6 +28,10 @@ use crate::tools::{ToolRuntime, build_tools, shell_kind};
 
 pub type SharedConfig = Arc<AsyncRwLock<AppConfig>>;
 pub type SharedFlag = Arc<AtomicBool>;
+
+/// Hard-coded capacity of the openai-compatible model (`build_agent`). Shared
+/// with the compaction trigger, which measures against the same window.
+pub const MODEL_CONTEXT_WINDOW: u64 = 128_000;
 
 pub struct Session {
     pub meta: SessionMeta,
@@ -134,6 +138,37 @@ impl Session {
         self.first_event_deadline_ms.store(0, Ordering::SeqCst);
         if cfg.provider == "faux" {
             self.script.set_responses(demo_steps(&text));
+        }
+
+        // Compact before the Agent is built/cached: the compacted transcript is
+        // written back to the store, so `get_agent()` rebuilds from it. Faux
+        // scripts have no meaningful history pressure.
+        if cfg.compaction_enabled && cfg.provider != "faux" {
+            match self.maybe_compact(&cfg).await {
+                Ok(Some(report)) => {
+                    self.bus.emit(
+                        "status",
+                        json!({
+                            "state": "running",
+                            "text": format!(
+                                "上下文已压缩：{} 条历史合并为 1 条摘要（约 {} → {} tokens）",
+                                report.compacted, report.before_tokens, report.after_tokens
+                            )
+                        }),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!("context compaction failed: {err:#}");
+                    self.bus.emit(
+                        "status",
+                        json!({
+                            "state": "running",
+                            "text": format!("上下文压缩失败，本次按完整历史运行：{err}")
+                        }),
+                    );
+                }
+            }
         }
 
         // Agent construction may include MCP handshakes (up to a minute);
@@ -292,33 +327,7 @@ impl Session {
             let model = provider.models()[0].clone();
             (provider, model)
         } else {
-            let mut model = Model::new(
-                cfg.model_id.clone(),
-                cfg.model_id.clone(),
-                Api::OpenaiCompletions,
-                "openai-compatible",
-                cfg.base_url.clone(),
-            );
-            model.context_window = 128_000;
-            model.max_tokens = 8192;
-            // reqwest's per-request `timeout` covers the whole streamed body,
-            // so it cannot be shortened without truncating long replies.
-            // `connect_timeout` bounds the TCP/TLS handshake instead; the
-            // session watchdog bounds the wait for the first model event.
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs))
-                .build()?;
-            let provider = OpenAiCompletionsProvider::with_models(
-                "openai-compatible",
-                if cfg.api_key.is_empty() {
-                    None
-                } else {
-                    Some(cfg.api_key.clone())
-                },
-                client,
-                vec![model.clone()],
-            );
-            (Arc::new(provider) as Arc<dyn Provider>, model)
+            build_openai_provider(&cfg)?
         };
 
         let runtime = ToolRuntime {
@@ -374,6 +383,107 @@ impl Session {
             .map_err(|e| anyhow!("build rpi agent failed: {e:?}"))?;
         Ok(Arc::new(agent))
     }
+
+    /// Estimate context pressure against the model window and, past the
+    /// configured threshold, replace everything but a recent verbatim tail with
+    /// one summary checkpoint (dsh compaction-basic style). Returns `Ok(None)`
+    /// when nothing needed compacting or compaction was skipped; the compacted
+    /// transcript is persisted so the next `build_agent()` picks it up.
+    async fn maybe_compact(&self, cfg: &AppConfig) -> Result<Option<CompactionReport>> {
+        let messages = self.store.read_messages(&self.meta.id)?;
+        let before_tokens: u64 = messages.iter().map(estimate_message_tokens).sum();
+        let threshold = (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_threshold_ratio) as u64;
+        if before_tokens < threshold {
+            return Ok(None);
+        }
+        let retain_tokens = (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_retain_ratio) as u64;
+        let Some(keep_from) = select_keep_from(&messages, retain_tokens) else {
+            return Ok(None);
+        };
+        self.bus.emit(
+            "status",
+            json!({
+                "state": "running",
+                "text": format!(
+                    "上下文接近模型窗口上限（约 {before_tokens} / {} tokens），正在压缩历史…",
+                    MODEL_CONTEXT_WINDOW
+                )
+            }),
+        );
+
+        let (provider, model) = build_openai_provider(cfg)?;
+        let summary = summarize_region(
+            provider,
+            model,
+            &messages[..keep_from],
+            cfg,
+            || self.cancel_requested.load(Ordering::SeqCst),
+        )
+        .await?;
+
+        let checkpoint = AgentMessage::User(UserMessage::new(
+            UserContent::Text(frame_summary(&summary)),
+            now_ms(),
+        ));
+        let mut compacted = Vec::with_capacity(messages.len() - keep_from + 1);
+        compacted.push(checkpoint);
+        compacted.extend_from_slice(&messages[keep_from..]);
+        let after_tokens: u64 = compacted.iter().map(estimate_message_tokens).sum();
+        if after_tokens >= before_tokens {
+            anyhow::bail!("摘要未能缩小上下文（{before_tokens} → {after_tokens} tokens）");
+        }
+
+        // Drop the cached Agent first: its `invalidate()` save would overwrite
+        // the compacted rows with the full transcript. After the drop, the
+        // explicit save wins and the next build reads the checkpoint.
+        self.invalidate().await;
+        self.store.save_messages(&self.meta.id, &compacted)?;
+        Ok(Some(CompactionReport {
+            compacted: keep_from,
+            before_tokens,
+            after_tokens,
+        }))
+    }
+}
+
+/// Result of a successful compaction, for the status line.
+struct CompactionReport {
+    /// Number of leading messages folded into the summary.
+    compacted: usize,
+    before_tokens: u64,
+    after_tokens: u64,
+}
+
+/// Build the non-faux provider used both by `build_agent` and by the
+/// compaction summarizer (same endpoint, same credentials).
+fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider>, Model)> {
+    let mut model = Model::new(
+        cfg.model_id.clone(),
+        cfg.model_id.clone(),
+        Api::OpenaiCompletions,
+        "openai-compatible",
+        cfg.base_url.clone(),
+    );
+    model.context_window = MODEL_CONTEXT_WINDOW;
+    model.max_tokens = 8192;
+    // reqwest's per-request `timeout` covers the whole streamed body,
+    // so it cannot be shortened without truncating long replies.
+    // `connect_timeout` bounds the TCP/TLS handshake instead; the
+    // session watchdog bounds the wait for the first model event.
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs))
+        .build()?;
+    let provider = OpenAiCompletionsProvider::with_models(
+        "openai-compatible",
+        if cfg.api_key.is_empty() {
+            None
+        } else {
+            Some(cfg.api_key.clone())
+        },
+        client,
+        vec![model.clone()],
+    );
+    Ok((Arc::new(provider) as Arc<dyn Provider>, model))
 }
 
 #[derive(Clone, Copy)]
@@ -761,4 +871,209 @@ fn map_agent_event(bus: &SharedBus, timings: &ToolTimings, event: AgentEvent) {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Context compaction (dsh compaction-basic port)
+//
+// Trigger: estimated transcript tokens exceed `context_window * threshold`.
+// Selection: keep a recent verbatim tail worth `context_window * retain`
+// tokens; the boundary never splits an assistant tool-call / tool-result pair.
+// Replacement: the compacted span is condensed by one auxiliary model call
+// into a structured checkpoint, framed as a single user message that replaces
+// the whole span in the persisted transcript.
+// ---------------------------------------------------------------------------
+
+/// Tags wrapping the structured summary inside the replacement user message.
+const SUMMARY_OPEN_TAG: &str = "<compacted-summary>";
+const SUMMARY_CLOSE_TAG: &str = "</compacted-summary>";
+
+/// Delivered as the FINAL user message after the replayed region rather than a
+/// system prompt, mirroring dsh: the compaction call shares its prefix with the
+/// conversation so provider caches stay warm.
+const COMPACTION_INSTRUCTION: &str = r##"You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
+
+Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.
+
+## Primary Request and Intent
+- [the user's original and evolving goals; quote verbatim where the exact wording matters]
+
+## Key Technical Concepts
+- [technologies, frameworks, patterns, and conventions in play]
+
+## Files and Code
+- [exact path: why it matters, key changes or snippets]
+
+## Errors and Fixes
+- [error: how it was resolved, plus any related user feedback]
+
+## Pending Jobs
+- [explicitly requested work not yet completed]
+
+## Current Work
+- [precisely what was in progress at this checkpoint]
+
+## Next Step
+- [the single next action, directly in line with the most recent request, or "(none)"]
+
+## Critical Context
+- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]
+
+Rules:
+- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.
+- Capture user feedback and explicit instructions faithfully, especially corrections.
+- Do NOT mention this summarization request or that the context was compacted.
+- Output only the checkpoint text: do not call any tool or take any other action.
+- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure."##;
+
+/// Framing that makes the replacement user message read as established context.
+const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.";
+
+/// Rough token estimate: UTF-8 bytes / 3. Over-counts ASCII (≈4 bytes per
+/// token) which is the safe direction — compacting a little early is fine,
+/// compacting too late means an overflowing request. Images are flat-priced
+/// because base64 length says nothing about vision tokens.
+fn estimate_message_tokens(message: &AgentMessage) -> u64 {
+    let text_len = match message {
+        AgentMessage::User(user) => match &user.content {
+            UserContent::Text(text) => text.len(),
+            UserContent::Blocks(blocks) => Content::text_only(blocks, "\n").len(),
+        },
+        AgentMessage::Assistant(a) => a
+            .content
+            .iter()
+            .map(|c| match c {
+                Content::Text(t) => t.text.len(),
+                Content::Thinking(t) => t.thinking.len(),
+                Content::ToolCall(call) => call.arguments.to_string().len(),
+                Content::Image(_) => 4_096,
+            })
+            .sum(),
+        AgentMessage::ToolResult(result) => Content::text_only(&result.content, "\n").len(),
+        AgentMessage::Custom(custom) => Content::text_only(&custom.content, "\n").len(),
+    };
+    (text_len as u64 / 3).max(1)
+}
+
+/// Index of the first message kept verbatim (`messages[keep_from..]`), or None
+/// when there is nothing worth compacting. Walks back from the tail until the
+/// retained window holds at least `retain_tokens`, then moves the boundary
+/// forward past tool results so a compacted assistant tool call is never
+/// separated from its result.
+fn select_keep_from(messages: &[AgentMessage], retain_tokens: u64) -> Option<usize> {
+    if messages.is_empty() {
+        return None;
+    }
+    let mut accumulated = 0u64;
+    let mut keep_from = messages.len();
+    for (idx, message) in messages.iter().enumerate().rev() {
+        accumulated += estimate_message_tokens(message);
+        keep_from = idx;
+        if accumulated >= retain_tokens {
+            break;
+        }
+    }
+    // A boundary resting on a tool result means its tool call would sit in the
+    // compacted region and the request would be rejected; pull the pair into
+    // the tail instead. Backing off to 0 means nothing can be compacted.
+    while keep_from > 0 && matches!(messages[keep_from], AgentMessage::ToolResult(_)) {
+        keep_from -= 1;
+    }
+    if keep_from == 0 {
+        return None;
+    }
+    Some(keep_from)
+}
+
+/// `AgentMessage` → provider-facing `Message`; custom app messages drop out,
+/// same as the agent loop's default converter.
+fn to_ai_message(message: &AgentMessage) -> Option<AiMessage> {
+    match message {
+        AgentMessage::User(user) => Some(AiMessage::User(user.clone())),
+        AgentMessage::Assistant(a) => Some(AiMessage::Assistant(a.clone())),
+        AgentMessage::ToolResult(t) => Some(AiMessage::ToolResult(t.clone())),
+        AgentMessage::Custom(_) => None,
+    }
+}
+
+/// Run one auxiliary summarization call over the compacted region. The region's
+/// messages are replayed verbatim with the compaction instruction appended as
+/// the final user message. Fails on a model error or the overall deadline;
+/// callers are expected to degrade to "no compaction this round".
+async fn summarize_region(
+    provider: Arc<dyn Provider>,
+    model: Model,
+    region: &[AgentMessage],
+    cfg: &AppConfig,
+    cancelled: impl Fn() -> bool,
+) -> Result<String> {
+    let mut converted: Vec<AiMessage> = region.iter().filter_map(to_ai_message).collect();
+    // The region's last assistant may carry tool calls whose results never
+    // arrived (an interrupted turn tail). A dangling tool call without its
+    // result is rejected by providers, so strip the call blocks and keep the
+    // prose; if nothing is left, drop the message.
+    if let Some(AiMessage::Assistant(last)) = converted.last_mut() {
+        if last.content.iter().any(|c| matches!(c, Content::ToolCall(_))) {
+            last.content
+                .retain(|c| !matches!(c, Content::ToolCall(_)));
+            if last.content.is_empty() {
+                converted.pop();
+            }
+        }
+    }
+    converted.push(AiMessage::User(UserMessage::new(
+        UserContent::Text(COMPACTION_INSTRUCTION.to_string()),
+        now_ms(),
+    )));
+    let ctx = AiContext::new(converted);
+    let mut opts = SimpleStreamOptions::default();
+    opts.api_key = if cfg.api_key.is_empty() {
+        None
+    } else {
+        Some(cfg.api_key.clone())
+    };
+    opts.timeout = Some(Duration::from_secs(180));
+    opts.stream_idle_timeout = Some(Duration::from_secs(cfg.stream_idle_timeout_secs.max(30)));
+    // A failed compaction must not drag on: no retries, one bounded attempt.
+    opts.max_retries = Some(0);
+    opts.max_tokens = Some(4096);
+
+    let mut source = provider.stream_simple(&model, &ctx, &opts).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let mut summary = String::new();
+    loop {
+        let event = tokio::time::timeout_at(deadline, source.next())
+            .await
+            .map_err(|_| anyhow!("摘要请求超时（180s）"))?;
+        let Some(event) = event else {
+            break;
+        };
+        if cancelled() {
+            anyhow::bail!("压缩已取消");
+        }
+        match event {
+            AssistantMessageEvent::TextDelta { delta, .. } => summary.push_str(&delta),
+            AssistantMessageEvent::Error { error, .. } => {
+                let detail = error
+                    .error_message
+                    .unwrap_or_else(|| "模型返回错误".into());
+                anyhow::bail!(
+                    "摘要模型返回错误：{}",
+                    detail.chars().take(160).collect::<String>()
+                );
+            }
+            AssistantMessageEvent::Done { .. } => break,
+            _ => {}
+        }
+    }
+    let summary = summary.trim().to_string();
+    if summary.is_empty() {
+        anyhow::bail!("摘要为空");
+    }
+    Ok(summary)
+}
+
+/// Wrap the raw summary in the durable checkpoint framing.
+fn frame_summary(summary: &str) -> String {
+    format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}")
 }

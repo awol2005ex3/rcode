@@ -23,9 +23,11 @@ use uuid::Uuid;
 use crate::events::EventBus;
 use crate::protocol::{
     ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest,
+    DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, PathQuery, PromptRequest,
     RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery, WireEvent,
-    clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
+    clamp_compaction_ratio, clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs,
+    now_ms,
 };
 use crate::session::{Session, SharedConfig, SharedFlag};
 use crate::store::{GlobalDb, WorkspaceDb};
@@ -290,6 +292,23 @@ async fn put_config(
             &clamp_retry_interval_secs(secs).to_string(),
         )?;
     }
+    if let Some(value) = patch.compaction_enabled {
+        state
+            .global
+            .set_config("compaction_enabled", &value.to_string())?;
+    }
+    if let Some(ratio) = patch.compaction_threshold_ratio {
+        state.global.set_config(
+            "compaction_threshold_ratio",
+            &clamp_compaction_ratio(ratio, DEFAULT_COMPACTION_THRESHOLD_RATIO).to_string(),
+        )?;
+    }
+    if let Some(ratio) = patch.compaction_retain_ratio {
+        state.global.set_config(
+            "compaction_retain_ratio",
+            &clamp_compaction_ratio(ratio, DEFAULT_COMPACTION_RETAIN_RATIO).to_string(),
+        )?;
+    }
     refresh_config(&state).await?;
     Ok(Json(config_view(&state).await?))
 }
@@ -359,6 +378,21 @@ async fn put_settings(
         kv.insert(
             "retry_interval_secs".to_string(),
             clamp_retry_interval_secs(secs).to_string(),
+        );
+    }
+    if let Some(value) = patch.compaction_enabled {
+        kv.insert("compaction_enabled".to_string(), value.to_string());
+    }
+    if let Some(ratio) = patch.compaction_threshold_ratio {
+        kv.insert(
+            "compaction_threshold_ratio".to_string(),
+            clamp_compaction_ratio(ratio, DEFAULT_COMPACTION_THRESHOLD_RATIO).to_string(),
+        );
+    }
+    if let Some(ratio) = patch.compaction_retain_ratio {
+        kv.insert(
+            "compaction_retain_ratio".to_string(),
+            clamp_compaction_ratio(ratio, DEFAULT_COMPACTION_RETAIN_RATIO).to_string(),
         );
     }
     state

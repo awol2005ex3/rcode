@@ -72,6 +72,12 @@ pub struct AppConfig {
     pub retry_max_attempts: u32,
     /// Fixed wait (seconds) between two attempts.
     pub retry_interval_secs: u64,
+    /// Automatic context compaction (summary + tail retention) before a prompt.
+    pub compaction_enabled: bool,
+    /// Fraction of the model context window at which compaction triggers.
+    pub compaction_threshold_ratio: f64,
+    /// Fraction of the context window retained verbatim as the recent tail.
+    pub compaction_retain_ratio: f64,
 }
 
 impl Default for AppConfig {
@@ -88,6 +94,9 @@ impl Default for AppConfig {
             stream_idle_timeout_secs: DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
             retry_max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
             retry_interval_secs: DEFAULT_RETRY_INTERVAL_SECS,
+            compaction_enabled: true,
+            compaction_threshold_ratio: DEFAULT_COMPACTION_THRESHOLD_RATIO,
+            compaction_retain_ratio: DEFAULT_COMPACTION_RETAIN_RATIO,
         }
     }
 }
@@ -97,6 +106,10 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 3;
 pub const DEFAULT_RETRY_INTERVAL_SECS: u64 = 5;
 pub const MAX_RETRY_MAX_ATTEMPTS: u32 = 20;
+/// Defaults mirroring dsh compaction-basic: trigger at 80% of the window,
+/// keep the most recent 16% verbatim.
+pub const DEFAULT_COMPACTION_THRESHOLD_RATIO: f64 = 0.8;
+pub const DEFAULT_COMPACTION_RETAIN_RATIO: f64 = 0.16;
 
 /// Keep user-supplied timeouts inside a usable range; `0` means "use default".
 pub fn clamp_timeout_secs(value: u64, fallback: u64) -> u64 {
@@ -117,6 +130,17 @@ pub fn clamp_retry_interval_secs(value: u64) -> u64 {
         DEFAULT_RETRY_INTERVAL_SECS
     } else {
         value.clamp(1, 600)
+    }
+}
+
+/// Keep a compaction ratio inside (0.1, 1.0]; `0`/missing means "use default".
+/// Threshold / retention conflicts (retain >= threshold) are tolerated here and
+/// resolved at runtime: selection just yields nothing to compact.
+pub fn clamp_compaction_ratio(value: f64, fallback: f64) -> f64 {
+    if value <= 0.0 {
+        fallback
+    } else {
+        value.clamp(0.1, 1.0)
     }
 }
 
@@ -398,6 +422,9 @@ pub struct ConfigPatch {
     pub stream_idle_timeout_secs: Option<u64>,
     pub retry_max_attempts: Option<u32>,
     pub retry_interval_secs: Option<u64>,
+    pub compaction_enabled: Option<bool>,
+    pub compaction_threshold_ratio: Option<f64>,
+    pub compaction_retain_ratio: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -518,6 +545,9 @@ pub struct SettingsView {
     pub stream_idle_timeout_secs: u64,
     pub retry_max_attempts: u32,
     pub retry_interval_secs: u64,
+    pub compaction_enabled: bool,
+    pub compaction_threshold_ratio: f64,
+    pub compaction_retain_ratio: f64,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -540,4 +570,7 @@ pub struct SettingsPatch {
     pub stream_idle_timeout_secs: Option<u64>,
     pub retry_max_attempts: Option<u32>,
     pub retry_interval_secs: Option<u64>,
+    pub compaction_enabled: Option<bool>,
+    pub compaction_threshold_ratio: Option<f64>,
+    pub compaction_retain_ratio: Option<f64>,
 }

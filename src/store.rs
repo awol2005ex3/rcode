@@ -26,11 +26,12 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::protocol::{
-    AppConfig, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_RETRY_INTERVAL_SECS,
-    DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_ROLE_ID, DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
-    DEFAULT_SYSTEM_PROMPT, LEGACY_SYSTEM_PROMPT, ModelConfig, ModelView, RoleConfig, SessionMeta,
-    WorkspaceConfig, WireEvent, builtin_roles, clamp_retry_attempts, clamp_retry_interval_secs,
-    clamp_timeout_secs, now_ms,
+    AppConfig, DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_RETRY_INTERVAL_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
+    DEFAULT_ROLE_ID, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, DEFAULT_SYSTEM_PROMPT, LEGACY_SYSTEM_PROMPT,
+    ModelConfig, ModelView, RoleConfig, SessionMeta, WorkspaceConfig, WireEvent, builtin_roles,
+    clamp_compaction_ratio, clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs,
+    now_ms,
 };
 
 /// Read a timeout from the `config` KV table, falling back on a missing or
@@ -54,6 +55,21 @@ fn retry_interval_from_kv(kv: &HashMap<String, String>) -> u64 {
         .and_then(|value| value.parse::<u64>().ok())
         .map(clamp_retry_interval_secs)
         .unwrap_or(DEFAULT_RETRY_INTERVAL_SECS)
+}
+
+fn compaction_ratio_from_kv(kv: &HashMap<String, String>, key: &str, fallback: f64) -> f64 {
+    kv.get(key)
+        .and_then(|value| value.parse::<f64>().ok())
+        .map(|value| clamp_compaction_ratio(value, fallback))
+        .unwrap_or(fallback)
+}
+
+fn compaction_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
+    match kv.get("compaction_enabled") {
+        // Absent key keeps the default (enabled) — older DBs upgrade silently.
+        None => true,
+        Some(v) => v == "true" || v == "1",
+    }
 }
 
 pub fn user_config_dir() -> Result<PathBuf> {
@@ -290,6 +306,18 @@ impl GlobalDb {
         conn.execute(
             "INSERT OR IGNORE INTO config (key,value) VALUES ('retry_interval_secs',?1)",
             params![DEFAULT_RETRY_INTERVAL_SECS.to_string()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('compaction_enabled','true')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('compaction_threshold_ratio',?1)",
+            params![DEFAULT_COMPACTION_THRESHOLD_RATIO.to_string()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('compaction_retain_ratio',?1)",
+            params![DEFAULT_COMPACTION_RETAIN_RATIO.to_string()],
         )?;
         Ok(())
     }
@@ -528,6 +556,17 @@ impl GlobalDb {
         );
         out.retry_max_attempts = retry_attempts_from_kv(&kv);
         out.retry_interval_secs = retry_interval_from_kv(&kv);
+        out.compaction_enabled = compaction_enabled_from_kv(&kv);
+        out.compaction_threshold_ratio = compaction_ratio_from_kv(
+            &kv,
+            "compaction_threshold_ratio",
+            DEFAULT_COMPACTION_THRESHOLD_RATIO,
+        );
+        out.compaction_retain_ratio = compaction_ratio_from_kv(
+            &kv,
+            "compaction_retain_ratio",
+            DEFAULT_COMPACTION_RETAIN_RATIO,
+        );
         Ok(out)
     }
 
@@ -577,6 +616,17 @@ impl GlobalDb {
             ),
             retry_max_attempts: retry_attempts_from_kv(&kv),
             retry_interval_secs: retry_interval_from_kv(&kv),
+            compaction_enabled: compaction_enabled_from_kv(&kv),
+            compaction_threshold_ratio: compaction_ratio_from_kv(
+                &kv,
+                "compaction_threshold_ratio",
+                DEFAULT_COMPACTION_THRESHOLD_RATIO,
+            ),
+            compaction_retain_ratio: compaction_ratio_from_kv(
+                &kv,
+                "compaction_retain_ratio",
+                DEFAULT_COMPACTION_RETAIN_RATIO,
+            ),
         })
     }
 
