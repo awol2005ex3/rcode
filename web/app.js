@@ -79,6 +79,16 @@ function bindUI() {
       appendNote(`恢复内置角色失败：${err.message}`, 'error');
     }
   };
+  $('#model-select').onchange = async (e) => {
+    const id = e.target.value;
+    try {
+      await api('/api/config', { method: 'PUT', body: JSON.stringify({ active_model_id: id }) });
+      await loadConfig();
+      appendNote('已切换模型，下一次提问生效');
+    } catch (err) {
+      appendNote(`切换模型失败：${err.message}`, 'error');
+    }
+  };
   $('#role-select').onchange = async (e) => {
     const id = e.target.value;
     try {

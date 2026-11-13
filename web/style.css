@@ -147,9 +147,13 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .state.retry i { background: var(--amber); }
 @keyframes pulse { 50% { opacity: .35; } }
 .top-actions { display: flex; align-items: center; gap: 8px; }
-.chip { font: 11px var(--mono); color: var(--muted); border: 1px solid var(--border); background: var(--panel-2); padding: 5px 10px; border-radius: 6px; max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.role-select { font: 11px var(--mono); color: var(--text); border: 1px solid var(--border); background: var(--panel-2); padding: 5px 8px; border-radius: 6px; max-width: 170px; }
-.role-select:focus { outline: none; border-color: #3a4a5f; }
+/* One uniform height for the five header controls — native selects and
+   buttons otherwise differ by a couple of px and sit misaligned. */
+.top-actions .btn, .top-actions select { height: 28px; padding-top: 0; padding-bottom: 0; }
+.model-select, .role-select { font: 11px var(--mono); color: var(--text); border: 1px solid var(--border); background: var(--panel-2); padding: 0 8px; border-radius: 6px; height: 28px; }
+.model-select { max-width: 230px; }
+.role-select { max-width: 170px; }
+.model-select:focus, .role-select:focus { outline: none; border-color: #3a4a5f; }
 
 .btn { border-radius: 7px; border: 1px solid var(--border); padding: 6px 13px; font-size: 12px; background: var(--panel-2); color: var(--text); transition: .15s; white-space: nowrap; }
 .btn:hover:not(:disabled) { border-color: #3a4a5f; background: var(--panel-3); }

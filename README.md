@@ -58,7 +58,7 @@ cargo run
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
 
-设置面板可新增 / 编辑 / 删除模型、工作区和角色，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**角色**即系统提示词的预设人格（编码助手 / 架构设计 / 代码审查 / 测试工程师 / 调试排障 / 技术文档），顶栏下拉可快速切换当前角色；内置角色可在「恢复内置角色」按钮一键还原（自定义角色保留）。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型、工作区、角色或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
+设置面板可新增 / 编辑 / 删除模型、工作区和角色，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**模型**与**角色**都可以在顶栏下拉快速切换：模型下拉列出全部模型配置（显示 `provider · 模型 ID`，悬停可看名称），角色下拉切换当前角色（即系统提示词的预设人格：编码助手 / 架构设计 / 代码审查 / 测试工程师 / 调试排障 / 技术文档）；内置角色可在「恢复内置角色」按钮一键还原（自定义角色保留）。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型、工作区、角色或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
 
 左侧会话列表按工作区分组展示所有已登记工作区的会话；点某个会话会自动把该工作区设为当前（文件树、新建会话随之切换），分组标题上的「切换」按钮可以只切工作区而不换会话。每个会话的 Agent 始终在**它创建时所属的工作区**里运行，与当前激活的工作区无关。
 
@@ -201,8 +201,8 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/`、`/app.js`、`/core.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/style.css` | 编译进二进制的静态资源 |
-| GET | `/api/config` | 当前生效配置（脱敏投影，含 `roles` 列表与 `active_role_id`，供顶栏显示） |
-| PUT | `/api/config` | 兼容接口，写杂项 KV 与角色切换：`active_role_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
+| GET | `/api/config` | 当前生效配置（脱敏投影，含 `models` 列表、`active_model_id`、`roles` 列表与 `active_role_id`，供顶栏下拉） |
+| PUT | `/api/config` | 兼容接口，写杂项 KV 与角色/模型切换：`active_role_id` / `active_model_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
 | GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
 | PUT | `/api/settings` | 整体替换模型、工作区与角色列表 + 杂项配置；同步重建工作区连接与会话内存 |
 | POST | `/api/roles/reset` | 恢复被删 / 被改的内置角色（自定义角色保留）；重置 active 与镜像提示词 |
@@ -290,7 +290,7 @@ src/
 web/
   index.html / style.css
   core.js（状态与工具）/ markdown.js（渲染 + 表格导出 Excel）/ transcript.js（消息流与事件）
-  panels.js（右侧面板）/ sessions.js（会话与导出）/ settings.js（设置）/ layout.js（三栏分隔条）/ app.js（入口）
+  panels.js（右侧面板）/ sessions.js（会话、配置下拉与导出）/ settings.js（设置）/ layout.js（三栏分隔条）/ app.js（入口）
 ```
 
 后续开发规范（不变量、扩展步骤、历史坑）见 [AGENTS.md](AGENTS.md)。

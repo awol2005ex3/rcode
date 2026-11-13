@@ -429,6 +429,14 @@ impl GlobalDb {
         Ok(())
     }
 
+    /// Switch the active model profile; the id must point at an existing row.
+    pub fn set_active_model(&self, id: &str) -> Result<()> {
+        if !self.models()?.iter().any(|m| m.id == id) {
+            anyhow::bail!("模型 {id} 不存在");
+        }
+        self.set_config("active_model_id", id)
+    }
+
     /// Legacy `/api/config` prompt edit: rewrite the active role row too, so
     /// the library and the runtime projection can never drift apart.
     pub fn set_active_role_prompt(&self, prompt: &str) -> Result<()> {

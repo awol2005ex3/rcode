@@ -379,6 +379,9 @@ pub struct ConfigView {
     pub workspace: String,
     /// Prompt of the active role (the same value fed into `AppConfig`).
     pub system_prompt: String,
+    /// Model profiles for the topbar switcher (`ModelView` never carries keys).
+    pub models: Vec<ModelView>,
+    pub active_model_id: String,
     pub roles: Vec<RoleConfig>,
     pub active_role_id: String,
     pub auto_approve: bool,
@@ -389,6 +392,8 @@ impl ConfigView {
     pub fn from_config(
         c: &AppConfig,
         addr: &str,
+        models: Vec<ModelView>,
+        active_model_id: String,
         roles: Vec<RoleConfig>,
         active_role_id: String,
     ) -> Self {
@@ -401,6 +406,8 @@ impl ConfigView {
             api_key_masked: masked,
             workspace: c.workspace.clone(),
             system_prompt: c.system_prompt.clone(),
+            models,
+            active_model_id,
             roles,
             active_role_id,
             auto_approve: c.auto_approve,
@@ -409,14 +416,16 @@ impl ConfigView {
     }
 }
 
-/// Legacy `/api/config` patch: only misc KV settings. Model and workspace
-/// profiles are managed through `/api/settings`.
+/// Legacy `/api/config` patch: misc KV settings plus the active role/model
+/// switch. Model and workspace *profiles* are managed through `/api/settings`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ConfigPatch {
     /// Legacy single-prompt edit: rewrites the active role's prompt.
     pub system_prompt: Option<String>,
     /// Switch the active role without going through the Settings panel.
     pub active_role_id: Option<String>,
+    /// Switch the active model (topbar dropdown); the id must exist.
+    pub active_model_id: Option<String>,
     pub auto_approve: Option<bool>,
     pub connect_timeout_secs: Option<u64>,
     pub stream_idle_timeout_secs: Option<u64>,

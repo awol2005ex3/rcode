@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::events::EventBus;
 use crate::protocol::{
-    ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest,
+    ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, PathQuery, PromptRequest,
     RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery, WireEvent,
@@ -242,9 +242,17 @@ async fn refresh_config(state: &SharedState) -> Result<(), ApiError> {
 
 async fn config_view(state: &SharedState) -> Result<ConfigView, ApiError> {
     let cfg = state.global.effective_config()?;
+    let (active_model_id, _) = state.global.active_ids()?;
     Ok(ConfigView::from_config(
         &cfg,
         &state.addr,
+        state
+            .global
+            .models()?
+            .iter()
+            .map(ModelView::from_config)
+            .collect(),
+        active_model_id,
         state.global.roles()?,
         state.global.active_role_id()?,
     ))
@@ -262,6 +270,9 @@ async fn put_config(
 ) -> Result<Json<ConfigView>, ApiError> {
     if let Some(id) = patch.active_role_id {
         state.global.set_active_role(&id)?;
+    }
+    if let Some(id) = patch.active_model_id {
+        state.global.set_active_model(&id)?;
     }
     if let Some(prompt) = patch.system_prompt {
         state.global.set_active_role_prompt(&prompt)?;

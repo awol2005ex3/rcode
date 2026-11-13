@@ -1,16 +1,35 @@
 'use strict';
 
-/* sessions — config chips, session list CRUD + selection, prompt/cancel,
-   and transcript export. Session selection re-binds the SSE stream and
-   replays the event log; cross-workspace selection activates that workspace. */
+/* sessions — config selects (model / role), session list CRUD + selection,
+   prompt/cancel, and transcript export. Session selection re-binds the SSE
+   stream and replays the event log; cross-workspace selection activates that
+   workspace. */
 
 async function loadConfig() {
   S.config = await api('/api/config');
   const c = S.config;
-  $('#model-chip').textContent = c.provider === 'faux' ? 'faux · 离线演示' : `${c.provider} · ${c.model_id}`;
   $('#mode-label').textContent = c.provider === 'faux' ? 'faux · 离线演示' : 'openai · 真实模型';
   $('#mode-dot').className = `dot ${c.provider === 'faux' ? '' : 'live'}`;
+  renderModelSelect(c);
   renderRoleSelect(c);
+}
+
+// Topbar model switcher: mirrors the old chip text (`provider · model_id`),
+// with the profile name as a hover tooltip for telling duplicates apart.
+function renderModelSelect(c) {
+  const sel = $('#model-select');
+  if (!sel) return;
+  const models = c.models || [];
+  const active = c.active_model_id || '';
+  sel.innerHTML = models
+    .map((m) => {
+      const label = m.provider === 'faux'
+        ? 'faux · 离线演示'
+        : `${m.provider} · ${m.model_id || m.name || '—'}`;
+      return `<option value="${esc(m.id)}" title="${esc(m.name || '')}" ${m.id === active ? 'selected' : ''}>${esc(label)}</option>`;
+    })
+    .join('');
+  sel.disabled = !models.length;
 }
 
 function renderRoleSelect(c) {
