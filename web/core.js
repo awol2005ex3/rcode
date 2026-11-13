@@ -30,6 +30,7 @@ const S = {
   sessions: [], groups: [], activeWorkspaceId: '', currentId: null,
   es: null, lastSeq: 0, config: null, settings: null,
   busy: false, tab: 'timeline', streaming: null, replaying: true,
+  settingsTab: 'models',
   tools: [], toolIndex: new Map(), approvals: new Map(), diffs: [],
   domCounter: 0, tree: [], selectedFile: null,
   treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),

@@ -1,9 +1,18 @@
 'use strict';
 
 /* settings — global config.sqlite editing: model / workspace / role cards with
-   in-place field editing, plus the misc KV form. Re-rendering rebuilds the DOM,
-   so every input writes straight back into S.settings oninput/onchange, or
-   "set current" / "delete" would lose the values the user just typed. */
+   in-place field editing, plus the misc KV form, organized in tabs (models /
+   workspaces / roles / misc). Re-rendering rebuilds the DOM, so every input
+   writes straight back into S.settings oninput/onchange, or "set current" /
+   "delete" would lose the values the user just typed. */
+
+/* Tabs are visual-only: all four panes' inputs stay live in S.settings, so
+   switching tabs never loses unsaved edits and 保存配置 submits everything. */
+function switchSettingsTab(tab) {
+  S.settingsTab = tab;
+  $$('.settings-tab').forEach((btn) => btn.classList.toggle('active', btn.dataset.stab === tab));
+  $$('.settings-pane').forEach((pane) => pane.classList.toggle('active', pane.dataset.pane === tab));
+}
 
 function settingsField(kind, idx, field, label, value, opts = {}) {
   let control;
@@ -125,6 +134,7 @@ async function openSettings() {
     renderSettingsList();
     $('#cfg-status').textContent =
       `${S.settings.models.length} 个模型 · ${S.settings.workspaces.length} 个工作区`;
+    switchSettingsTab(S.settingsTab || 'models');
     $('#settings').classList.remove('hidden');
   } catch (err) { appendNote(`读取设置失败：${err.message}`, 'error'); }
 }

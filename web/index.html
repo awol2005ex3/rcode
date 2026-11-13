@@ -110,63 +110,77 @@
         </div>
         <button id="btn-close-settings" class="icon-btn">✕</button>
       </div>
+      <div class="settings-tabs">
+        <button class="settings-tab active" data-stab="models">模型</button>
+        <button class="settings-tab" data-stab="workspaces">工作区</button>
+        <button class="settings-tab" data-stab="roles">角色</button>
+        <button class="settings-tab" data-stab="misc">其他</button>
+      </div>
       <div class="modal-body">
-        <div class="settings-section">
-          <div class="settings-head">
-            <div><strong>模型</strong><em>可配置多个并随时切换；API Key 留空表示不修改，输入 - 清除</em></div>
-            <button id="add-model" class="btn ghost small">＋ 新增模型</button>
-          </div>
-          <div id="model-list" class="settings-list"></div>
-        </div>
-        <div class="settings-section">
-          <div class="settings-head">
-            <div><strong>工作区</strong><em>每个工作区一份 workspace.sqlite；当前工作区决定新建会话的归属与文件树根目录</em></div>
-            <button id="add-workspace" class="btn ghost small">＋ 新增工作区</button>
-          </div>
-          <div id="workspace-list" class="settings-list"></div>
-        </div>
-        <div class="settings-section">
-          <div class="settings-head">
-            <div><strong>角色</strong><em>系统提示词的预设人格；切换角色即切换运行时使用的系统提示词，内置角色可一键恢复</em></div>
-            <div class="settings-head-actions">
-              <button id="reset-roles" class="btn ghost small">恢复内置角色</button>
-              <button id="add-role" class="btn ghost small">＋ 新增角色</button>
+        <div class="settings-pane active" data-pane="models">
+          <div class="settings-section">
+            <div class="settings-head">
+              <div><strong>模型</strong><em>可配置多个并随时切换；API Key 留空表示不修改，输入 - 清除</em></div>
+              <button id="add-model" class="btn ghost small">＋ 新增模型</button>
             </div>
+            <div id="model-list" class="settings-list"></div>
           </div>
-          <div id="role-list" class="settings-list"></div>
         </div>
-        <div class="settings-section">
-          <div class="settings-head"><div><strong>其他配置</strong></div></div>
-          <div class="field-row">
-            <label class="field">
-              <span>首次连接超时（秒）<em>发请求到首个模型事件，超时报错并停止</em></span>
-              <input id="cfg-connect-timeout" type="number" min="1" max="1800" step="1" />
-            </label>
-            <label class="field">
-              <span>流式静默超时（秒）<em>两个事件之间最长无响应，超时报错并停止</em></span>
-              <input id="cfg-idle-timeout" type="number" min="1" max="1800" step="1" />
-            </label>
+        <div class="settings-pane" data-pane="workspaces">
+          <div class="settings-section">
+            <div class="settings-head">
+              <div><strong>工作区</strong><em>每个工作区一份 workspace.sqlite；当前工作区决定新建会话的归属与文件树根目录</em></div>
+              <button id="add-workspace" class="btn ghost small">＋ 新增工作区</button>
+            </div>
+            <div id="workspace-list" class="settings-list"></div>
           </div>
-          <div class="field-row">
-            <label class="field">
-              <span>限流重试次数<em>429 / 408 / 409 / 5xx 等过载错误的额外尝试次数，0 = 不重试</em></span>
-              <input id="cfg-retry-attempts" type="number" min="0" max="20" step="1" />
-            </label>
-            <label class="field">
-              <span>重试间隔（秒）<em>固定间隔；网络不通、认证失败等不重试，直接停止</em></span>
-              <input id="cfg-retry-interval" type="number" min="1" max="600" step="1" />
-            </label>
-          </div>
-          <label class="switch-row">
-            <input id="cfg-auto" type="checkbox" />
-            <span><strong>自动批准工具调用</strong><em>关闭时，写文件与执行命令会先弹出确认卡片</em></span>
-          </label>
         </div>
-        <div class="about">
-          <strong>存储位置</strong>
-          <p>全局配置：<code>&lt;用户目录&gt;/.rcode/config.sqlite</code>（<code>models</code> / <code>workspaces</code> / <code>config</code> 表）；会话与事件流：<code>&lt;工作区&gt;/.rcode/workspace.sqlite</code>（<code>session</code> / <code>events</code> / <code>messages</code> 表）。</p>
-          <p>环境变量：<code>RCODE_ADDR</code>、<code>RCODE_WORKSPACE</code>、<code>RCODE_SHELL</code>；<code>OPENAI_*</code> 只在首次创建配置库时作为初始数据。</p>
-          <p>技能与 MCP：读取工作区与用户目录下的 <code>.agents/skills</code>、<code>.agents/mcp.json</code>，工作区同名项覆盖用户级。改动后在右侧「能力」面板点「重新加载」，下一次提问生效；技能与 MCP 配置均不入库。</p>
+        <div class="settings-pane" data-pane="roles">
+          <div class="settings-section">
+            <div class="settings-head">
+              <div><strong>角色</strong><em>系统提示词的预设人格；切换角色即切换运行时使用的系统提示词，内置角色可一键恢复</em></div>
+              <div class="settings-head-actions">
+                <button id="reset-roles" class="btn ghost small">恢复内置角色</button>
+                <button id="add-role" class="btn ghost small">＋ 新增角色</button>
+              </div>
+            </div>
+            <div id="role-list" class="settings-list"></div>
+          </div>
+        </div>
+        <div class="settings-pane" data-pane="misc">
+          <div class="settings-section">
+            <div class="settings-head"><div><strong>其他配置</strong></div></div>
+            <div class="field-row">
+              <label class="field">
+                <span>首次连接超时（秒）<em>发请求到首个模型事件，超时报错并停止</em></span>
+                <input id="cfg-connect-timeout" type="number" min="1" max="1800" step="1" />
+              </label>
+              <label class="field">
+                <span>流式静默超时（秒）<em>两个事件之间最长无响应，超时报错并停止</em></span>
+                <input id="cfg-idle-timeout" type="number" min="1" max="1800" step="1" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>限流重试次数<em>429 / 408 / 409 / 5xx 等过载错误的额外尝试次数，0 = 不重试</em></span>
+                <input id="cfg-retry-attempts" type="number" min="0" max="20" step="1" />
+              </label>
+              <label class="field">
+                <span>重试间隔（秒）<em>固定间隔；网络不通、认证失败等不重试，直接停止</em></span>
+                <input id="cfg-retry-interval" type="number" min="1" max="600" step="1" />
+              </label>
+            </div>
+            <label class="switch-row">
+              <input id="cfg-auto" type="checkbox" />
+              <span><strong>自动批准工具调用</strong><em>关闭时，写文件与执行命令会先弹出确认卡片</em></span>
+            </label>
+          </div>
+          <div class="about">
+            <strong>存储位置</strong>
+            <p>全局配置：<code>&lt;用户目录&gt;/.rcode/config.sqlite</code>（<code>models</code> / <code>workspaces</code> / <code>config</code> 表）；会话与事件流：<code>&lt;工作区&gt;/.rcode/workspace.sqlite</code>（<code>session</code> / <code>events</code> / <code>messages</code> 表）。</p>
+            <p>环境变量：<code>RCODE_ADDR</code>、<code>RCODE_WORKSPACE</code>、<code>RCODE_SHELL</code>；<code>OPENAI_*</code> 只在首次创建配置库时作为初始数据。</p>
+            <p>技能与 MCP：读取工作区与用户目录下的 <code>.agents/skills</code>、<code>.agents/mcp.json</code>，工作区同名项覆盖用户级。改动后在右侧「能力」面板点「重新加载」，下一次提问生效；技能与 MCP 配置均不入库。</p>
+          </div>
         </div>
       </div>
       <div class="modal-foot">

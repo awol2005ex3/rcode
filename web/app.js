@@ -79,6 +79,7 @@ function bindUI() {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
   };
   $$('.tab').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+  $$('.settings-tab').forEach((btn) => { btn.onclick = () => switchSettingsTab(btn.dataset.stab); });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') $('#settings').classList.add('hidden');
   });
