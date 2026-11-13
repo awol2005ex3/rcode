@@ -65,7 +65,9 @@ function md(source) {
       while (i < N && lines[i].includes('|') && lines[i].trim() !== '' && !isHr(lines[i])) {
         rows.push(splitRow(lines[i])); i++;
       }
-      let t = '<table><thead><tr>';
+      // Export button lives inside the wrapper so delegated clicks (app.js)
+      // can always reach the matching <table>, even though streaming re-renders.
+      let t = '<div class="md-table-wrap"><button class="md-export" type="button" title="导出为 Excel（.xlsx）">📊 导出 Excel</button><table><thead><tr>';
       header.forEach((c, idx) => { t += `<th${aligns[idx] ? ` style="text-align:${aligns[idx]}"` : ''}>${inline(c.trim())}</th>`; });
       t += '</tr></thead><tbody>';
       rows.forEach((r) => {
@@ -73,7 +75,7 @@ function md(source) {
         header.forEach((_, idx) => { t += `<td${aligns[idx] ? ` style="text-align:${aligns[idx]}"` : ''}>${inline((r[idx] || '').trim())}</td>`; });
         t += '</tr>';
       });
-      t += '</tbody></table>';
+      t += '</tbody></table></div>';
       out.push(t);
       continue;
     }
@@ -290,5 +292,196 @@ async function renderDiagrams(root) {
     } catch (e) {
       node.innerHTML = `<pre class="mermaid-error">⚠ 图表渲染失败：${esc(e && e.message ? e.message : e)}\n\n${esc(code)}</pre>`;
     }
+  }
+}
+
+// ── markdown table → Excel (.xlsx) export ──────────────────────────────────
+// Zero-dependency port of the exportHtmlTableToExcel flow: read cell text off
+// the rendered DOM table, pack minimal SpreadsheetML parts into a STORE-mode
+// zip, download as .xlsx. Header row gets bold + light fill + wrapped text;
+// column widths fit content (CJK counts double); numeric-looking cells are
+// stored as numbers so they stay sortable / formula-friendly in Excel.
+
+function collectMdTable(tableEl) {
+  const rows = [];
+  tableEl.querySelectorAll('tr').forEach((tr) => {
+    const row = [];
+    tr.querySelectorAll('th, td').forEach((cell) => {
+      const text = (cell.textContent || '').replace(/\s+/g, ' ').trim();
+      // Only plain, comma-free numbers become numeric cells; "1,958" / "+91.41%" / "163.81万" stay text.
+      const num = /^-?\d+(\.\d+)?$/.test(text) ? Number(text) : NaN;
+      row.push(Number.isFinite(num) ? num : text);
+    });
+    if (row.length) rows.push(row);
+  });
+  return rows;
+}
+
+function crc32(u8) {
+  if (!crc32.TABLE) {
+    crc32.TABLE = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      crc32.TABLE[n] = c >>> 0;
+    }
+  }
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) c = crc32.TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+// Minimal zip writer (no compression): local headers + data + central
+// directory + EOCD. Sufficient for a small text-based xlsx package.
+function zipStore(files) {
+  const enc = new TextEncoder();
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosDate = (((now.getFullYear() - 1980) & 0x7f) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const u16 = (v) => [v & 0xFF, (v >>> 8) & 0xFF];
+  const u32 = (v) => [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF];
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name);
+    const data = f.data;
+    const crc = crc32(data);
+    const local = new Uint8Array([
+      ...u32(0x04034b50), ...u16(20), ...u16(0x0800), ...u16(0),
+      ...u16(dosTime), ...u16(dosDate), ...u32(crc),
+      ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0),
+    ]);
+    chunks.push(local, name, data);
+    central.push(new Uint8Array([
+      ...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0),
+      ...u16(dosTime), ...u16(dosDate), ...u32(crc),
+      ...u32(data.length), ...u32(data.length), ...u16(name.length),
+      ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(offset),
+    ]), name);
+    offset += local.length + name.length + data.length;
+  }
+  const cdStart = offset;
+  let cdSize = 0;
+  for (const c of central) cdSize += c.length;
+  const eocd = new Uint8Array([
+    ...u32(0x06054b50), ...u16(0), ...u16(0),
+    ...u16(files.length), ...u16(files.length),
+    ...u32(cdSize), ...u32(cdStart), ...u16(0),
+  ]);
+  const out = new Uint8Array(cdStart + cdSize + eocd.length);
+  let p = 0;
+  for (const c of chunks.concat(central, [eocd])) { out.set(c, p); p += c.length; }
+  return out;
+}
+
+function buildXlsxBlob(rows) {
+  const enc = new TextEncoder();
+  const HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const escXml = (s) => String(s)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  const colRef = (n) => {
+    let s = '';
+    while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
+    return s;
+  };
+  const colCount = Math.max(...rows.map((r) => r.length));
+
+  // Column width fit: longest display width + 2, clamped to [10, 50] (same
+  // bounds as the reference); CJK chars count double to match real rendering.
+  const widths = [];
+  for (let c = 0; c < colCount; c++) {
+    let w = 0;
+    for (const r of rows) {
+      const text = typeof r[c] === 'number' ? String(r[c]) : String(r[c] || '');
+      let len = 0;
+      for (const ch of text) len += ch.charCodeAt(0) > 255 ? 2 : 1;
+      if (len > w) w = len;
+    }
+    widths.push(Math.min(Math.max(w + 2, 10), 50));
+  }
+  const colsXml = widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
+
+  // Style 1 = header (bold + F3F4F6 fill, wrapped), style 2 = data cell.
+  let sheetData = '';
+  rows.forEach((row, ri) => {
+    const s = ri === 0 ? 1 : 2;
+    let cells = '';
+    for (let ci = 0; ci < colCount; ci++) {
+      const ref = `${colRef(ci + 1)}${ri + 1}`;
+      const v = row[ci];
+      if (typeof v === 'number') cells += `<c r="${ref}" s="${s}"><v>${v}</v></c>`;
+      else if (v === '' || v == null) cells += `<c r="${ref}" s="${s}"/>`;
+      else cells += `<c r="${ref}" s="${s}" t="inlineStr"><is><t xml:space="preserve">${escXml(v)}</t></is></c>`;
+    }
+    sheetData += `<row r="${ri + 1}">${cells}</row>`;
+  });
+
+  const sheet = `${HEAD}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>${colsXml}</cols><sheetData>${sheetData}</sheetData></worksheet>`;
+  const styles = `${HEAD}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`
+    + '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+    + '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+    + '<fill><patternFill patternType="solid"><fgColor rgb="FFF3F4F6"/><bgColor indexed="64"/></patternFill></fill></fills>'
+    + '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+    + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+    + '<cellXfs count="3">'
+    + '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+    + '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>'
+    + '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>'
+    + '</cellXfs></styleSheet>';
+  const workbook = `${HEAD}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+  const wbRels = `${HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+    + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+    + '</Relationships>';
+  const contentTypes = `${HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">`
+    + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    + '<Default Extension="xml" ContentType="application/xml"/>'
+    + '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+    + '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+    + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+    + '</Types>';
+  const rootRels = `${HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+    + '</Relationships>';
+
+  const zip = zipStore([
+    { name: '[Content_Types].xml', data: enc.encode(contentTypes) },
+    { name: '_rels/.rels', data: enc.encode(rootRels) },
+    { name: 'xl/workbook.xml', data: enc.encode(workbook) },
+    { name: 'xl/_rels/workbook.xml.rels', data: enc.encode(wbRels) },
+    { name: 'xl/styles.xml', data: enc.encode(styles) },
+    { name: 'xl/worksheets/sheet1.xml', data: enc.encode(sheet) },
+  ]);
+  return new Blob([zip], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+
+function safeFileStem(s) {
+  return String(s || '').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 24) || '表格';
+}
+
+function exportMdTable(tableEl) {
+  try {
+    const rows = collectMdTable(tableEl);
+    if (!rows.length) return false;
+    const blob = buildXlsxBlob(rows);
+    const meta = S.sessions.find((s) => s.id === S.currentId);
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `表格_${safeFileStem(meta && meta.title)}_${stamp}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    return true;
+  } catch (err) {
+    appendNote(`导出 Excel 失败：${err && err.message ? err.message : err}`, 'error');
+    return false;
   }
 }

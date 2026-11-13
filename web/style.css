@@ -208,6 +208,9 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .md th { background: var(--panel-2); color: var(--text); font-weight: 600; }
 .md td { color: #cdd9e5; }
 .md tr:nth-child(even) td { background: rgba(255,255,255,.02); }
+.md-table-wrap { position: relative; }
+.md-export { position: absolute; top: 0; right: 0; z-index: 3; opacity: .35; transition: .15s; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); color: var(--muted); font-size: 10.5px; padding: 3px 9px; cursor: pointer; white-space: nowrap; }
+.md-table-wrap:hover .md-export, .md-export:hover { opacity: 1; color: var(--text); border-color: #35445a; background: var(--panel-3); }
 .md .task { display: flex; gap: 7px; align-items: flex-start; }
 .md .task input { margin-top: 3px; }
 .mermaid-block { margin: 12px 0; }

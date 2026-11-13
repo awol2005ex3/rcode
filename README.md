@@ -277,7 +277,7 @@ src/
   faux.rs       离线演示脚本
 web/
   index.html / style.css
-  core.js（状态与工具）/ markdown.js（渲染）/ transcript.js（消息流与事件）
+  core.js（状态与工具）/ markdown.js（渲染 + 表格导出 Excel）/ transcript.js（消息流与事件）
   panels.js（右侧面板）/ sessions.js（会话与导出）/ settings.js（设置）/ layout.js（三栏分隔条）/ app.js（入口）
 ```
 

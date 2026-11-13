@@ -21,6 +21,18 @@ function bindUI() {
     if (row.dataset.dir) toggleTreeDir(row.dataset.path);
     else openFile(row.dataset.path, row);
   });
+  // Markdown tables carry an export button inside .md-table-wrap; delegated
+  // for the same reason — streaming re-renders replace the button node.
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest && e.target.closest('.md-export');
+    if (!btn) return;
+    const table = btn.parentElement && btn.parentElement.querySelector('table');
+    if (!table) return;
+    if (exportMdTable(table) && btn.isConnected) {
+      btn.textContent = '✓ 已导出';
+      setTimeout(() => { if (btn.isConnected) btn.textContent = '📊 导出 Excel'; }, 1400);
+    }
+  });
   // Dragging a file row out of the tree carries its workspace-relative path,
   // so it can be dropped into the prompt box as an `@path` reference.
   document.addEventListener('dragstart', (e) => {
