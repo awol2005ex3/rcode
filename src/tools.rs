@@ -340,10 +340,37 @@ impl GuardedTool {
         if !matches!(name, "write" | "edit") {
             return None;
         }
-        let rel = params["path"].as_str()?;
-        let path = safe_join(&self.runtime.workspace, rel).ok()?;
+        let raw = params["path"].as_str()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // rpi write/edit resolve absolute paths anywhere on disk, so a file
+        // outside the session workspace is still a real mutation: fall back to
+        // the raw path instead of letting safe_join reject it and silently
+        // dropping the diff (the Changes pane would stay at 0 forever).
+        let path = safe_join(&self.runtime.workspace, raw).unwrap_or_else(|_| PathBuf::from(raw));
+        let rel = self.diff_label(&path, raw);
         let before = std::fs::read_to_string(&path).unwrap_or_default();
-        Some((rel.to_string(), path, before))
+        Some((rel, path, before))
+    }
+
+    /// Label shown in the diff header: the caller-supplied path when it is
+    /// already workspace-relative, a re-rooted relative path when an absolute
+    /// path happens to live inside the workspace, otherwise the absolute path
+    /// (verbatim `\\?\` prefix stripped so the UI never shows it).
+    fn diff_label(&self, path: &Path, raw: &str) -> String {
+        let normalized = raw.replace('\\', "/");
+        if !Path::new(raw).is_absolute() && !normalized.starts_with('/') {
+            return normalized;
+        }
+        if let (Ok(canon), Ok(root)) = (path.canonicalize(), self.runtime.workspace.canonicalize())
+        {
+            if let Ok(suffix) = canon.strip_prefix(&root) {
+                return suffix.to_string_lossy().replace('\\', "/");
+            }
+        }
+        let s = path.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
     }
 }
 

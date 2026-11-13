@@ -21,6 +21,14 @@ function bindUI() {
     if (row.dataset.dir) toggleTreeDir(row.dataset.path);
     else openFile(row.dataset.path, row);
   });
+  // Dragging a file row out of the tree carries its workspace-relative path,
+  // so it can be dropped into the prompt box as an `@path` reference.
+  document.addEventListener('dragstart', (e) => {
+    const row = e.target.closest && e.target.closest('.tree-row');
+    if (!row || row.dataset.dir || !row.dataset.path) return;
+    e.dataTransfer.setData('application/x-rcode-path', row.dataset.path);
+    e.dataTransfer.effectAllowed = 'copy';
+  });
   $('#add-model').onclick = () => {
     if (!S.settings) return;
     const id = `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -78,10 +86,74 @@ function bindUI() {
   $('#prompt').onkeydown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
   };
+  // Drag files from the OS file explorer into the prompt box to insert an
+  // `@path` reference (workspace-relative when possible) so the agent knows
+  // which files the task is about.
+  bindPromptDrop();
   $$('.tab').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
   $$('.settings-tab').forEach((btn) => { btn.onclick = () => switchSettingsTab(btn.dataset.stab); });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') $('#settings').classList.add('hidden');
+  });
+}
+
+// ── drag-and-drop files into the prompt box ───────────────────────────────
+// Turn a dropped OS file into an `@path` reference. Prefers the file's full
+// local path (available in Electron/Chromium via `file.path`); when it falls
+// inside the active workspace we emit the workspace-relative path so it works
+// with the read tool (absolute paths are rejected server-side). Otherwise the
+// absolute path is kept, and as a last resort just the file name.
+function fileToRef(file) {
+  const root = String(S.treeRoot || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const abs = String(file.path || file.webkitRelativePath || '')
+    .replace(/\\/g, '/').replace(/\/+$/, '');
+  const name = String(file.name || '').replace(/\\/g, '/');
+  if (root && abs && abs.toLowerCase() === root.toLowerCase()) {
+    return `@${name}`;
+  }
+  if (root && abs && abs.toLowerCase().startsWith(root.toLowerCase() + '/')) {
+    return `@${abs.slice(root.length + 1)}`;
+  }
+  if (abs) return `@${abs}`;
+  return `@${name}`;
+}
+
+function bindPromptDrop() {
+  const box = $('.composer-box');
+  const prompt = $('#prompt');
+  let depth = 0;
+  const INTERNAL = 'application/x-rcode-path';
+  const hasDrop = (e) => e.dataTransfer && (
+    Array.from(e.dataTransfer.types || []).includes('Files') ||
+    Array.from(e.dataTransfer.types || []).includes(INTERNAL)
+  );
+  box.addEventListener('dragenter', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    depth++;
+    box.classList.add('drop-target');
+  });
+  box.addEventListener('dragover', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  box.addEventListener('dragleave', () => {
+    if (--depth <= 0) { depth = 0; box.classList.remove('drop-target'); }
+  });
+  box.addEventListener('drop', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    depth = 0;
+    box.classList.remove('drop-target');
+    // Internal drag: a workspace file row carrying a relative path.
+    const internal = e.dataTransfer.getData(INTERNAL);
+    const refs = internal
+      ? `@${internal}`
+      : Array.from(e.dataTransfer.files || []).filter((f) => f).map(fileToRef).join('\n');
+    if (!refs) return;
+    prompt.value = (prompt.value + (prompt.value.trim() ? '\n' : '') + refs);
+    prompt.focus();
   });
 }
 

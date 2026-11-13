@@ -65,7 +65,7 @@ function treeRows(items, depth) {
     const glyph = isDir ? (loading ? '&#8943;' : expanded ? '&#9662;' : '&#9656;') : '&#183;';
     const cls = `tree-row${isDir ? ' dir' : ''}${expanded ? ' open' : ''}${S.selectedFile === i.path ? ' selected' : ''}`;
     let html = `
-    <div class="${cls}" data-path="${esc(i.path)}" data-dir="${isDir ? '1' : ''}" style="padding-left:${6 + depth * 12}px">
+    <div class="${cls}" data-path="${esc(i.path)}" data-dir="${isDir ? '1' : ''}"${isDir ? '' : ' draggable="true"'} style="padding-left:${6 + depth * 12}px">
       <span class="t-glyph">${glyph}</span><span>${esc(i.name)}</span>
     </div>`;
     if (expanded) {
