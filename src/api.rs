@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, PRAGMA, HeaderValue};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, PRAGMA, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response, sse::Event, sse::KeepAlive, sse::Sse};
 use axum::{Json, Router, routing::get};
@@ -76,6 +76,12 @@ pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/core.js", get(core_js))
+        .route("/markdown.js", get(markdown_js))
+        .route("/transcript.js", get(transcript_js))
+        .route("/panels.js", get(panels_js))
+        .route("/sessions.js", get(sessions_js))
+        .route("/settings.js", get(settings_js))
         .route("/style.css", get(app_css))
         .route("/vendor/mermaid.min.js", get(mermaid_js))
         .route("/api/config", get(get_config).put(put_config))
@@ -95,6 +101,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/{id}/prompt", axum::routing::post(post_prompt))
         .route("/api/sessions/{id}/cancel", axum::routing::post(post_cancel))
         .route("/api/sessions/{id}/approve", axum::routing::post(post_approve))
+        .route("/api/sessions/{id}/export", get(export_session))
         .route("/api/sessions/{id}/diffs", get(get_diffs))
         .route("/api/workspace/tree", get(get_tree))
         .route("/api/workspace/file", get(get_file))
@@ -118,17 +125,26 @@ async fn no_store(req: Request, next: Next) -> Response {
 // static assets
 // ---------------------------------------------------------------------------
 
-/// Content-derived version for the asset URLs. Any edit to the Web assets
-/// changes the hash, so a cached app.js/style.css can never survive a rebuild.
+/// Every Web asset is baked into the binary and versioned by one shared
+/// content hash. Any edit to any file changes the hash, so a cached app.js
+/// (or a stale `/api/settings` JSON) can never survive a rebuild. New split
+/// files MUST be listed here too, or their updates will never bust caches.
 fn asset_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for bytes in [
+        let assets: [&[u8]; 9] = [
             include_str!("../web/index.html").as_bytes(),
             include_str!("../web/app.js").as_bytes(),
+            include_str!("../web/core.js").as_bytes(),
+            include_str!("../web/markdown.js").as_bytes(),
+            include_str!("../web/transcript.js").as_bytes(),
+            include_str!("../web/panels.js").as_bytes(),
+            include_str!("../web/sessions.js").as_bytes(),
+            include_str!("../web/settings.js").as_bytes(),
             include_str!("../web/style.css").as_bytes(),
-        ] {
+        ];
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for bytes in assets {
             for byte in bytes {
                 hash ^= u64::from(*byte);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -142,12 +158,40 @@ async fn index() -> Html<String> {
     Html(include_str!("../web/index.html").replace("__ASSET_V__", asset_version()))
 }
 
-async fn app_js() -> Response {
+fn js_response(source: &'static str) -> Response {
     (
         [("content-type", "application/javascript; charset=utf-8")],
-        include_str!("../web/app.js"),
+        source,
     )
         .into_response()
+}
+
+async fn app_js() -> Response {
+    js_response(include_str!("../web/app.js"))
+}
+
+async fn core_js() -> Response {
+    js_response(include_str!("../web/core.js"))
+}
+
+async fn markdown_js() -> Response {
+    js_response(include_str!("../web/markdown.js"))
+}
+
+async fn transcript_js() -> Response {
+    js_response(include_str!("../web/transcript.js"))
+}
+
+async fn panels_js() -> Response {
+    js_response(include_str!("../web/panels.js"))
+}
+
+async fn sessions_js() -> Response {
+    js_response(include_str!("../web/sessions.js"))
+}
+
+async fn settings_js() -> Response {
+    js_response(include_str!("../web/settings.js"))
 }
 
 async fn app_css() -> Response {
@@ -622,6 +666,28 @@ async fn get_diffs(
         .map(|e| json!({ "seq": e.seq, "ts": e.ts, "payload": e.payload }))
         .collect();
     Ok(Json(json!({ "diffs": diffs })))
+}
+
+/// Download the session transcript as a Markdown file. Reads the persisted
+/// `messages` rows (the agent's own context), so a running session exports
+/// everything committed so far without touching the event log.
+async fn export_session(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let session = find_session(&state, &id).await?;
+    let messages = session.store.read_messages(&id)?;
+    let markdown = crate::export::format_session_markdown(&session.meta, &messages);
+    let (ascii, encoded) = crate::export::content_disposition(&session.meta.title);
+    let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}");
+    Ok((
+        [
+            (CONTENT_TYPE, "text/markdown; charset=utf-8"),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        markdown,
+    )
+        .into_response())
 }
 
 // ---------------------------------------------------------------------------

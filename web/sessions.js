@@ -1,0 +1,229 @@
+'use strict';
+
+/* sessions — config chips, session list CRUD + selection, prompt/cancel,
+   and transcript export. Session selection re-binds the SSE stream and
+   replays the event log; cross-workspace selection activates that workspace. */
+
+async function loadConfig() {
+  S.config = await api('/api/config');
+  const c = S.config;
+  $('#model-chip').textContent = c.provider === 'faux' ? 'faux · 离线演示' : `${c.provider} · ${c.model_id}`;
+  $('#mode-label').textContent = c.provider === 'faux' ? 'faux · 离线演示' : 'openai · 真实模型';
+  $('#mode-dot').className = `dot ${c.provider === 'faux' ? '' : 'live'}`;
+  renderRoleSelect(c);
+}
+
+function renderRoleSelect(c) {
+  const sel = $('#role-select');
+  if (!sel) return;
+  const roles = c.roles || [];
+  const active = c.active_role_id || '';
+  sel.innerHTML = roles
+    .map((r) => `<option value="${esc(r.id)}" title="${esc(r.description || '')}" ${r.id === active ? 'selected' : ''}>${esc(r.name)}</option>`)
+    .join('');
+}
+
+async function loadSessions() {
+  const data = await api('/api/sessions');
+  S.groups = data.groups || [];
+  S.sessions = S.groups.flatMap((g) => g.sessions || []);
+  S.activeWorkspaceId = data.active_workspace_id || '';
+  renderSessions();
+}
+
+function sessionItemHtml(s) {
+  return `
+    <div class="session-item ${s.id === S.currentId ? 'active' : ''}" data-id="${esc(s.id)}">
+      <span class="s-icon">&#9671;</span>
+      <span class="s-title">${esc(s.title)}</span>
+      <span class="s-time">${fmtTime(s.created_at)}</span>
+      <span class="s-actions">
+        <button class="s-act" data-act="rename" title="重命名">&#9998;</button>
+        <button class="s-act delete" data-act="delete" title="删除会话">&#10005;</button>
+      </span>
+    </div>`;
+}
+
+function renderSessions() {
+  const list = $('#session-list');
+  const current = S.sessions.find((s) => s.id === S.currentId);
+  if (current) $('#session-title').textContent = current.title;
+  $('#btn-export').disabled = !current;
+  if (!S.groups.length) {
+    list.innerHTML = '<div class="pane-empty">暂无工作区，请在设置中添加</div>';
+    return;
+  }
+  list.innerHTML = S.groups.map((g) => `
+    <div class="session-group">
+      <div class="group-head ${g.active ? 'active' : ''}" title="${esc(g.path)}">
+        <span class="g-dot"></span><span class="g-name">${esc(g.name)}</span>
+        ${g.active
+          ? '<span class="g-current">当前</span>'
+          : `<button class="g-activate" data-ws="${esc(g.id)}">切换</button>`}
+      </div>
+      ${(g.sessions || []).length
+        ? (g.sessions || []).map(sessionItemHtml).join('')
+        : '<div class="group-empty">暂无会话</div>'}
+    </div>`).join('');
+  list.querySelectorAll('.session-item').forEach((el) => {
+    const meta = S.sessions.find((s) => s.id === el.dataset.id);
+    el.onclick = () => selectSession(el.dataset.id);
+    el.querySelectorAll('[data-act]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        if (!meta) return;
+        if (btn.dataset.act === 'rename') startRename(el, meta);
+        else deleteSession(meta);
+      };
+    });
+  });
+  list.querySelectorAll('.g-activate').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); activateWorkspace(btn.dataset.ws); };
+  });
+}
+
+async function activateWorkspace(id) {
+  try {
+    await api(`/api/workspaces/${encodeURIComponent(id)}/activate`, { method: 'POST', body: '{}' });
+    S.activeWorkspaceId = id;
+    await Promise.all([loadConfig(), loadSessions(), loadTree(), loadCapabilities()]);
+    $('#composer-hint').textContent = '已切换当前工作区';
+  } catch (err) {
+    appendNote(`切换工作区失败：${err.message}`, 'error');
+  }
+}
+
+// Inline rename: Enter / blur commits, Esc cancels. Re-render afterwards so
+// the label always reflects the server-backed meta, even on failure.
+function startRename(el, meta) {
+  const label = el.querySelector('.s-title');
+  if (!label || el.querySelector('.s-edit')) return;
+  const input = document.createElement('input');
+  input.className = 's-edit';
+  input.value = meta.title;
+  input.maxLength = 80;
+  label.replaceWith(input);
+  input.focus();
+  input.select();
+  let settled = false;
+  const finish = async (save) => {
+    if (settled) return;
+    settled = true;
+    const next = input.value.trim();
+    if (save && next && next !== meta.title) {
+      try {
+        await api(`/api/sessions/${encodeURIComponent(meta.id)}`, {
+          method: 'PUT', body: JSON.stringify({ title: next }),
+        });
+        meta.title = next;
+        if (S.currentId === meta.id) $('#session-title').textContent = next;
+      } catch (err) {
+        appendNote(`重命名失败：${err.message}`, 'error');
+      }
+    }
+    try { await loadSessions(); } catch (_) { renderSessions(); }
+  };
+  input.onclick = (e) => e.stopPropagation();
+  input.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  };
+  input.onblur = () => finish(true);
+}
+
+async function deleteSession(meta) {
+  if (!window.confirm(`删除会话「${meta.title}」？\n该会话的事件日志与上下文会一并删除，不可恢复。`)) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(meta.id)}`, { method: 'DELETE' });
+    const wasCurrent = S.currentId === meta.id;
+    if (wasCurrent && S.es) { S.es.close(); S.es = null; }
+    await loadSessions();
+    if (wasCurrent) {
+      S.currentId = null;
+      const next = S.sessions[0] || await createSession();
+      selectSession(next.id);
+    }
+  } catch (err) {
+    appendNote(`删除失败：${err.message}`, 'error');
+  }
+}
+
+async function createSession() {
+  const meta = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ title: '新会话' }) });
+  await loadSessions();
+  return meta;
+}
+
+async function selectSession(id) {
+  let meta = S.sessions.find((s) => s.id === id);
+  if (!meta) return;
+  // Selecting a session from another workspace also makes that workspace
+  // active, so the file tree and new sessions follow the conversation.
+  if (meta.workspace_id && meta.workspace_id !== S.activeWorkspaceId) {
+    try {
+      await api(`/api/workspaces/${encodeURIComponent(meta.workspace_id)}/activate`, {
+        method: 'POST', body: '{}',
+      });
+      S.activeWorkspaceId = meta.workspace_id;
+      await loadConfig();
+      await loadSessions();
+      await loadTree();
+      await loadCapabilities();
+      meta = S.sessions.find((s) => s.id === id) || meta;
+    } catch (err) {
+      appendNote(`切换工作区失败：${err.message}`, 'error');
+    }
+  }
+  if (S.es) { S.es.close(); S.es = null; }
+  S.currentId = id;
+  S.lastSeq = 0;
+  S.tools = []; S.toolIndex = new Map(); S.approvals = new Map(); S.diffs = [];
+  S.streaming = null; S.domCounter = 0; S.selectedFile = null;
+  S.replaying = true;
+  resetTranscript();
+  $('#session-title').textContent = meta.title;
+  renderSessions();
+  renderTimeline(); renderChanges();
+  setState('idle', '空闲');
+  $('#composer-hint').textContent = '回放事件流中…';
+  connect(id);
+}
+
+// ── actions ────────────────────────────────────────────────────────────────
+async function sendPrompt() {
+  const input = $('#prompt');
+  const text = input.value.trim();
+  if (!text || !S.currentId || S.busy) return;
+  input.value = '';
+  try {
+    await api(`/api/sessions/${encodeURIComponent(S.currentId)}/prompt`, {
+      method: 'POST', body: JSON.stringify({ text }),
+    });
+    // Title may have been renamed server-side; refresh the sidebar.
+    setTimeout(async () => { try { await loadSessions(); } catch (_) {} }, 400);
+  } catch (err) {
+    appendNote(`发送失败：${err.message}`, 'error');
+    input.value = text;
+  }
+}
+
+async function cancelRun() {
+  if (!S.currentId) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(S.currentId)}/cancel`, { method: 'POST', body: '{}' });
+  } catch (err) { appendNote(`中断失败：${err.message}`, 'error'); }
+}
+
+// Transcript export: the server answers with Content-Disposition attachment,
+// so a plain anchor click hands the filename to the browser's download flow.
+function exportSession() {
+  if (!S.currentId) return;
+  const a = document.createElement('a');
+  a.href = `/api/sessions/${encodeURIComponent(S.currentId)}/export`;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  appendNote('已开始导出会话 Markdown');
+}

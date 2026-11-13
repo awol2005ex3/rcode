@@ -19,6 +19,7 @@
 | 技能（Skills） | 发现 `<工作区>/.agents/skills` 与 `<用户目录>/.agents/skills` 下的 `SKILL.md`；系统提示词只放名称与描述清单，模型用只读 `load_skill` 工具按需取回正文 |
 | MCP 工具 | 读取两处 `.agents/mcp.json`，连接 stdio / Streamable HTTP server，把 `tools/list` 的每个工具映射成带 `mcp_` 前缀、走审批门的 Agent 工具 |
 | 消息渲染 | 助手消息支持 Markdown 渲染（标题 / 列表 / 表格 / 引用 / 代码块 / 任务列表 / 链接 / 图片 / 分隔线，默认转义防 XSS）；` ```mermaid ` 代码块通过内嵌的官方 Mermaid 库（本地、按需懒加载、无运行时 CDN）渲染成图表 |
+| 会话导出 | 顶栏「导出」按钮把当前会话下载为 Markdown 文件：用户消息引用块、最终回复正文，中间的助手说明与工具调用/结果折叠进 `<details>`；数据来自 `messages` 表（Agent 的真实上下文），运行中会话导出已提交的部分 |
 
 界面是深色 IDE 风格单页应用：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件」三个标签页，另有设置面板。
 
@@ -26,7 +27,7 @@
 
 - **内核**：`rpi-ai` 0.22.1（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 0.22.1（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 0.22.1（read / write / edit / grep / find / ls / bash / powershell 及执行环境）。
 - **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树。
-- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。
+- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成多个模块文件（`core` / `markdown` / `transcript` / `panels` / `sessions` / `settings` + 入口 `app.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
 > 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only `events` 表 + `messages` 表持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
@@ -41,7 +42,7 @@ cargo run
 
 打开 **http://127.0.0.1:7878**，默认 `faux` 离线演示模式，不需要任何 API Key。点左侧「＋」新建会话，输入任意一句话即可看到完整流程。
 
-> 本机备注：全局 `~/.cargo/config.toml` 把 `target-dir` 指向 `D:/cargo-target`，所以产物实际是 `D:/cargo-target/debug/rcode.exe`，不在项目 `target/` 下。改过 `web/` 下任一文件后，必须重新 `cargo build` 并重启服务才会生效（静态资源是编译进二进制的）。服务端对所有响应（含 REST 与 SSE）返回 `Cache-Control: no-store`，并给 `/app.js` / `/style.css` 加上按 Web 文件内容生成的版本参数，避免浏览器复用旧版页面；从更早版本升级时请 `Ctrl+F5` 强刷一次。
+> 本机备注：全局 `~/.cargo/config.toml` 把 `target-dir` 指向 `D:/cargo-target`，所以产物实际是 `D:/cargo-target/debug/rcode.exe`，不在项目 `target/` 下。改过 `web/` 下任一文件后，必须重新 `cargo build` 并重启服务才会生效（静态资源是编译进二进制的）。服务端对所有响应（含 REST 与 SSE）返回 `Cache-Control: no-store`，并给所有 Web 资源 URL 加上按文件内容生成的版本参数（`asset_version()` 的 FNV hash，新增 JS 文件必须同步纳入），避免浏览器复用旧版页面；从更早版本升级时请 `Ctrl+F5` 强刷一次。
 
 ## 配置
 
@@ -187,7 +188,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/`、`/app.js`、`/style.css` | 编译进二进制的静态资源 |
+| GET | `/`、`/app.js`、`/core.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/style.css` | 编译进二进制的静态资源 |
 | GET | `/api/config` | 当前生效配置（脱敏投影，含 `roles` 列表与 `active_role_id`，供顶栏显示） |
 | PUT | `/api/config` | 兼容接口，写杂项 KV 与角色切换：`active_role_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
 | GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
@@ -205,6 +206,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/sessions/{id}/approve` | 审批 `{"request_id":"...","allow":true}`，返回 `{"ok":<是否命中待审批>}` |
 | POST | `/api/sessions/{id}/cancel` | 中断当前运行 |
 | GET | `/api/sessions/{id}/diffs` | 该会话的全部 diff 事件 |
+| GET | `/api/sessions/{id}/export` | 导出会话转录为 Markdown 附件下载（`Content-Disposition: attachment`，文件名 `rcode-<标题>.md`） |
 | GET | `/api/workspace/tree?path=` | 单层目录列表（省略 `path` 为根目录；展开目录时按 `path` 懒加载，目录优先排序，每层最多 600 项、忽略常见构建目录）。前端默认全部折叠 |
 | GET | `/api/workspace/file?path=` | 文件内容预览（上限 512 KiB，UTF-8） |
 
@@ -268,12 +270,15 @@ src/
   session.rs    Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复
   tools.rs      GuardedTool、平台命令工具、审批门、diff 快照
   workspace.rs  路径安全、文件树、文件预览、diff 生成
+  export.rs     会话导出：AgentMessage 流 → Markdown 转录、文件名与 Content-Disposition
   skills.rs     .agents/skills 发现、frontmatter 解析、load_skill 工具
   mcp.rs        .agents/mcp.json 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配
   capabilities.rs  统筹装配（提示词片段 + 额外工具 + 静态报告）
   faux.rs       离线演示脚本
 web/
-  index.html / app.js / style.css
+  index.html / style.css
+  core.js（状态与工具）/ markdown.js（渲染）/ transcript.js（消息流与事件）
+  panels.js（右侧面板）/ sessions.js（会话与导出）/ settings.js（设置）/ app.js（入口）
 ```
 
 后续开发规范（不变量、扩展步骤、历史坑）见 [AGENTS.md](AGENTS.md)。

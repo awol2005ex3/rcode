@@ -7,6 +7,7 @@
 mod api;
 mod capabilities;
 mod events;
+mod export;
 mod faux;
 mod mcp;
 mod protocol;

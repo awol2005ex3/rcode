@@ -49,6 +49,7 @@
         </div>
         <div class="top-actions">
           <span id="model-chip" class="chip">—</span>
+          <button id="btn-export" class="btn ghost" title="导出当前会话为 Markdown" disabled>导出</button>
           <select id="role-select" class="role-select" title="切换角色（系统提示词预设）"></select>
           <button id="btn-settings" class="btn ghost">设置</button>
           <button id="btn-cancel" class="btn danger" disabled>中断</button>
@@ -170,6 +171,15 @@
     </div>
   </div>
 
+  <!-- Load order matters: core declares shared state/helpers, then the
+       feature files, and app.js (the entry) comes last. All files share the
+       global scope, so cross-file calls resolve at runtime. -->
+  <script src="/core.js?v=__ASSET_V__"></script>
+  <script src="/markdown.js?v=__ASSET_V__"></script>
+  <script src="/transcript.js?v=__ASSET_V__"></script>
+  <script src="/panels.js?v=__ASSET_V__"></script>
+  <script src="/sessions.js?v=__ASSET_V__"></script>
+  <script src="/settings.js?v=__ASSET_V__"></script>
   <script src="/app.js?v=__ASSET_V__"></script>
 </body>
 </html>

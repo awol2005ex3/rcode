@@ -1,0 +1,169 @@
+'use strict';
+
+/* settings — global config.sqlite editing: model / workspace / role cards with
+   in-place field editing, plus the misc KV form. Re-rendering rebuilds the DOM,
+   so every input writes straight back into S.settings oninput/onchange, or
+   "set current" / "delete" would lose the values the user just typed. */
+
+function settingsField(kind, idx, field, label, value, opts = {}) {
+  let control;
+  if (opts.textarea) {
+    control = `<textarea data-kind="${kind}" data-idx="${idx}" data-field="${field}" rows="${opts.rows || 6}" placeholder="${esc(opts.placeholder || '')}">${esc(value ?? '')}</textarea>`;
+  } else if (opts.options) {
+    control = `<select data-kind="${kind}" data-idx="${idx}" data-field="${field}">${opts.options
+      .map(([v, t]) => `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(t)}</option>`)
+      .join('')}</select>`;
+  } else {
+    control = `<input type="${opts.type || 'text'}" data-kind="${kind}" data-idx="${idx}" data-field="${field}"
+         value="${esc(value ?? '')}" placeholder="${esc(opts.placeholder || '')}" autocomplete="off" />`;
+  }
+  return `<label class="field ${opts.wide ? 'wide' : ''}"><span>${esc(label)}</span>${control}</label>`;
+}
+
+function renderSettingsList() {
+  const st = S.settings;
+  if (!st) return;
+  const models = st.models || [];
+  $('#model-list').innerHTML = models.map((m, i) => `
+    <div class="settings-card ${m.id === st.active_model_id ? 'active' : ''}">
+      <div class="sc-head">
+        <button class="sc-current" data-kind="model" data-idx="${i}">
+          ${m.id === st.active_model_id ? '● 当前模型' : '○ 设为当前'}</button>
+        <span class="sc-meta">${esc(m.provider)} · ${esc(m.model_id || '—')}</span>
+        <button class="sc-del" data-kind="model" data-idx="${i}" title="删除模型">✕</button>
+      </div>
+      <div class="sc-grid">
+        ${settingsField('model', i, 'name', '名称', m.name)}
+        ${settingsField('model', i, 'provider', 'Provider', m.provider, {
+          options: [['faux', 'faux · 离线演示'], ['openai', 'openai · OpenAI 兼容']],
+        })}
+        ${settingsField('model', i, 'model_id', '模型 ID', m.model_id, { placeholder: 'deepseek-chat' })}
+        ${settingsField('model', i, 'base_url', 'Base URL', m.base_url, { placeholder: 'https://api.deepseek.com/v1' })}
+        ${settingsField('model', i, 'api_key',
+          `API Key ${m.api_key_set ? `已保存 ${m.api_key_masked}` : '未配置'}`,
+          m.api_key || '', { type: 'password', placeholder: '留空不修改 · 输入 - 清除', wide: true })}
+      </div>
+    </div>`).join('') || '<div class="pane-empty">暂无模型，点右上角新增</div>';
+
+  const workspaces = st.workspaces || [];
+  $('#workspace-list').innerHTML = workspaces.map((w, i) => `
+    <div class="settings-card ${w.id === st.active_workspace_id ? 'active' : ''}">
+      <div class="sc-head">
+        <button class="sc-current" data-kind="workspace" data-idx="${i}">
+          ${w.id === st.active_workspace_id ? '● 当前工作区' : '○ 设为当前'}</button>
+        <span class="sc-meta">${esc(w.path)}</span>
+        <button class="sc-del" data-kind="workspace" data-idx="${i}" title="删除工作区">✕</button>
+      </div>
+      <div class="sc-grid">
+        ${settingsField('workspace', i, 'name', '名称', w.name)}
+        ${settingsField('workspace', i, 'path', '绝对路径', w.path, { placeholder: 'D:\\workspace_rust\\rcode' })}
+      </div>
+    </div>`).join('') || '<div class="pane-empty">暂无工作区，点右上角新增</div>';
+
+  const roles = st.roles || [];
+  $('#role-list').innerHTML = roles.map((r, i) => `
+    <div class="settings-card ${r.id === st.active_role_id ? 'active' : ''}">
+      <div class="sc-head">
+        <button class="sc-current" data-kind="role" data-idx="${i}">
+          ${r.id === st.active_role_id ? '● 当前角色' : '○ 设为当前'}</button>
+        <span class="sc-meta">${r.builtin ? '内置' : '自定义'}</span>
+        <button class="sc-del" data-kind="role" data-idx="${i}" title="删除角色">✕</button>
+      </div>
+      <div class="sc-grid">
+        ${settingsField('role', i, 'name', '名称', r.name)}
+        ${settingsField('role', i, 'description', '描述（Markdown）', r.description, { wide: true, textarea: true, rows: 2, placeholder: '一句话说明该角色用途，支持 Markdown' })}
+        ${settingsField('role', i, 'prompt', '系统提示词', r.prompt, { wide: true, textarea: true, rows: 10, placeholder: '该角色的系统提示词' })}
+      </div>
+    </div>`).join('') || '<div class="pane-empty">暂无角色，点右上角新增</div>';
+
+  $$('#model-list [data-field], #workspace-list [data-field], #role-list [data-field]').forEach((el) => {
+    const apply = () => {
+      const kind = el.dataset.kind;
+      const list = kind === 'model' ? S.settings.models
+        : kind === 'workspace' ? S.settings.workspaces
+        : S.settings.roles;
+      const item = list[Number(el.dataset.idx)];
+      if (item) item[el.dataset.field] = el.value;
+    };
+    el.oninput = apply;
+    el.onchange = apply;
+  });
+  $$('.sc-current').forEach((btn) => {
+    btn.onclick = () => {
+      const kind = btn.dataset.kind;
+      let list, key;
+      if (kind === 'model') { list = S.settings.models; key = 'active_model_id'; }
+      else if (kind === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
+      else { list = S.settings.roles; key = 'active_role_id'; }
+      const item = list[Number(btn.dataset.idx)];
+      if (item) S.settings[key] = item.id;
+      renderSettingsList();
+    };
+  });
+  $$('.sc-del').forEach((btn) => {
+    btn.onclick = () => {
+      const kind = btn.dataset.kind;
+      let list, key;
+      if (kind === 'model') { list = S.settings.models; key = 'active_model_id'; }
+      else if (kind === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
+      else { list = S.settings.roles; key = 'active_role_id'; }
+      const [gone] = list.splice(Number(btn.dataset.idx), 1);
+      if (gone && S.settings[key] === gone.id) S.settings[key] = list[0]?.id || '';
+      renderSettingsList();
+    };
+  });
+}
+
+async function openSettings() {
+  try {
+    S.settings = await api('/api/settings');
+    $('#cfg-auto').checked = !!S.settings.auto_approve;
+    $('#cfg-connect-timeout').value = S.settings.connect_timeout_secs ?? 30;
+    $('#cfg-idle-timeout').value = S.settings.stream_idle_timeout_secs ?? 90;
+    $('#cfg-retry-attempts').value = S.settings.retry_max_attempts ?? 3;
+    $('#cfg-retry-interval').value = S.settings.retry_interval_secs ?? 5;
+    renderSettingsList();
+    $('#cfg-status').textContent =
+      `${S.settings.models.length} 个模型 · ${S.settings.workspaces.length} 个工作区`;
+    $('#settings').classList.remove('hidden');
+  } catch (err) { appendNote(`读取设置失败：${err.message}`, 'error'); }
+}
+
+async function saveSettings() {
+  if (!S.settings) return;
+  const patch = {
+    models: (S.settings.models || []).map((m) => ({
+      id: m.id, name: m.name, provider: m.provider, model_id: m.model_id || '',
+      base_url: m.base_url || '', api_key: m.api_key || '',
+      enabled: m.enabled !== false, sort_order: m.sort_order || 0,
+      created_at: m.created_at || 0,
+    })),
+    workspaces: (S.settings.workspaces || []).map((w) => ({
+      id: w.id, name: w.name, path: w.path, created_at: w.created_at || 0,
+      last_used_at: w.last_used_at || 0,
+    })),
+    roles: (S.settings.roles || []).map((r) => ({
+      id: r.id, name: r.name, prompt: r.prompt || '', description: r.description || '',
+      builtin: !!r.builtin, sort_order: r.sort_order || 0, created_at: r.created_at || 0,
+    })),
+    active_model_id: S.settings.active_model_id,
+    active_workspace_id: S.settings.active_workspace_id,
+    active_role_id: S.settings.active_role_id,
+    auto_approve: $('#cfg-auto').checked,
+    connect_timeout_secs: Number($('#cfg-connect-timeout').value) || 30,
+    stream_idle_timeout_secs: Number($('#cfg-idle-timeout').value) || 90,
+    retry_max_attempts: Number($('#cfg-retry-attempts').value),
+    retry_interval_secs: Number($('#cfg-retry-interval').value) || 5,
+  };
+  try {
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });
+    $('#settings').classList.add('hidden');
+    await loadConfig();
+    await loadSessions();
+    await loadTree();
+    await loadCapabilities();
+    appendNote('配置已保存，下一次提问起生效');
+  } catch (err) {
+    $('#cfg-status').textContent = `保存失败：${err.message}`;
+  }
+}

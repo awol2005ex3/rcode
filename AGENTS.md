@@ -4,11 +4,12 @@
 
 ## 1. 协作约定（用户明确要求，必须遵守）
 
-1. **用户自己测试**。助手不编写/运行端到端脚本、不做回归验证、不反复刷接口。交付前只需要保证 `cargo build` 通过（改了 `web/app.js` 可加一次 `node --check`），然后重启服务交给用户。用户反馈现象后按现象定位，不要先跑一遍复现。
-2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把三个静态文件编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（三个 Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让 `/app.js?v=...` / `/style.css?v=...` 随内容变化。**不要删掉这两层**：URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。
-3. **本机产物路径**：全局 `~/.cargo/config.toml` 设了 `target-dir = "D:/cargo-target"`，可执行文件是 `D:/cargo-target/debug/rcode.exe`，**不在**项目 `target/`。别再去项目目录找 exe。
-4. 服务默认 `127.0.0.1:7878`；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
-5. 后台任务里的长驻服务可能被宿主在轮次结束时回收，报 `exit 1` 且 stderr 为空时先查端口和进程再判断，不要当成崩溃去改代码。长时间测试建议用户自己在终端启动。
+1. **用户自己测试**。助手不编写/运行端到端脚本、不做回归验证、不反复刷接口。交付前只需要保证 `cargo build` 通过（改了 `web/` 下任一 JS 可对全部 JS 跑一次 `node --check web/core.js` 等），然后重启服务交给用户。用户反馈现象后按现象定位，不要先跑一遍复现。
+2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把全部 Web 静态文件（index.html、7 个 JS、style.css）编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（**全部** Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让各 JS/CSS 的 `?v=...` 随内容变化。**不要删掉这两层，新增 JS 文件必须同步加进 `asset_version()` 的数组与路由**，否则新文件的更新永远无法失效缓存。URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。
+3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState）、`markdown.js`（Markdown 渲染 + mermaid）、`transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`panels.js`（时间线/变更/文件树/能力面板/switchTab）、`sessions.js`（配置 chip、会话列表 CRUD、选择、发送/中断/导出）、`settings.js`（设置面板）与入口 `app.js`（bindUI + init）。index.html 按依赖顺序 `<script>` 依次加载，共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
+4. **本机产物路径**：全局 `~/.cargo/config.toml` 设了 `target-dir = "D:/cargo-target"`，可执行文件是 `D:/cargo-target/debug/rcode.exe`，**不在**项目 `target/`。别再去项目目录找 exe。
+5. 服务默认 `127.0.0.1:7878`；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
+6. 后台任务里的长驻服务可能被宿主在轮次结束时回收，报 `exit 1` 且 stderr 为空时先查端口和进程再判断，不要当成崩溃去改代码。长时间测试建议用户自己在终端启动。
 
 ## 2. 产品边界
 
@@ -24,7 +25,7 @@
 ## 3. 分层与模块职责
 
 ```
-浏览器 (web/app.js)  --SSE/REST-->  api.rs
+浏览器 (web/*.js)    --SSE/REST-->  api.rs
                                       |
              +------------------------+---------------------------+
              |                        |                           |
@@ -54,6 +55,7 @@
 | `session.rs` | Agent 构建与缓存、`AgentEvent` → `WireEvent`、取消、上下文恢复 | 文件 IO 细节 |
 | `tools.rs` | 工具组装、审批门、快照 diff、平台命令工具 | HTTP |
 | `workspace.rs` | 路径安全、树、预览、diff 计算 | 会话状态 |
+| `export.rs` | 会话导出：`AgentMessage` 流 → Markdown 转录、文件名与 Content-Disposition | 事件流、HTTP |
 | `skills.rs` | `.agents/skills` 发现、frontmatter 解析、`load_skill` 工具 | MCP、网络 |
 | `mcp.rs` | `.agents/mcp.json` 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配 | 会话状态、UI |
 | `capabilities.rs` | 装配提示词片段 + 额外工具、静态发现报告、事件 payload | IO 细节 |
@@ -120,8 +122,8 @@
 
 1. `src/protocol.rs` — 若新增了数据结构或请求体，加类型；
 2. 发射方（`session.rs::map_agent_event` / `tools.rs` / `api.rs`）— `bus.emit("kind", json!({...}))`；
-3. `web/app.js` 的 `EVENT_KINDS` 数组 — SSE 是按 `addEventListener(kind)` 逐个注册的，**没列进来的事件浏览器收不到**；
-4. `web/app.js` 的 `applyEvent` `switch` — 加渲染分支；
+3. `web/core.js` 的 `EVENT_KINDS` 数组 — SSE 是按 `addEventListener(kind)` 逐个注册的，**没列进来的事件浏览器收不到**；
+4. `web/transcript.js` 的 `applyEvent` `switch` — 加渲染分支；
 5. `web/style.css` — 新卡片/状态的样式；
 6. `README.md` 的事件表 — 补一行；
 7. 若事件代表运行态变化，确认 `setState` / `replay_end` 的状态恢复逻辑仍正确。
@@ -133,8 +135,8 @@
 - **加工具**：在 `tools.rs::build_tools` 里 `create_*_tool(&ctx, ...)` 加入 `raw`，`GuardedTool` 会自动包装；判断是否需要进 `needs_approval`；若会改文件，扩展 `GuardedTool::snapshot`（当前只识别 `write` / `edit` 且依赖 `params["path"]`）才能生成 diff；同步 `README.md` 与 `DEFAULT_SYSTEM_PROMPT` 的工具列表。
 - **加 provider**：在 `session.rs::build_agent` 的 `(provider, model)` 分支里加；`provider` 必须能转成 `Arc<dyn Provider>`，模型用 `Model::new(...)` 并配好 `Api`；同时把新值加进设置页 `renderSettingsList` 的 provider 下拉（`models.provider` 是自由文本，DB 不校验枚举）。注意 `make_stream_fn` 负责把 async `stream_simple` 桥接到同步 `StreamFn`（返回 consumer 立刻交回、spawn 任务推事件），换 provider 不要破坏这个桥。
 - **加 REST 接口**：`api.rs::router` 注册路由，返回 `Result<Json<Value>, ApiError>`（错误统一 400 + `{"error":...}`）；文件相关一律走 `workspace_path()` + `safe_join`。
-- **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`WorkspaceDb::rename` / `delete_session` 三表事务）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写库）、`web/app.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
-- **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `protocol.rs`（`AppConfig` + `Default`、`ConfigView`/`ConfigPatch` 若兼容接口也要支持、`SettingsView` / `SettingsPatch`）、`store.rs`（`seed` 里 `INSERT OR IGNORE` 默认值、`effective_config()` / `settings_view()` 读取，数值类走 `clamp_*` 兜底）、`api.rs`（`put_settings` 的 `kv` 组装 + `put_config`，都经 `clamp_timeout_secs` / `clamp_retry_attempts` / `clamp_retry_interval_secs` 之类的校验）、设置页 `index.html` 表单 + `web/app.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。改完必须 `refresh_config()` + invalidate 所有 Agent 才能生效。
+- **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`WorkspaceDb::rename` / `delete_session` 三表事务）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写库）、`web/sessions.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
+- **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `protocol.rs`（`AppConfig` + `Default`、`ConfigView`/`ConfigPatch` 若兼容接口也要支持、`SettingsView` / `SettingsPatch`）、`store.rs`（`seed` 里 `INSERT OR IGNORE` 默认值、`effective_config()` / `settings_view()` 读取，数值类走 `clamp_*` 兜底）、`api.rs`（`put_settings` 的 `kv` 组装 + `put_config`，都经 `clamp_timeout_secs` / `clamp_retry_attempts` / `clamp_retry_interval_secs` 之类的校验）、设置页 `index.html` 表单 + `web/settings.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。改完必须 `refresh_config()` + invalidate 所有 Agent 才能生效。
 - **改设置面板**：模型/工作区列表由 `renderSettingsList()` 渲染，`data-kind` / `data-idx` / `data-field` 三个属性驱动就地编辑；重渲染会重建 DOM，所以输入值必须实时写回 `S.settings`（`oninput` / `onchange`），否则「设为当前」「删除」后用户填写的内容会丢。新增行要给一个非空临时 id，否则无法被设为当前。
 - **改 `faux` 演示**：`demo_steps` 里每个 `FauxStep` 对应一次 `stream_simple` 调用（一次工具回合 = 一步），改动步数要确认最后一轮仍是文本回复，否则 Agent 可能不停调用工具；每次 prompt 前会 `script.set_responses(...)` 重置共享队列。
 - **改技能 / MCP**：`skills.rs` 只做发现与解析（`split_frontmatter` 是极简实现，只取标量字符串和 `>` / `|` 折叠值，别为两个键引入 YAML 依赖）；`mcp.rs` 做配置解析、两种 transport 的 JSON-RPC 和工具适配；`capabilities.rs` 做装配与静态报告。新增 transport 要保持 `Client::request(method, params, expect, timeout)` 单一入口，并同步 `configs_view` 的脱敏视图与 README 支持矩阵。新增能力工具必须明确 `wrap_tool` 的 `force_approval`，且系统提示词片段要追加到 `cfg.system_prompt` 之后——用户自定义提示词不能丢掉能力目录。新增事件按第 6 节清单同步前端。
@@ -164,7 +166,7 @@
 | `Cannot set properties of null (setting 'innerHTML')` | 审批卡片被 `approval_resolved` 抢先全量替换（见不变量 6） |
 | `JoinHandle polled after completion` / 没有 `status idle` | `select!` 后重复 poll 已完成 handle（见不变量 9） |
 | `shell_unavailable: bash not found` | Windows 无 Git Bash；按平台策略走 PowerShell/CMD（见第 5 节） |
-| 改了 `web/app.js` 页面没变化 | 忘记 `cargo build` + 重启 |
+| 改了 `web/` 下任一文件页面没变化 | 忘记 `cargo build` + 重启 |
 | 设置页字段显示旧值 / 绝对路径变成记录 id | 浏览器缓存了上一版 `app.js` 或 `/api/settings` JSON；先查库与接口确认数据正确，再 `Ctrl+F5`，并确认 `no_store` 中间件与 `__ASSET_V__` 还在 |
 | 界面显示 `\\?\D:\...` | `canonicalize()` 的 verbatim 路径，用 `main.rs` 的回落逻辑 |
 | 回放后出现还能点的「允许执行」 | `S.replaying` / `replay_end` 逻辑被破坏（见不变量 7） |
@@ -187,7 +189,8 @@
 
 提交/交付前逐项确认：
 
-- [ ] `cargo build` 通过、无新增警告；改过 JS 时 `node --check web/app.js` 通过。
+- [ ] `cargo build` 通过、无新增警告；改过 JS 时对 `web/` 下全部 JS 跑 `node --check`（core / markdown / transcript / panels / sessions / settings / app）。
+- [ ] 前端拆分未被破坏：新增 JS 文件已同步加进 `asset_version()` 的数组、api.rs 的路由与 index.html 的 `<script>` 加载序列（core 最先、app.js 最后）。
 - [ ] `events` 表仍 append-only、seq 单调、先写库再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`（本次新增 `agents_loaded`）。
 - [ ] `.agents` 仍在 `build_agent()` 装配、经 invalidate 刷新；MCP 工具强制审批、名称 sanitize/去重、`env`/`headers` 不回显；能力发现失败不阻断 Agent 构建，stdio 子进程随 Agent 回收。
 - [ ] 审批门覆盖新增的敏感工具；审批卡片渲染仍然幂等、null-safe。
