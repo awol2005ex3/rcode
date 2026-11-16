@@ -130,9 +130,56 @@ function renderSettingsList() {
   });
 }
 
+/// Load the auth view into the 登录 tab (admin only). Fields are masked by the
+/// server: password is never returned, so the input stays blank = "keep".
+async function loadAuthSettings() {
+  if (!isAdmin()) return;
+  try {
+    const a = await api('/api/auth/settings');
+    $('#auth-enabled').checked = !!a.enabled;
+    $('#auth-admin-user').value = a.admin_user || 'admin';
+    $('#auth-admin-pass').value = '';
+    $('#auth-user-mode').value = a.user_mode || 'cas';
+    $('#auth-ttl').value = a.session_ttl_secs || 43200;
+    $('#cas-server-url').value = a.cas.server_url || '';
+    $('#cas-login-path').value = a.cas.login_path || '/login';
+    $('#cas-validate-path').value = a.cas.validate_path || '/validate';
+    $('#cas-logout-path').value = a.cas.logout_path || '/logout';
+    $('#cas-service-path').value = a.cas.service_path || '/api/auth/cas/callback';
+    $('#cas-srcsys').value = a.cas.srcsys || '';
+    $('#cas-tls-reject').checked = a.cas.tls_reject !== false;
+  } catch (err) {
+    appendNote(`读取登录配置失败：${err.message}`, 'error');
+  }
+}
+
+/// Build the auth patch from the form and PUT it to the dedicated endpoint.
+async function saveAuthSettings() {
+  if (!isAdmin()) return;
+  const patch = {
+    enabled: $('#auth-enabled').checked,
+    admin_user: $('#auth-admin-user').value.trim(),
+    admin_password: $('#auth-admin-pass').value,
+    user_mode: $('#auth-user-mode').value,
+    session_ttl_secs: Number($('#auth-ttl').value) || 43200,
+    cas_server_url: $('#cas-server-url').value.trim(),
+    cas_login_path: $('#cas-login-path').value.trim(),
+    cas_validate_path: $('#cas-validate-path').value.trim(),
+    cas_logout_path: $('#cas-logout-path').value.trim(),
+    cas_service_path: $('#cas-service-path').value.trim(),
+    cas_srcsys: $('#cas-srcsys').value.trim(),
+    cas_tls_reject: $('#cas-tls-reject').checked,
+  };
+  await api('/api/auth/settings', { method: 'PUT', body: JSON.stringify(patch) });
+  $('#auth-admin-pass').value = '';
+  await loadAuth();
+}
+
 async function openSettings() {
+  if (!isAdmin()) return; // settings are admin-only; regular users never see them
   try {
     S.settings = await api('/api/settings');
+    await loadAuthSettings();
     $('#cfg-auto').checked = !!S.settings.auto_approve;
     $('#cfg-connect-timeout').value = S.settings.connect_timeout_secs ?? 30;
     $('#cfg-idle-timeout').value = S.settings.stream_idle_timeout_secs ?? 90;
@@ -180,11 +227,16 @@ async function saveSettings() {
   };
   try {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });
+    // Login config lives in its own endpoint (secrets are never part of the
+    // whole-settings payload). Save it in the same action so "保存配置" is the
+    // single place an admin configures everything.
+    await saveAuthSettings();
     $('#settings').classList.add('hidden');
     await loadConfig();
     await loadSessions();
     await loadTree();
     await loadCapabilities();
+    applyAuthUI();
     appendNote('配置已保存，下一次提问起生效');
   } catch (err) {
     $('#cfg-status').textContent = `保存失败：${err.message}`;

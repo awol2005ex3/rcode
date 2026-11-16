@@ -9,9 +9,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
+use axum::extract::FromRef;
+use axum::extract::FromRequestParts;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, PRAGMA, HeaderValue};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, PRAGMA, SET_COOKIE, HeaderValue};
+use axum::http::request::Parts;
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response, sse::Event, sse::KeepAlive, sse::Sse};
 use axum::{Json, Router, routing::get};
@@ -21,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::auth::{self, AuthConfig, AuthRuntime, AuthView, Principal};
 use crate::context_stats;
 use crate::events::EventBus;
 use crate::protocol::{
@@ -53,6 +57,10 @@ pub struct AppState {
     /// In-flight chunked uploads keyed by `upload_id`; lives outside the
     /// workspace so half-uploaded blobs are never visible in the file tree.
     pub uploads: tokio::sync::Mutex<HashMap<String, crate::workspace::UploadSession>>,
+    /// Auth config + revoked tickets. Config is a DB-backed projection kept in
+    /// memory; runtime revocations are process-local (a restart logs everyone out).
+    pub auth: RwLock<AuthConfig>,
+    pub auth_runtime: std::sync::Mutex<AuthRuntime>,
     pub addr: String,
 }
 
@@ -64,23 +72,115 @@ impl AppState {
     pub async fn workspace_db(&self, id: &str) -> Option<Arc<WorkspaceDb>> {
         self.workspaces.read().await.get(id).cloned()
     }
+
+    /// Workspace root for a given identity. Only regular users are locked to
+    /// `/tmp/<username>/workspace`; admin uses the configured active workspace.
+    /// For a locked user the directory + workspace row + DB handle are created
+    /// on first use, so no setup step is required by the admin.
+    pub async fn workspace_for(&self, user: &Principal) -> anyhow::Result<PathBuf> {
+        if user.is_admin() {
+            return Ok(self.workspace_path().await);
+        }
+        let name = safe_username(&user.username);
+        let root = std::env::temp_dir().join(&name).join("workspace");
+        let ws = self.global.ensure_workspace(&root, &format!("{} 的工作区", user.username))?;
+        {
+            let mut dbs = self.workspaces.write().await;
+            if !dbs.contains_key(&ws.id) {
+                dbs.insert(ws.id.clone(), Arc::new(WorkspaceDb::open(&ws)?));
+            }
+        }
+        Ok(root)
+    }
+
+    /// A principal may only touch a session it owns. Returns false for unowned
+    /// (pre-auth) sessions once auth is enabled — including for admin.
+    pub async fn owns_session(&self, user: &Principal, session_id: &str) -> anyhow::Result<bool> {
+        let enforced = self.auth.read().await.enabled;
+        if !enforced {
+            return Ok(true);
+        }
+        Ok(self.global.session_owner(session_id)?.as_deref() == Some(user.username.as_str()))
+    }
+}
+
+/// Keep the locked directory name a single safe path component (no traversal).
+fn safe_username(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() { "user".into() } else { cleaned }
+}
+
+/// Auth-free requests get an implicit admin so old installs behave identically.
+fn implicit_principal(cfg: &AuthConfig) -> Principal {
+    Principal::new("admin", "admin", "local", cfg.session_ttl_secs)
+}
+
+/// axum extractor: resolves the signed-cookie identity (or implicit admin when
+/// auth is off) and rejects unauthenticated API calls with 401.
+#[derive(Clone)]
+pub struct CurrentUser(pub Principal);
+
+impl<S> FromRequestParts<S> for CurrentUser
+where
+    S: Send + Sync,
+    SharedState: axum::extract::FromRef<S>,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // auth_gate already resolved and injected the identity for every
+        // protected route; just read it back.
+        if let Some(p) = parts.extensions.get::<Principal>() {
+            return Ok(CurrentUser(p.clone()));
+        }
+        // Auth routes themselves are public but may still want the identity.
+        let state = SharedState::from_ref(state);
+        let cfg = state.auth.read().await.clone();
+        if !cfg.enabled {
+            return Ok(CurrentUser(implicit_principal(&cfg)));
+        }
+        let token = auth::cookie_value(&parts.headers, auth::AUTH_COOKIE)
+            .ok_or_else(|| ApiError::unauthorized("未登录"))?;
+        let runtime = state.auth_runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let principal = auth::verify_token(&cfg, &runtime, &token)
+            .ok_or_else(|| ApiError::unauthorized("登录已失效，请重新登录"))?;
+        Ok(CurrentUser(principal))
+    }
 }
 
 pub type SharedState = Arc<AppState>;
 
 #[derive(Debug)]
-pub struct ApiError(anyhow::Error);
+pub struct ApiError(anyhow::Error, StatusCode);
 
 impl From<anyhow::Error> for ApiError {
     fn from(value: anyhow::Error) -> Self {
-        Self(value)
+        Self(value, StatusCode::BAD_REQUEST)
+    }
+}
+
+impl ApiError {
+    /// Default 400 helper for the many existing `ApiError::bad(anyhow!(...))` sites.
+    fn bad(msg: impl Into<anyhow::Error>) -> Self {
+        Self(msg.into(), StatusCode::BAD_REQUEST)
+    }
+    /// 401 so the browser can redirect to the login screen.
+    fn unauthorized(msg: impl std::fmt::Display) -> Self {
+        Self(anyhow!("{}", msg), StatusCode::UNAUTHORIZED)
+    }
+    /// 403 for authenticated users who lack the required role.
+    fn forbidden(msg: impl std::fmt::Display) -> Self {
+        Self(anyhow!("{}", msg), StatusCode::FORBIDDEN)
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
-            StatusCode::BAD_REQUEST,
+            self.1,
             Json(json!({ "error": format!("{:#}", self.0) })),
         )
             .into_response()
@@ -92,6 +192,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/core.js", get(core_js))
+        .route("/login.js", get(login_js))
         .route("/markdown.js", get(markdown_js))
         .route("/transcript.js", get(transcript_js))
         .route("/panels.js", get(panels_js))
@@ -154,8 +255,74 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/git/create-branch", axum::routing::post(git_create_branch))
         .route("/api/git/discard", axum::routing::post(git_discard))
         .route("/api/git/generate-message", axum::routing::post(git_generate_message))
-        .with_state(state)
+        // auth: public session probe + login endpoints, CAS flow, logout
+        .route("/api/auth/session", get(auth_session))
+        .route("/api/auth/login", axum::routing::post(auth_login))
+        .route("/api/auth/logout", axum::routing::post(auth_logout))
+        .route("/api/auth/settings", get(auth_get_settings).put(auth_put_settings))
+        .route("/api/auth/cas/login", get(auth_cas_login))
+        .route("/api/auth/cas/callback", get(auth_cas_callback))
+        .route("/api/auth/cas/test", axum::routing::post(auth_cas_test))
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, auth_gate))
         .layer(middleware::from_fn(no_store))
+}
+
+/// Gate every `/api/*` call. Auth routes and static assets stay public so the
+/// login screen can load. With auth off everything is an implicit admin. The
+/// resolved principal is put in extensions for `CurrentUser` to pick up.
+async fn auth_gate(State(state): State<SharedState>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    // Auth endpoints are public EXCEPT /api/auth/settings (admin-only config).
+    let public = path.starts_with("/api/auth/") && path != "/api/auth/settings";
+    if !path.starts_with("/api/") || public {
+        return next.run(req).await;
+    }
+    let cfg = state.auth.read().await.clone();
+    let principal = if !cfg.enabled {
+        implicit_principal(&cfg)
+    } else {
+        let token = auth::cookie_value(req.headers(), auth::AUTH_COOKIE);
+        let had_cookie = token.is_some();
+        let verified = {
+            let runtime = state.auth_runtime.lock().unwrap_or_else(|e| e.into_inner());
+            token.and_then(|t| auth::verify_token(&cfg, &runtime, &t))
+        };
+        match verified {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "[AUTH-DBG] GATE 401: {} {} (had_cookie={})",
+                    req.method(),
+                    path,
+                    had_cookie
+                );
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "未登录或登录已失效" })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    // Settings-style endpoints are admin-only. Model/role switching via
+    // `/api/config` PUT is also privileged; GET stays readable for the topbar.
+    let admin_only = path == "/api/settings"
+        || path == "/api/auth/settings"
+        || path == "/api/roles/reset"
+        || path == "/api/agents/mcp-tools"
+        || (path == "/api/config" && req.method() == axum::http::Method::PUT)
+        || (path == "/api/agents" && req.method() == axum::http::Method::POST)
+        || (path.starts_with("/api/workspaces/") && path.ends_with("/activate"));
+    if admin_only && !principal.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "仅管理员可执行此操作" })),
+        )
+            .into_response();
+    }
+    req.extensions_mut().insert(principal);
+    next.run(req).await
 }
 
 /// Web assets are baked into the binary, so their URLs never change between
@@ -171,6 +338,316 @@ async fn no_store(req: Request, next: Next) -> Response {
 }
 
 // ---------------------------------------------------------------------------
+// authentication (public endpoints)
+// ---------------------------------------------------------------------------
+
+/// Current login state — always public so the SPA can decide whether to show
+/// the login screen. Never exposes secrets.
+async fn auth_session(
+    State(state): State<SharedState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<AuthView>, ApiError> {
+    let cfg = state.auth.read().await.clone();
+    let principal = if !cfg.enabled {
+        Some(implicit_principal(&cfg))
+    } else {
+        let raw = auth::cookie_value(&headers, auth::AUTH_COOKIE);
+        let got = raw.clone().and_then(|t| {
+            let rt = state.auth_runtime.lock().unwrap_or_else(|e| e.into_inner());
+            auth::verify_token(&cfg, &rt, &t)
+        });
+        eprintln!(
+            "[AUTH-DBG] session: has_cookie={} authed={}",
+            raw.is_some(),
+            got.is_some()
+        );
+        got
+    };
+    Ok(Json(AuthView::from_config(&cfg, principal.as_ref())))
+}
+
+/// Admin-only auth configuration view (secrets masked / omitted).
+async fn auth_get_settings(
+    State(state): State<SharedState>,
+    _user: CurrentUser,
+) -> Result<Json<AuthView>, ApiError> {
+    let cfg = state.auth.read().await.clone();
+    Ok(Json(AuthView::from_config(&cfg, None)))
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthSettingsPatch {
+    enabled: bool,
+    admin_user: Option<String>,
+    /// empty = keep current password; "-" = clear; otherwise set new
+    admin_password: Option<String>,
+    user_mode: Option<String>,
+    session_ttl_secs: Option<u64>,
+    cas_server_url: Option<String>,
+    cas_login_path: Option<String>,
+    cas_validate_path: Option<String>,
+    cas_logout_path: Option<String>,
+    cas_service_path: Option<String>,
+    cas_srcsys: Option<String>,
+    cas_tls_reject: Option<bool>,
+}
+
+/// Saving auth settings: enforce that enabling requires an admin password,
+/// generate the signing secret on first enable, then persist and refresh the
+/// in-memory projection so the next request sees the new policy.
+async fn auth_put_settings(
+    State(state): State<SharedState>,
+    _user: CurrentUser,
+    Json(patch): Json<AuthSettingsPatch>,
+) -> Result<Json<AuthView>, ApiError> {
+    let mut cfg = state.auth.read().await.clone();
+    cfg.enabled = patch.enabled;
+    if let Some(u) = patch.admin_user {
+        let u = u.trim().to_string();
+        if !u.is_empty() { cfg.admin_user = u; }
+    }
+    match patch.admin_password {
+        Some(p) if p == "-" => {
+            cfg.admin_salt.clear();
+            cfg.admin_hash.clear();
+        }
+        Some(p) if !p.is_empty() => {
+            cfg.admin_salt = auth::random_hex(16);
+            cfg.admin_hash = auth::hash_password(&cfg.admin_salt, &p);
+        }
+        _ => {}
+    }
+    if let Some(m) = patch.user_mode { cfg.user_mode = m; }
+    if let Some(t) = patch.session_ttl_secs {
+        cfg.session_ttl_secs = t.clamp(300, 30 * 24 * 3600);
+    }
+    if let Some(v) = patch.cas_server_url { cfg.cas_server_url = v.trim().to_string(); }
+    if let Some(v) = patch.cas_login_path { if !v.trim().is_empty() { cfg.cas_login_path = v; } }
+    if let Some(v) = patch.cas_validate_path { if !v.trim().is_empty() { cfg.cas_validate_path = v; } }
+    if let Some(v) = patch.cas_logout_path { if !v.trim().is_empty() { cfg.cas_logout_path = v; } }
+    if let Some(v) = patch.cas_service_path { if !v.trim().is_empty() { cfg.cas_service_path = v; } }
+    if let Some(v) = patch.cas_srcsys { cfg.cas_srcsys = v.trim().to_string(); }
+    if let Some(v) = patch.cas_tls_reject { cfg.cas_tls_reject = v; }
+
+    // Opening login requires an admin password and a signing secret.
+    if cfg.enabled {
+        if !cfg.admin_configured() {
+            return Err(ApiError::bad(anyhow!("启用登录前必须设置 admin 密码")));
+        }
+        if cfg.user_mode == "cas" && !cfg.cas_configured() {
+            return Err(ApiError::bad(anyhow!("普通用户使用 CAS 登录，请先填写 CAS 服务器地址")));
+        }
+        if cfg.secret.is_empty() {
+            cfg.secret = auth::random_hex(32);
+        }
+    }
+    if cfg.user_mode != "cas" {
+        return Err(ApiError::bad(anyhow!("当前仅支持 cas 普通用户登录模式")));
+    }
+    state.global.set_auth_config(&cfg)?;
+    *state.auth.write().await = cfg.clone();
+    Ok(Json(AuthView::from_config(&cfg, None)))
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginBody {
+    username: String,
+    password: String,
+}
+
+/// Admin signs in with the configured username + password hash.
+async fn auth_login(
+    State(state): State<SharedState>,
+    Json(body): Json<LoginBody>,
+) -> Result<Response, ApiError> {
+    let cfg = state.auth.read().await.clone();
+    if !cfg.enabled {
+        return Err(ApiError::bad(anyhow!("未启用登录")));
+    }
+    if body.username.trim() != cfg.admin_user || !auth::verify_password(&cfg, &body.password) {
+        return Err(ApiError::unauthorized("用户名或密码错误"));
+    }
+    let principal = Principal::new(cfg.admin_user.clone(), "admin", "local", cfg.session_ttl_secs);
+    let token = auth::issue_token(&cfg, &principal);
+    Ok((
+        StatusCode::OK,
+        [(SET_COOKIE, auth::set_cookie(&cfg, &token))],
+        Json(AuthView::from_config(&cfg, Some(&principal))),
+    )
+        .into_response())
+}
+
+async fn auth_logout(
+    State(state): State<SharedState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let cfg = state.auth.read().await.clone();
+    if let Some(token) = auth::cookie_value(&headers, auth::AUTH_COOKIE) {
+        let jti = {
+            let rt = state.auth_runtime.lock().unwrap_or_else(|e| e.into_inner());
+            auth::verify_token(&cfg, &rt, &token).map(|p| p.jti)
+        };
+        if let Some(jti) = jti {
+            state
+                .auth_runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke(&jti);
+        }
+    }
+    Ok((
+        StatusCode::OK,
+        [(SET_COOKIE, auth::clear_cookie())],
+        Json(json!({ "ok": true })),
+    )
+        .into_response())
+}
+
+/// Redirect the browser to the CAS server. The callback URL is derived from
+/// the request Host so it matches `service` at validation time.
+async fn auth_cas_login(
+    State(state): State<SharedState>,
+    Query(query): Query<RedirectQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let cfg = state.auth.read().await.clone();
+    if !cfg.enabled || cfg.user_mode != "cas" || !cfg.cas_configured() {
+        return Err(ApiError::bad(anyhow!("未配置 CAS 登录")));
+    }
+    let service = auth::service_url(&headers, &cfg);
+    let mut cookies = vec![auth::set_redirect_cookie(
+        &query.redirect.unwrap_or_default(),
+    )];
+    // If already signed in, skip the CAS round-trip.
+    if let Some(token) = auth::cookie_value(&headers, auth::AUTH_COOKIE) {
+        if auth::verify_token(&cfg, &state.auth_runtime.lock().unwrap(), &token).is_some() {
+            let dest = auth::safe_redirect(auth::cookie_value(&headers, auth::REDIRECT_COOKIE));
+            return Ok(redirect_with(&dest, cookies));
+        }
+    }
+    let _ = &mut cookies;
+    let login_url = cfg.cas_login_url(&service);
+    eprintln!(
+        "[AUTH-DBG] cas/login: redirecting to CAS, service={} url={}",
+        service, login_url
+    );
+    Ok(redirect_with(&login_url, vec![]))
+}
+
+#[derive(Debug, Deserialize)]
+struct RedirectQuery {
+    redirect: Option<String>,
+}
+
+/// CAS callback: validate `ticket`, then mint a local signed cookie with the
+/// CAS username as a regular (non-admin) user.
+async fn auth_cas_callback(
+    State(state): State<SharedState>,
+    Query(query): Query<CasCallbackQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let cfg = state.auth.read().await.clone();
+    if !cfg.enabled || !cfg.cas_configured() {
+        return Err(ApiError::bad(anyhow!("未配置 CAS 登录")));
+    }
+    let ticket = query.ticket.ok_or_else(|| ApiError::bad(anyhow!("缺少 ticket")))?;
+    let service = auth::service_url(&headers, &cfg);
+    eprintln!(
+        "[AUTH-DBG] callback: ticket={}... service={}",
+        &ticket[..ticket.len().min(10)],
+        service
+    );
+    let username = {
+        // Short lock for the cache lookup — never hold the std MutexGuard
+        // across the async CAS request below (that would make the future !Send).
+        let cached = state
+            .auth_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cached_ticket(&ticket);
+        match cached {
+            Some(u) => {
+                eprintln!("[AUTH-DBG] callback: ticket cache hit -> {}", u);
+                u
+            }
+            None => {
+                let u = match auth::cas_validate(&cfg, &service, &ticket).await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        eprintln!("[AUTH-DBG] callback: VALIDATE FAILED: {}", e);
+                        return Err(ApiError::bad(anyhow!(e)));
+                    }
+                };
+                eprintln!("[AUTH-DBG] callback: validate OK -> {}", u);
+                state
+                    .auth_runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cache_ticket(&ticket, &u);
+                u
+            }
+        }
+    };
+    let principal = Principal::new(username, "user", "cas", cfg.session_ttl_secs);
+    let token = auth::issue_token(&cfg, &principal);
+    let dest = auth::safe_redirect(auth::cookie_value(&headers, auth::REDIRECT_COOKIE));
+    eprintln!(
+        "[AUTH-DBG] callback: minted token(len={}) for {}, redirect -> {}",
+        token.len(),
+        principal.username,
+        dest
+    );
+    // NOTE: axum's `[(HeaderName, String); N]` IntoResponse uses HeaderMap::insert,
+    // so two SET_COOKIE entries would overwrite each other and the auth cookie
+    // would never reach the browser. `redirect_with` appends headers instead.
+    let cookies = vec![
+        auth::set_cookie(&cfg, &token),
+        format!("{}=; Path=/; Max-Age=0", auth::REDIRECT_COOKIE),
+    ];
+    eprintln!(
+        "[AUTH-DBG] callback: emitting {} Set-Cookie headers, auth cookie prefix={}...",
+        cookies.len(),
+        &cookies[0][..cookies[0].len().min(24)]
+    );
+    Ok(redirect_with(&dest, cookies))
+}
+
+#[derive(Debug, Deserialize)]
+struct CasCallbackQuery {
+    ticket: Option<String>,
+}
+
+/// Admin-only connectivity test: send a dummy ticket to `/validate`. A healthy
+/// CAS returns `no\n\n`; reaching it at all means the URL is reachable.
+async fn auth_cas_test(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    if !user.0.is_admin() {
+        return Err(ApiError::forbidden("仅管理员可执行此操作"));
+    }
+    let cfg = state.auth.read().await.clone();
+    if !cfg.cas_configured() {
+        return Err(ApiError::bad(anyhow!("请先填写 CAS 服务器地址")));
+    }
+    match auth::cas_validate(&cfg, "http://rcode-cas-test", "__rcode_test__").await {
+        Ok(u) => Ok(Json(json!({ "ok": true, "note": format!("CAS 可连接（测试返回用户 {u}）") }))),
+        Err(e) if e.contains("no") => Ok(Json(json!({ "ok": true, "note": "CAS 可连接" }))),
+        Err(e) => Err(ApiError::bad(anyhow!("CAS 连接失败：{e}"))),
+    }
+}
+
+fn redirect_with(location: &str, cookies: Vec<String>) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::FOUND)
+        .header(axum::http::header::LOCATION, location);
+    for c in cookies {
+        builder = builder.header(SET_COOKIE, c);
+    }
+    builder.body(axum::body::Body::empty()).unwrap_or_else(|_| StatusCode::FOUND.into_response())
+}
+
+// ---------------------------------------------------------------------------
 // static assets
 // ---------------------------------------------------------------------------
 
@@ -181,10 +658,11 @@ async fn no_store(req: Request, next: Next) -> Response {
 fn asset_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-    let assets: [&[u8]; 10] = [
+    let assets: [&[u8]; 11] = [
         include_str!("../web/index.html").as_bytes(),
         include_str!("../web/app.js").as_bytes(),
         include_str!("../web/core.js").as_bytes(),
+        include_str!("../web/login.js").as_bytes(),
         include_str!("../web/markdown.js").as_bytes(),
         include_str!("../web/transcript.js").as_bytes(),
         include_str!("../web/panels.js").as_bytes(),
@@ -222,6 +700,10 @@ async fn app_js() -> Response {
 
 async fn core_js() -> Response {
     js_response(include_str!("../web/core.js"))
+}
+
+async fn login_js() -> Response {
+    js_response(include_str!("../web/login.js"))
 }
 
 async fn markdown_js() -> Response {
@@ -530,8 +1012,8 @@ async fn reset_roles(State(state): State<SharedState>) -> Result<Json<ConfigView
 /// Read-only discovery report. Deliberately does NOT connect to MCP servers:
 /// the panel must stay fast and must never spawn user-configured processes
 /// just because someone opened a tab.
-async fn get_agents(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn get_agents(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::capabilities::report(&workspace)))
 }
 
@@ -550,7 +1032,7 @@ async fn reload_agents(State(state): State<SharedState>) -> Result<Json<Value>, 
 /// or open an HTTP session — but only because the user explicitly asked; the
 /// connection is dropped again once the list is returned.
 async fn list_mcp_tools(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let name = body
@@ -559,7 +1041,7 @@ async fn list_mcp_tools(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("缺少 name 参数"))?
         .to_string();
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     let cfg = state.config.read().await.clone();
     let timeout = Duration::from_secs(cfg.connect_timeout_secs.max(60));
     let tools = crate::mcp::list_server_tools(&workspace, &name, timeout)
@@ -575,7 +1057,7 @@ async fn activate_workspace(
     let ws = state
         .global
         .workspace_by_id(&id)?
-        .ok_or_else(|| ApiError(anyhow!("工作区 {id} 不存在")))?;
+        .ok_or_else(|| ApiError::bad(anyhow!("工作区 {id} 不存在")))?;
     state.global.set_config("active_workspace_id", &id)?;
     refresh_config(&state).await?;
     Ok(Json(json!({ "ok": true, "workspace": ws })))
@@ -585,55 +1067,99 @@ async fn activate_workspace(
 // sessions
 // ---------------------------------------------------------------------------
 
-async fn find_session(state: &SharedState, id: &str) -> Result<Arc<Session>, ApiError> {
+async fn find_session(
+    state: &SharedState,
+    id: &str,
+    user: &Principal,
+) -> Result<Arc<Session>, ApiError> {
+    if !state.owns_session(user, id).await? {
+        return Err(ApiError::forbidden("无权访问其他用户的会话"));
+    }
     state
         .sessions
         .read()
         .await
         .get(id)
         .cloned()
-        .ok_or_else(|| ApiError(anyhow!("会话 {id} 不存在")))
+        .ok_or_else(|| ApiError::bad(anyhow!("会话 {id} 不存在")))
 }
 
-/// Sessions are grouped by workspace; every registered workspace gets a group,
-/// even when it has no sessions yet.
-async fn list_sessions(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+/// Sessions are grouped by workspace. With auth on, each user sees only the
+/// sessions they own (admin included); regular users additionally see only
+/// their single locked workspace group. With auth off behaviour is unchanged.
+async fn list_sessions(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let enforced = state.auth.read().await.enabled;
     let workspaces = state.global.workspaces()?;
     let (_, active_id) = state.global.active_ids()?;
+    // A regular user is pinned to one workspace; compute its id once.
+    let locked_id = if enforced && !user.0.is_admin() {
+        let root = state.workspace_for(&user.0).await?;
+        state.global.ensure_workspace(&root, "workspace")?.id
+    } else {
+        String::new()
+    };
     let dbs = state.workspaces.read().await;
     let mut groups = Vec::new();
     for w in &workspaces {
+        if !locked_id.is_empty() && w.id != locked_id {
+            continue;
+        }
         let sessions = match dbs.get(&w.id) {
             Some(db) => db.list_sessions()?,
             None => Vec::new(),
+        };
+        // Ownership filter: unowned (pre-auth) sessions are hidden once auth is
+        // on, including from admin — "everyone sees only their own".
+        let sessions: Vec<_> = if enforced {
+            sessions
+                .into_iter()
+                .filter(|m| {
+                    state
+                        .global
+                        .session_owner(&m.id)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some(user.0.username.as_str())
+                })
+                .collect()
+        } else {
+            sessions
         };
         groups.push(json!({
             "id": w.id,
             "name": w.name,
             "path": w.path,
-            "active": w.id == active_id,
+            "active": w.id == active_id || w.id == locked_id,
             "sessions": sessions,
         }));
     }
+    let effective_active = if locked_id.is_empty() { active_id } else { locked_id };
     Ok(Json(json!({
         "groups": groups,
-        "active_workspace_id": active_id,
+        "active_workspace_id": effective_active,
     })))
 }
 
 async fn create_session(
     State(state): State<SharedState>,
+    user: CurrentUser,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, ws_id) = state.global.active_ids()?;
+    // Regular users always create in their locked workspace; admin uses the
+    // global active workspace.
+    let root = state.workspace_for(&user.0).await?;
     let ws = state
         .global
-        .workspace_by_id(&ws_id)?
-        .ok_or_else(|| ApiError(anyhow!("当前工作区不存在")))?;
+        .ensure_workspace(&root, "workspace")?;
+    let ws_id = ws.id.clone();
     let db = state
         .workspace_db(&ws_id)
         .await
-        .ok_or_else(|| ApiError(anyhow!("工作区数据库未就绪：{}", ws.path)))?;
+        .ok_or_else(|| ApiError::bad(anyhow!("工作区数据库未就绪：{}", ws.path)))?;
     let cfg = state.global.effective_config()?;
     let meta = SessionMeta {
         id: format!("s-{}", Uuid::new_v4().simple()),
@@ -649,6 +1175,9 @@ async fn create_session(
         workspace: ws.path.clone(),
     };
     db.save_meta(&meta)?;
+    if state.auth.read().await.enabled {
+        state.global.claim_session(&meta.id, &user.0.username)?;
+    }
     let session = Session::new(
         db,
         meta.clone(),
@@ -683,15 +1212,15 @@ fn short_title(text: &str) -> String {
 }
 
 async fn rename_session(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Path(id): Path<String>,
     Json(req): Json<RenameSessionRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let title: String = req.title.trim().chars().take(80).collect();
     if title.is_empty() {
-        return Err(ApiError(anyhow!("会话名称不能为空")));
+        return Err(ApiError::bad(anyhow!("会话名称不能为空")));
     }
-    let session = find_session(&state, &id).await?;
+    let session = find_session(&state, &id, &user.0).await?;
     session.rename(title.clone());
     let mut meta = session.meta.clone();
     meta.title = title;
@@ -700,8 +1229,13 @@ async fn rename_session(
 
 async fn delete_session(
     State(state): State<SharedState>,
+    user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if !state.owns_session(&user.0, &id).await? {
+        return Err(ApiError::forbidden("无权删除其他用户的会话"));
+    }
+    state.global.unclaim_session(&id)?;
     let session = state.sessions.write().await.remove(&id);
     if let Some(session) = session.as_ref() {
         // Abort first: a running agent's tail writes would otherwise leave
@@ -727,10 +1261,10 @@ async fn delete_session(
 /// Reject oversized / empty / non-image attachments before they reach the model.
 fn validate_prompt_image(image: &PromptImage) -> Result<(), ApiError> {
     if image.data.trim().is_empty() {
-        return Err(ApiError(anyhow!("图片内容为空")));
+        return Err(ApiError::bad(anyhow!("图片内容为空")));
     }
     if !image.mime_type.starts_with("image/") {
-        return Err(ApiError(anyhow!(
+        return Err(ApiError::bad(anyhow!(
             "仅支持图片附件（收到 {}）",
             image.mime_type
         )));
@@ -739,7 +1273,7 @@ fn validate_prompt_image(image: &PromptImage) -> Result<(), ApiError> {
     // single attachment cannot carry an unbounded payload.
     let raw_len = image.data.len() * 3 / 4;
     if raw_len > MAX_PROMPT_IMAGE_BYTES {
-        return Err(ApiError(anyhow!(
+        return Err(ApiError::bad(anyhow!(
             "单张图片过大（约 {} MiB），请压缩后重试（上限 {} MiB）",
             raw_len / (1024 * 1024),
             MAX_PROMPT_IMAGE_BYTES / (1024 * 1024)
@@ -749,11 +1283,11 @@ fn validate_prompt_image(image: &PromptImage) -> Result<(), ApiError> {
 }
 
 async fn post_prompt(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Path(id): Path<String>,
     Json(req): Json<PromptRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = find_session(&state, &id).await?;
+    let session = find_session(&state, &id, &user.0).await?;
     let text = req.text.trim().to_string();
     // Images may arrive with or without accompanying text; an image-only prompt
     // gets a short default caption so the model always has some instruction.
@@ -770,10 +1304,10 @@ async fn post_prompt(
         text
     };
     if text.is_empty() {
-        return Err(ApiError(anyhow!("消息不能为空")));
+        return Err(ApiError::bad(anyhow!("消息不能为空")));
     }
     if session.is_running() {
-        return Err(ApiError(anyhow!("该会话正在运行中，请先等待或点击中断")));
+        return Err(ApiError::bad(anyhow!("该会话正在运行中，请先等待或点击中断")));
     }
     if session.current_title() == "新会话" {
         session.rename(short_title(&text));
@@ -793,29 +1327,29 @@ async fn post_prompt(
 }
 
 async fn post_cancel(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = find_session(&state, &id).await?;
+    let session = find_session(&state, &id, &user.0).await?;
     session.cancel().await;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn post_approve(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Path(id): Path<String>,
     Json(req): Json<ApproveRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = find_session(&state, &id).await?;
+    let session = find_session(&state, &id, &user.0).await?;
     let resolved = session.approvals.resolve(&req.request_id, req.allow);
     Ok(Json(json!({ "ok": resolved })))
 }
 
 async fn get_diffs(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = find_session(&state, &id).await?;
+    let session = find_session(&state, &id, &user.0).await?;
     let diffs: Vec<Value> = session
         .bus
         .history_since(0)
@@ -830,10 +1364,10 @@ async fn get_diffs(
 /// `messages` rows (the agent's own context), so a running session exports
 /// everything committed so far without touching the event log.
 async fn export_session(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let session = find_session(&state, &id).await?;
+    let session = find_session(&state, &id, &user.0).await?;
     let messages = session.store.read_messages(&id)?;
     let markdown = crate::export::format_session_markdown(&session.meta, &messages);
     let (ascii, encoded) = crate::export::content_disposition(&session.meta.title);
@@ -853,10 +1387,10 @@ async fn export_session(
 /// against the model window, and the compaction history. Computed on demand
 /// from `messages` + `events`, so it needs no extra storage.
 async fn get_context_stats(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = find_session(&state, &id).await?;
+    let session = find_session(&state, &id, &user.0).await?;
     let cfg = state.config.read().await.clone();
     let stats = context_stats::compute(&session.store, &session.bus, &cfg)?;
     Ok(Json(stats))
@@ -874,11 +1408,11 @@ fn sse_event(event: &WireEvent) -> Event {
 }
 
 async fn sse_events(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Path(id): Path<String>,
     Query(query): Query<SinceQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let session = find_session(&state, &id).await?;
+    let session = find_session(&state, &id, &user.0).await?;
     let running_at_replay = session.is_running();
     let bus: Arc<EventBus> = session.bus.clone();
     let since = query.since.unwrap_or(0);
@@ -939,10 +1473,10 @@ async fn sse_events(
 // ---------------------------------------------------------------------------
 
 async fn get_tree(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::workspace::tree(
         &workspace,
         query.path.as_deref(),
@@ -950,22 +1484,22 @@ async fn get_tree(
 }
 
 async fn get_file(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
-    let path = query.path.ok_or_else(|| ApiError(anyhow!("缺少 path 参数")))?;
+    let workspace = state.workspace_for(&user.0).await?;
+    let path = query.path.ok_or_else(|| ApiError::bad(anyhow!("缺少 path 参数")))?;
     Ok(Json(crate::workspace::read_file(&workspace, &path)?))
 }
 
 /// Stream a workspace file to the browser as a download attachment. The file
 /// name is RFC 5987 encoded so non-ASCII names survive the header.
 async fn download_file(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Query(query): Query<PathQuery>,
 ) -> Result<Response, ApiError> {
-    let workspace = state.workspace_path().await;
-    let rel = query.path.ok_or_else(|| ApiError(anyhow!("缺少 path 参数")))?;
+    let workspace = state.workspace_for(&user.0).await?;
+    let rel = query.path.ok_or_else(|| ApiError::bad(anyhow!("缺少 path 参数")))?;
     let (bytes, mime, name) = crate::workspace::download_file(&workspace, &rel)?;
     let byte_len = bytes.len();
     // ASCII-safe fallback plus the UTF-8 encoded real name.
@@ -1008,10 +1542,10 @@ async fn download_file(
 /// order, `complete` atomically renames it into place, `abort` cleans up.
 /// This keeps any single request tiny instead of buffering a whole file.
 async fn upload_init(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<UploadInitBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     let tmp_dir = workspace.join(".rcode").join("uploads");
     let mut uploads = state.uploads.lock().await;
     let result = crate::workspace::upload_init(
@@ -1032,20 +1566,20 @@ async fn upload_chunk(
 ) -> Result<Json<Value>, ApiError> {
     let upload_id = params
         .upload_id
-        .ok_or_else(|| ApiError(anyhow!("缺少 upload_id")))?;
+        .ok_or_else(|| ApiError::bad(anyhow!("缺少 upload_id")))?;
     let index = params
         .chunk_index
-        .ok_or_else(|| ApiError(anyhow!("缺少 chunk_index")))?;
+        .ok_or_else(|| ApiError::bad(anyhow!("缺少 chunk_index")))?;
     let mut uploads = state.uploads.lock().await;
     crate::workspace::upload_chunk(&mut uploads, &upload_id, index, &body)?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn upload_complete(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<UploadIdBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     let mut uploads = state.uploads.lock().await;
     let result = crate::workspace::upload_complete(&workspace, &mut uploads, &body.upload_id)?;
     Ok(Json(result))
@@ -1062,20 +1596,20 @@ async fn upload_abort(
 
 /// Create a directory (and missing parents) inside the workspace.
 async fn mkdir(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<PathBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::workspace::create_dir(&workspace, &body.path)?))
 }
 
 /// Delete a file or directory (recursive) inside the workspace. This is the
 /// browser's explicit destructive action, confirmed client-side first.
 async fn delete_path(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<PathBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::workspace::delete_path(&workspace, &body.path)?))
 }
 
@@ -1137,16 +1671,16 @@ pub struct GitTargetBody {
     pub target: String,
 }
 
-async fn git_status(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn git_status(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::status(&workspace).await?))
 }
 
 async fn git_diff(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Query(query): Query<GitDiffQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     // Workspace-relative path; safe_join rejects absolute paths and `..`.
     crate::workspace::safe_join(&workspace, &query.path)?;
     if let Some(orig) = query.orig_path.as_deref() {
@@ -1156,40 +1690,40 @@ async fn git_diff(
 }
 
 async fn git_log(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Query(query): Query<GitLogQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::log(&workspace, query.count.unwrap_or(20)).await?))
 }
 
 // --- git mutations (Web UI confirms before calling) ---
 
-async fn git_stage(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn git_stage(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::stage(&workspace).await?))
 }
 
 async fn git_commit(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<GitCommitBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::commit(&workspace, &body.message, body.amend).await?))
 }
 
-async fn git_head_message(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn git_head_message(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::head_message(&workspace).await?))
 }
 
 /// AI-drafted commit message. Uses the active model profile directly (no
 /// Session/Agent), so nothing is written to the session log or message history.
 async fn git_generate_message(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<GitGenerateBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     let cfg = state.config.read().await.clone();
     Ok(Json(crate::git::generate_message(
         &workspace,
@@ -1199,21 +1733,21 @@ async fn git_generate_message(
     ).await?))
 }
 
-async fn git_amend_check(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn git_amend_check(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::amend_check(&workspace).await?))
 }
 
-async fn git_push(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn git_push(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::push(&workspace).await?))
 }
 
 async fn git_stash(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<GitStashBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::stash(
         &workspace,
         body.message.as_deref(),
@@ -1222,49 +1756,49 @@ async fn git_stash(
 }
 
 async fn git_stash_pop(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<GitRefBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::stash_pop(&workspace, &body.ref_).await?))
 }
 
-async fn git_fetch(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn git_fetch(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::fetch(&workspace).await?))
 }
 
-async fn git_pull(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn git_pull(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::pull(&workspace).await?))
 }
 
-async fn git_branches(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+async fn git_branches(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::branches(&workspace).await?))
 }
 
 async fn git_checkout(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<GitTargetBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::checkout(&workspace, &body.target).await?))
 }
 
 async fn git_create_branch(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<GitBranchBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::create_branch(&workspace, &body.branch, body.base.as_deref()).await?))
 }
 
 async fn git_discard(
-    State(state): State<SharedState>,
+    State(state): State<SharedState>, user: CurrentUser,
     Json(body): Json<PathBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let workspace = state.workspace_path().await;
+    let workspace = state.workspace_for(&user.0).await?;
     // Reject absolute paths and `..`.
     crate::workspace::safe_join(&workspace, &body.path)?;
     Ok(Json(crate::git::discard(&workspace, &body.path).await?))

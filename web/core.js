@@ -57,6 +57,11 @@ async function api(path, options = {}) {
   const opts = { headers: { 'content-type': 'application/json' }, ...options };
   const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !path.startsWith('/api/auth/')) {
+    // Session expired: surface the login overlay instead of a quiet failure.
+    console.warn('[AUTH-DBG] api 401 -> handleUnauthorized:', path, data);
+    if (typeof handleUnauthorized === 'function') handleUnauthorized();
+  }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }

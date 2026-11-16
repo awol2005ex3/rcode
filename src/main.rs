@@ -5,6 +5,7 @@
 //! (session / events / messages). No plugin system is involved.
 
 mod api;
+mod auth;
 mod capabilities;
 mod context_stats;
 mod events;
@@ -81,6 +82,7 @@ async fn main() -> Result<()> {
         }
     }
 
+    let auth_cfg = global.auth_config()?;
     let addr = std::env::var("RCODE_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".into());
     let state = Arc::new(AppState {
         global: global.clone(),
@@ -89,6 +91,8 @@ async fn main() -> Result<()> {
         auto_approve,
         sessions: RwLock::new(sessions),
         uploads: tokio::sync::Mutex::new(HashMap::new()),
+        auth: RwLock::new(auth_cfg),
+        auth_runtime: std::sync::Mutex::new(crate::auth::AuthRuntime::default()),
         addr: addr.clone(),
     });
 

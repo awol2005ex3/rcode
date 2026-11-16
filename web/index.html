@@ -54,7 +54,9 @@
           <select id="model-select" class="model-select" title="切换模型（下一次提问生效）"></select>
           <button id="btn-export" class="btn ghost" title="导出当前会话为 Markdown" disabled>导出</button>
           <select id="role-select" class="role-select" title="切换角色（系统提示词预设）"></select>
-          <button id="btn-settings" class="btn ghost">设置</button>
+          <span id="auth-badge" class="auth-badge hidden" title="当前登录身份"></span>
+          <button id="btn-logout" class="btn ghost hidden" title="退出登录">退出</button>
+          <button id="btn-settings" class="btn ghost" data-admin-only>设置</button>
           <button id="btn-cancel" class="btn danger" disabled>中断</button>
         </div>
       </header>
@@ -131,6 +133,7 @@
         <button class="settings-tab active" data-stab="models">模型</button>
         <button class="settings-tab" data-stab="workspaces">工作区</button>
         <button class="settings-tab" data-stab="roles">角色</button>
+        <button class="settings-tab" data-stab="login" data-admin-only>登录</button>
         <button class="settings-tab" data-stab="misc">其他</button>
       </div>
       <div class="modal-body">
@@ -162,6 +165,61 @@
               </div>
             </div>
             <div id="role-list" class="settings-list"></div>
+          </div>
+        </div>
+        <div class="settings-pane" data-pane="login">
+          <div class="settings-section">
+            <div class="settings-head"><div><strong>登录与权限</strong><em>仅管理员可见；开启后普通用户界面不显示设置，工作区锁定在临时目录</em></div></div>
+            <label class="switch-row">
+              <input id="auth-enabled" type="checkbox" />
+              <span><strong>启用登录</strong><em>关闭时任何访问者都是管理员（兼容旧部署）；开启前必须设置 admin 密码</em></span>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>管理员账号<em>使用本地密码登录，不经过 CAS</em></span>
+                <input id="auth-admin-user" type="text" autocomplete="off" placeholder="admin" />
+              </label>
+              <label class="field">
+                <span>管理员密码<em>留空=不修改 · 输入 - 清除（清除后无法登录）</em></span>
+                <input id="auth-admin-pass" type="password" autocomplete="new-password" placeholder="留空不修改" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>普通用户登录模式<em>当前仅支持 CAS 单点登录</em></span>
+                <select id="auth-user-mode">
+                  <option value="cas">CAS（统一身份认证）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>登录有效期（秒）<em>签名票据的过期时间</em></span>
+                <input id="auth-ttl" type="number" min="300" max="2592000" step="300" value="43200" />
+              </label>
+            </div>
+            <div class="settings-head" style="margin-top:14px;"><div><strong>CAS 服务器</strong><em>CAS 2.0 /validate（明文 yes\\user）；普通用户登录会跳转到下方 /login 地址</em></div></div>
+            <div class="field-row">
+              <label class="field wide">
+                <span>CAS 服务器地址<em>例如 https://cas.example.com/cas</em></span>
+                <input id="cas-server-url" type="text" autocomplete="off" placeholder="https://cas.example.com/cas" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field"><span>登录路径</span><input id="cas-login-path" type="text" value="/login" /></label>
+              <label class="field"><span>校验路径</span><input id="cas-validate-path" type="text" value="/validate" /></label>
+            </div>
+            <div class="field-row">
+              <label class="field"><span>登出路径</span><input id="cas-logout-path" type="text" value="/logout" /></label>
+              <label class="field"><span>回调路径</span><input id="cas-service-path" type="text" value="/api/auth/cas/callback" /></label>
+            </div>
+            <div class="field-row">
+              <label class="field"><span>srcsys 参数<em>可选，附加到 /login URL</em></span><input id="cas-srcsys" type="text" autocomplete="off" /></label>
+              <label class="field switch-field"><span class="switch-row" style="margin:0;"><input id="cas-tls-reject" type="checkbox" checked /><strong>校验证书</strong></span><em>私有自签 CA 可关闭（不校验证书）</em></label>
+            </div>
+            <div class="login-test-row">
+              <button id="btn-cas-test" class="btn ghost small">测试 CAS 连接</button>
+              <span id="cas-test-status" class="hint"></span>
+            </div>
+            <p class="login-note">保存后：普通用户访问根页面会看到「统一身份认证登录」，跳转 CAS；管理员使用同一登录页下方的账号密码入口，不经过 CAS。每个用户（含管理员）只能看到自己创建的会话。</p>
           </div>
         </div>
         <div class="settings-pane" data-pane="misc">
@@ -221,10 +279,41 @@
     </div>
   </div>
 
+  <!-- ── login overlay ──────────────────────────────────────────── -->
+  <div id="login-overlay" class="login-overlay hidden">
+    <div class="login-card">
+      <div class="login-brand"><span class="brand-mark">r</span> rcode</div>
+      <h2 id="login-title">登录</h2>
+      <p class="login-sub">登录后可访问你的会话与编码工作区</p>
+
+      <!-- Regular users: CAS single sign-on. Admin uses the separate form
+           below and never goes through CAS. -->
+      <div id="login-cas-block" class="login-block hidden">
+        <button id="login-cas-btn" class="btn primary login-wide">统一身份认证登录（CAS）</button>
+        <div class="login-divider"><span>管理员请使用下方专用入口</span></div>
+      </div>
+
+      <div id="login-admin-block" class="login-block">
+        <label class="login-field">
+          <span>管理员账号</span>
+          <input id="login-user" type="text" autocomplete="username" value="admin" />
+        </label>
+        <label class="login-field">
+          <span>密码</span>
+          <input id="login-pass" type="password" autocomplete="current-password" />
+        </label>
+        <button id="login-submit" class="btn primary login-wide" onclick="adminLogin()">管理员登录</button>
+      </div>
+
+      <div id="login-error" class="login-error"></div>
+    </div>
+  </div>
+
   <!-- Load order matters: core declares shared state/helpers, then the
        feature files, and app.js (the entry) comes last. All files share the
        global scope, so cross-file calls resolve at runtime. -->
   <script src="/core.js?v=__ASSET_V__"></script>
+  <script src="/login.js?v=__ASSET_V__"></script>
   <script src="/markdown.js?v=__ASSET_V__"></script>
   <script src="/transcript.js?v=__ASSET_V__"></script>
   <script src="/panels.js?v=__ASSET_V__"></script>

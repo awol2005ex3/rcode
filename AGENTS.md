@@ -5,8 +5,8 @@
 ## 1. 协作约定（用户明确要求，必须遵守）
 
 1. **用户自己测试**。助手不编写/运行端到端脚本、不做回归验证、不反复刷接口。交付前只需要保证 `cargo build` 通过（改了 `web/` 下任一 JS 可对全部 JS 跑一次 `node --check web/core.js` 等），然后重启服务交给用户。用户反馈现象后按现象定位，不要先跑一遍复现。
-2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把全部 Web 静态文件（index.html、8 个 JS、style.css、`vendor/mermaid.min.js`）编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（**全部** Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让各 JS/CSS 的 `?v=...` 随内容变化。**不要删掉这两层，新增 JS 文件必须同步加进 `asset_version()` 的数组与路由**，否则新文件的更新永远无法失效缓存。URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。
-3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState、轨迹 trace 助手 `tracePush`/`traceEnd`/`traceClose`）、`markdown.js`（Markdown 渲染 + mermaid + 表格导出 Excel）、`transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`panels.js`（时间线轨迹/变更/文件管理/统计/能力五个面板、switchTab、分片上传）、`sessions.js`（顶栏模型/角色下拉、会话列表 CRUD、选择、发送/中断/导出）、`settings.js`（设置面板，四标签页）、`layout.js`（三栏分隔条拖拽/折叠）与入口 `app.js`（bindUI + init + 文件拖拽引用）。index.html 按依赖顺序 `<script>` 依次加载，共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
+2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把全部 Web 静态文件（index.html、9 个 JS 含 `login.js`、style.css、`vendor/mermaid.min.js`）编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（**全部** Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让各 JS/CSS 的 `?v=...` 随内容变化。**不要删掉这两层，新增 JS 文件必须同步加进 `asset_version()` 的数组与路由**，否则新文件的更新永远无法失效缓存。URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。
+3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState、轨迹 trace 助手 `tracePush`/`traceEnd`/`traceClose`）、`login.js`（登录遮罩、CAS/admin 分流、`loadAuth`/`authGate`/`applyAuthUI`、`handleUnauthorized` 401 钩子）、`markdown.js`（Markdown 渲染 + mermaid + 表格导出 Excel）、`transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`panels.js`（时间线轨迹/变更/文件管理/统计/能力五个面板、switchTab、分片上传）、`sessions.js`（顶栏模型/角色下拉、会话列表 CRUD、选择、发送/中断/导出）、`settings.js`（设置面板，四标签页）、`layout.js`（三栏分隔条拖拽/折叠）与入口 `app.js`（bindUI + init + 文件拖拽引用）。index.html 按依赖顺序 `<script>` 依次加载，共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
 4. **本机产物路径**：全局 `~/.cargo/config.toml` 设了 `target-dir = "D:/cargo-target"`，可执行文件是 `D:/cargo-target/debug/rcode.exe`，**不在**项目 `target/`。别再去项目目录找 exe。
 5. 服务默认 `127.0.0.1:7878`；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
 6. 后台任务里的长驻服务可能被宿主在轮次结束时回收，报 `exit 1` 且 stderr 为空时先查端口和进程再判断，不要当成崩溃去改代码。长时间测试建议用户自己在终端启动。
@@ -95,6 +95,11 @@
 28. **上下文统计只读、不加新表**：`GET /api/sessions/{id}/context-stats` 由 `context_stats::compute` 现场从 `messages`（provider `Usage` + 估算）与 `events`（`compaction` 事件）计算，不写库、不缓存、不在 `AppState` 里存结果；新增统计字段只改 `ContextStats` 与 payload，不要为它开表。压缩历史读的是结构化 `compaction` 事件，**不要**去解析 `status` 文案。
 29. **分片上传的顺序与原子性**：客户端顺序发 chunk，服务端按 `chunk_index` 追加写**同一个**临时文件（无分片目录、无 merge 阶段、不在内存攒整文件）；`received[i]` 必须在字节落盘之后才置位；`complete` 先校验全部分片齐全再 `rename` 入位（跨盘降级 copy+delete），未完成的半成品永远不出现在文件树里。临时文件放 `<工作区>/.rcode/uploads/`（在 `IGNORED` 列表内，树不可见），会话过期由 `upload_init` 的清扫逻辑删除。
 30. **轨迹 trace 与 S.tools 是两套数据**：`S.trace`（按序的用户/助手/思考/工具/上下文条目，供时间线面板渲染）与 `S.tools`（仅工具，供 badge 计数）各自维护、不要合并；流式事件（`message_delta` / `thinking_delta` / `tool_update`）靠 `key` 命中已有条目**原地更新**，不要每个 delta 追加一行；计时只用浏览器时钟（`Date.now()`），start/end/duration 同钟且不为负；`traceClose()` 保证瞬时步骤（user prompt / 上下文注记）不会永远停在「进行中」。
+31. **登录默认关闭、开启必须设 admin 密码**：`auth_enabled=false` 时所有请求都是隐式 admin，`owns_session` 全放行，旧部署行为零变化。开启的硬性前提（在 `auth_put_settings` 校验）：admin 密码已设 + CAS 模式已填 CAS 地址；`auth_secret` 首次开启时随机生成并落库，丢失它会使全部票据失效。密码是 `HMAC-SHA256(salt,password)` 十六进制，`admin_password` 留空=保留、`-`=清除；任何接口都不得回传 salt / hash / secret，只回 `AuthView`（布尔标志 + 脱敏 CAS 配置）。
+32. **票据是无状态签名 Cookie，不存会话表**：`issue_token` = `base64url(json principal).base64url(hmac_sha256(secret, body))`，principal 含 `username/role/source/exp/jti`。`HttpOnly; SameSite=Lax`；`verify_token` 校验签名、过期、撤销表（`AuthRuntime.revocations`，进程内，重启即全员下线）。**不要在持有 `std::sync::MutexGuard`（auth_runtime）时跨 `.await`**——会让 future 变 `!Send`、axum Handler 编译失败；缓存 CAS ticket 时先把锁内值取出来再 await。
+33. **CAS 与 admin 是两个独立入口，admin 永不跳 CAS**：普通用户走 `/api/auth/cas/login` → CAS `/login?service=` → `/api/auth/cas/callback` 用 `/validate`（CAS 2.0 明文 `yes\nuser`）校验 → 建立 `role=user,source=cas` 票据；admin 走 `/api/auth/login` 账号密码 → `role=admin,source=local`。前端登录页 `?admin=1` 只显示密码表单、隐藏 CAS 按钮（`login.js::renderLogin`），两者不要合并或互相跳转。CAS 票据缓存 60 秒防重放，`service` 用请求 Host 拼、两端必须一致。
+34. **工作区按用户解析，不要用全局 active workspace 覆盖**：`auth_gate` 把 Principal 注入请求 extensions，`CurrentUser` 读取它。所有文件 / git / 能力 handler 一律用 `state.workspace_for(&user.0).await?`（admin 走配置的活动工作区，普通用户走 `<临时目录>/<用户名>/workspace` 并首次自动建库注册），**不要再调用 `workspace_path()` 处理这些请求**（仅 `AppState::workspace_for` 内部对 admin 分支用它）。`activate_workspace` 等改工作区的接口是 admin-only。
+35. **会话归属隔离，admin 也不例外**：全局 `session_owner` 表记录 owner；`list_sessions` 按 owner 过滤（`enforced=false` 时放行）、`create_session` 在 auth 开启时 `claim_session`、`delete_session` 校验后 `unclaim_session`、`find_session(state,id,user)` 用 `owns_session` 拦截（跨用户访问 `403`）。新增任何按会话 id 操作的接口都必须走 `find_session` 或显式 `owns_session`；开启登录前的无主会话开启后对所有人不可见。`session_ttl_secs` 之外的鉴权配置改动通过 `/api/auth/settings`（单独端点，不属于整份 `PUT /api/settings`）。
 
 ### 4.1 SQLite 表结构速查
 
@@ -103,7 +108,8 @@
 | 全局 `~/.rcode/config.sqlite` | `models` | `id, name, provider, model_id, base_url, api_key, enabled, sort_order, created_at` |
 | | `workspaces` | `id, name, path, created_at, last_used_at` |
 | | `roles` | `id, name, prompt, description, builtin, sort_order, created_at` |
-| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `active_role_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` / `compaction_enabled` / `compaction_threshold_ratio` / `compaction_retain_ratio`） |
+| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `active_role_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` / `compaction_enabled` / `compaction_threshold_ratio` / `compaction_retain_ratio`；登录 `auth_enabled` / `auth_admin_user` / `auth_admin_salt` / `auth_admin_hash` / `auth_secret` / `auth_user_mode` / `auth_session_ttl_secs` / `cas_server_url` / `cas_login_path` / `cas_validate_path` / `cas_logout_path` / `cas_service_path` / `cas_srcsys` / `cas_tls_reject`） |
+| | `session_owner` | `session_id PRIMARY KEY, owner, created_at`（会话归属，全局库；开启登录后每会话必有 owner） |
 | 工作区 `<path>/.rcode/workspace.sqlite` | `session` | `id, title, created_at, updated_at, provider, model, workspace_id, workspace, status` |
 | | `events` | `session_id, seq, ts, type, payload`，主键 `(session_id, seq)` |
 | | `messages` | `session_id, idx, json`，主键 `(session_id, idx)` |
@@ -140,7 +146,7 @@
 
 - **加工具**：在 `tools.rs::build_tools` 里 `create_*_tool(&ctx, ...)` 加入 `raw`，`GuardedTool` 会自动包装；判断是否需要进 `needs_approval`；若会改文件，扩展 `GuardedTool::snapshot`（当前只识别 `write` / `edit` 且依赖 `params["path"]`，相对路径与绝对路径均可，工作区外文件以绝对路径标注 diff）才能生成 diff；同步 `README.md` 与 `DEFAULT_SYSTEM_PROMPT` 的工具列表。
 - **加 provider**：在 `session.rs::build_agent` 的 `(provider, model)` 分支里加；`provider` 必须能转成 `Arc<dyn Provider>`，模型用 `Model::new(...)` 并配好 `Api`；同时把新值加进设置页 `renderSettingsList` 的 provider 下拉（`models.provider` 是自由文本，DB 不校验枚举）。注意 `make_stream_fn` 负责把 async `stream_simple` 桥接到同步 `StreamFn`（返回 consumer 立刻交回、spawn 任务推事件），换 provider 不要破坏这个桥。
-- **加 REST 接口**：`api.rs::router` 注册路由，返回 `Result<Json<Value>, ApiError>`（错误统一 400 + `{"error":...}`）；文件相关一律走 `workspace_path()` + `safe_join`。
+- **加 REST 接口**：`api.rs::router` 注册路由，返回 `Result<Json<Value>, ApiError>`（错误统一 400 + `{"error":...}`）；文件相关一律走 `workspace_for(&user).await?` + `safe_join`，并按需要加 `user: CurrentUser` 参数。登录态接口经 `auth_gate` 注入 Principal，公开接口挂 `/api/auth/` 前缀。
 - **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`WorkspaceDb::rename` / `delete_session` 三表事务）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写库）、`web/sessions.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
 - **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `protocol.rs`（`AppConfig` + `Default`、`ConfigView`/`ConfigPatch` 若兼容接口也要支持、`SettingsView` / `SettingsPatch`）、`store.rs`（`seed` 里 `INSERT OR IGNORE` 默认值、`effective_config()` / `settings_view()` 读取，数值类走 `clamp_*` 兜底）、`api.rs`（`put_settings` 的 `kv` 组装 + `put_config`，都经 `clamp_timeout_secs` / `clamp_retry_attempts` / `clamp_retry_interval_secs` 之类的校验）、设置页 `index.html` 表单 + `web/settings.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。改完必须 `refresh_config()` + invalidate 所有 Agent 才能生效。三个 active id（`active_model_id` / `active_workspace_id` / `active_role_id`）都要经 `active_ids()` 校验回写；角色字段（`roles` 表、内置角色种子、`restore_builtin_roles`）改动要同步 `POST /api/roles/reset` 语义与顶栏角色下拉。
 - **改设置面板**：模型/工作区列表由 `renderSettingsList()` 渲染，`data-kind` / `data-idx` / `data-field` 三个属性驱动就地编辑；重渲染会重建 DOM，所以输入值必须实时写回 `S.settings`（`oninput` / `onchange`），否则「设为当前」「删除」后用户填写的内容会丢。新增行要给一个非空临时 id，否则无法被设为当前。
@@ -195,10 +201,10 @@
 
 提交/交付前逐项确认：
 
-- [ ] `cargo build` 通过、无新增警告；改过 JS 时对 `web/` 下全部 JS 跑 `node --check`（core / markdown / transcript / panels / sessions / settings / layout / app）。
+- [ ] `cargo build` 通过、无新增警告；改过 JS 时对 `web/` 下全部 JS 跑 `node --check`（core / login / markdown / transcript / panels / sessions / settings / layout / app）。
 - [ ] 前端拆分未被破坏：新增 JS 文件已同步加进 `asset_version()` 的数组、api.rs 的路由与 index.html 的 `<script>` 加载序列（core 最先、app.js 最后）。
 - [ ] `events` 表仍 append-only、seq 单调、先写库再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`（轨迹类事件另需 `tracePush`/`traceEnd`）。
-- [ ] 工作区文件管理端点（下载 / 分片上传 init·chunk·complete·abort / mkdir / delete）仍全部走 `workspace_path()` + `safe_join`，无路径穿越；上传临时文件在 `.rcode/uploads/` 且完成后原子入位。
+- [ ] 工作区文件管理端点（下载 / 分片上传 init·chunk·complete·abort / mkdir / delete）仍全部走 `workspace_for(&user).await?` + `safe_join`，无路径穿越且普通用户锁定在临时工作区；上传临时文件在 `.rcode/uploads/` 且完成后原子入位。
 - [ ] 上下文统计仍只读 `messages` + `events`、不加新表；压缩历史读结构化 `compaction` 事件而非 `status` 文案。
 - [ ] `.agents` 仍在 `build_agent()` 装配、经 invalidate 刷新；MCP 工具强制审批、名称 sanitize/去重、`env`/`headers` 不回显；能力发现失败不阻断 Agent 构建，stdio 子进程随 Agent 回收。
 - [ ] 审批门覆盖新增的敏感工具；审批卡片渲染仍然幂等、null-safe。

@@ -23,13 +23,14 @@
 | 消息渲染 | 助手消息支持 Markdown 渲染（标题 / 列表 / 表格 / 引用 / 代码块 / 任务列表 / 链接 / 图片 / 分隔线，默认转义防 XSS）；` ```mermaid ` 代码块通过内嵌的官方 Mermaid 库（本地、按需懒加载、无运行时 CDN）渲染成图表；表格带「导出 Excel」按钮（零依赖生成 `.xlsx`，表头样式 / 列宽 / 数值识别） |
 | 会话导出 | 顶栏「导出」按钮把当前会话下载为 Markdown 文件：用户消息引用块、最终回复正文，中间的助手说明与工具调用/结果折叠进 `<details>`；数据来自 `messages` 表（Agent 的真实上下文），运行中会话导出已提交的部分 |
 | 文件拖拽引用 | 把操作系统里的文件拖进输入框（或从文件树拖文件行）会插入 `@路径` 引用：工作区内的文件用工作区相对路径，工作区外的用本地绝对路径 |
+| 登录与权限（可选） | 开关式登录：关闭时与旧版完全一致（所有人即管理员）；开启后**必须设置 admin 账号密码**。普通用户走 CAS 单点登录，管理员用**单独的密码入口**（登录页 `?admin=1` 只显示密码表单，不跳 CAS）。管理员才可看设置界面；普通用户工作区锁定在 `<临时目录>/<用户名>/workspace`。**每个用户（含 admin）只能看到自己创建的会话**，按 `session_owner` 过滤 |
 
 界面是深色 IDE 风格单页应用：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件 / 统计 / 能力」五个标签页，另有设置面板（按「模型 / 工作区 / 角色 / 其他」四个标签页分组）。
 
 ## 技术栈
 
 - **内核**：`rpi-ai` 0.22.1（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 0.22.1（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 0.22.1（read / write / edit / grep / find / ls / bash / powershell 及执行环境）。
-- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）。
+- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）；登录用 `hmac` + `sha2` 做票据签名与密码哈希、`subtle` 常量时间比较、`hex` / `base64` 编解码、`reqwest`（rustls）请求 CAS `/validate`。
 - **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成多个模块文件（`core` / `markdown` / `transcript` / `panels` / `sessions` / `settings` / `layout` + 入口 `app.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
@@ -56,7 +57,8 @@ cargo run
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject` |
+| 同上 | `session_owner` | 会话归属：`session_id` → `owner`（用户名），用于「只看自己的会话」；会话删除时可能残留孤儿行，不生效 |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
@@ -143,6 +145,28 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 计算在 `src/context_stats.rs`，只读 `messages` + `events` 两张既有表，无新表、无缓存；provider 未上报 usage 时（如某些兼容网关）面板退化为纯估算。
 
+## 登录与权限
+
+登录默认**关闭**，旧部署升级后行为不变（任何访问者都是隐式 admin）。在「设置 → 登录」里开启：
+
+1. **设置 admin 账号密码**——开启登录的硬性前提，密码以 `HMAC-SHA256(salt, password)` 存储，永不回传浏览器；签名密钥 `auth_secret` 首次开启时随机生成并落库。
+2. **配置普通用户模式**——当前仅 `cas`：填 CAS 服务器地址与路径（默认 `/login`、`/validate`、`/logout`、回调 `/api/auth/cas/callback`；`srcsys` 可选附加到 `/login`；自签 CA 可关闭证书校验）。保存后可点「测试 CAS 连接」。
+
+登录后的分流：
+
+- **普通用户**在登录页点「统一身份认证登录（CAS）」→ 浏览器跳转 CAS `/login?service=<回调>` → CAS 带 `ticket` 回到 `/api/auth/cas/callback` → 后端用 `/validate`（CAS 2.0 明文 `yes\n<user>`）校验并建立签名 Cookie，身份为非 admin 用户。
+- **管理员**用**独立入口**：登录页下方的账号密码表单；访问 `?admin=1` 时登录页只显示这个表单、不显示 CAS。admin 登录从不经过 CAS。
+- 身份是 `base64url(json).base64url(hmac)` 的无状态票据（含角色 / 来源 / 过期 / `jti`），`HttpOnly; SameSite=Lax` Cookie；退出登录撤销 `jti`（进程内，重启即全员下线）。
+
+权限不变量（开启登录后）：
+
+- `/api/settings`、`/api/auth/settings`、`/api/roles/reset`、模型/角色切换、工作区切换等仅 admin 可调用；普通用户界面隐藏「设置」按钮与登录徽标。
+- **普通用户的工作区锁定在 `<系统临时目录>/<用户名>/workspace`**，忽略全局 active workspace，首次访问自动建目录并注册到工作区表；admin 仍用配置的活动工作区。
+- **会话按 owner 隔离，admin 也不例外**：`session_owner` 表记录每个会话的创建者，列表、重命名、删除、发消息、SSE、导出、diff、统计等全部校验归属；跨用户访问返回 `403`。开启登录前创建的无主会话在开启后对所有人都不可见。
+- 未登录访问受保护 API 返回 `401`，前端自动弹出登录遮罩。
+
+后端实现在 `src/auth.rs`（票据 / 密码 / CAS 客户端）与 `src/api.rs`（`auth_gate` 中间件 + `/api/auth/*` 路由），前端在 `web/login.js` + 设置面板「登录」标签。
+
 ## 技能与 MCP（`.agents` 目录）
 
 除 SQLite 里的模型/工作区配置外，Agent 还能从磁盘上的 `.agents` 目录获得两类**数据驱动的能力**。它们不是插件：不注册代码扩展点、不动态加载库，只是「系统提示词片段 + 工具」，且只在 `AgentBuilder` 构建时注入。
@@ -215,7 +239,14 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/`、`/app.js`、`/core.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/vendor/mermaid.min.js`、`/style.css` | 编译进二进制的静态资源（mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载） |
+| GET | `/`、`/app.js`、`/core.js`、`/login.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/vendor/mermaid.min.js`、`/style.css` | 编译进二进制的静态资源（mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载） |
+| GET | `/api/auth/session` | 当前登录态（公开）：`{ enabled, authenticated, role, username, user_mode, admin_user, admin_configured, cas_configured, cas }`，从不含密钥/密码哈希 |
+| POST | `/api/auth/login` | 管理员密码登录 `{"username","password"}`；成功写签名 Cookie。**不经 CAS** |
+| POST | `/api/auth/logout` | 退出并撤销当前票据 `jti` |
+| GET / PUT | `/api/auth/settings` | 管理员读写登录配置（密码脱敏：留空=不改、`-`=清除）；开启前必须设 admin 密码，CAS 模式必须填 CAS 地址 |
+| GET | `/api/auth/cas/login?redirect=` | 普通用户登录入口：302 到 CAS `/login?service=<回调>`；已登录则直接回跳 |
+| GET | `/api/auth/cas/callback?ticket=` | CAS 回调：校验 `ticket` 后建立普通用户 Cookie，302 回首页 |
+| POST | `/api/auth/cas/test` | 管理员测试 CAS `/validate` 可达性 |
 | GET | `/api/config` | 当前生效配置（脱敏投影，含 `models` 列表、`active_model_id`、`roles` 列表与 `active_role_id`，供顶栏下拉） |
 | PUT | `/api/config` | 兼容接口，写杂项 KV 与角色/模型切换：`active_role_id` / `active_model_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
 | GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
@@ -246,7 +277,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/workspace/mkdir` | `{"path"}`；建目录（含缺失父目录），已存在则报错 |
 | POST | `/api/workspace/delete` | `{"path"}`；删文件或**递归**删目录，前端已二次确认；路径不存在时静默成功（幂等），禁止删工作区根 |
 
-错误统一返回 `400 {"error":"..."}`。SSE 回放结束后会推一个**不写入 `events` 表**的控制事件 `replay_end`，其 `payload.running` 告诉前端当前是否仍在运行；心跳 15 秒一次。
+错误返回 `400 {"error":"..."}`；开启登录后未登录访问受保护 API 返回 `401`（前端弹登录遮罩），已登录但越权（普通用户访问 admin 接口 / 跨用户访问会话）返回 `403`。SSE 回放结束后会推一个**不写入 `events` 表**的控制事件 `replay_end`，其 `payload.running` 告诉前端当前是否仍在运行；心跳 15 秒一次。
 
 ### 事件类型
 

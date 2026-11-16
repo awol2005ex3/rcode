@@ -25,6 +25,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::auth::AuthConfig;
 use crate::protocol::{
     AppConfig, DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_RETRY_INTERVAL_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
@@ -130,6 +131,11 @@ CREATE TABLE IF NOT EXISTS roles (
 CREATE TABLE IF NOT EXISTS config (
   key    TEXT PRIMARY KEY,
   value  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_owner (
+  session_id  TEXT PRIMARY KEY,
+  owner       TEXT NOT NULL,
+  created_at  INTEGER NOT NULL
 );
 "#;
 
@@ -335,6 +341,30 @@ impl GlobalDb {
             "INSERT OR IGNORE INTO config (key,value) VALUES ('compaction_retain_ratio',?1)",
             params![DEFAULT_COMPACTION_RETAIN_RATIO.to_string()],
         )?;
+        // Auth is off by default so existing installs keep working unchanged.
+        let auth = AuthConfig::default();
+        let auth_kvs: Vec<(&str, String)> = vec![
+            ("auth_enabled", "false".into()),
+            ("auth_admin_user", auth.admin_user.clone()),
+            ("auth_admin_salt", String::new()),
+            ("auth_admin_hash", String::new()),
+            ("auth_secret", String::new()),
+            ("auth_user_mode", auth.user_mode.clone()),
+            ("auth_session_ttl_secs", auth.session_ttl_secs.to_string()),
+            ("cas_server_url", String::new()),
+            ("cas_login_path", auth.cas_login_path.clone()),
+            ("cas_validate_path", auth.cas_validate_path.clone()),
+            ("cas_logout_path", auth.cas_logout_path.clone()),
+            ("cas_service_path", auth.cas_service_path.clone()),
+            ("cas_srcsys", String::new()),
+            ("cas_tls_reject", "true".into()),
+        ];
+        for (key, value) in auth_kvs {
+            conn.execute(
+                "INSERT OR IGNORE INTO config (key,value) VALUES (?1,?2)",
+                params![key, value],
+            )?;
+        }
         Ok(())
     }
 
@@ -768,6 +798,146 @@ impl GlobalDb {
 
     pub fn workspace_by_id(&self, id: &str) -> Result<Option<WorkspaceConfig>> {
         Ok(self.workspaces()?.into_iter().find(|w| w.id == id))
+    }
+
+    /// Register a workspace row if none with the given path exists. Used to
+    /// lazily materialise a regular user's locked `/tmp/<user>/workspace`.
+    /// Returns the existing or new config.
+    pub fn ensure_workspace(&self, path: &Path, name: &str) -> Result<WorkspaceConfig> {
+        let path_s = path.to_string_lossy().to_string();
+        if let Some(w) = self.workspaces()?.into_iter().find(|w| w.path == path_s) {
+            return Ok(w);
+        }
+        let w = WorkspaceConfig {
+            id: new_id("w"),
+            name: name.to_string(),
+            path: path_s,
+            created_at: now_ms(),
+            last_used_at: 0,
+        };
+        self.set_workspace(&w)?;
+        Ok(w)
+    }
+
+    pub fn set_workspace(&self, w: &WorkspaceConfig) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO workspaces (id,name,path,created_at,last_used_at) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, path=excluded.path",
+            params![w.id, w.name, w.path, w.created_at, w.last_used_at],
+        )?;
+        Ok(())
+    }
+
+    // ---- auth config (resolved from the config KV table) ----
+
+    pub fn auth_config(&self) -> Result<AuthConfig> {
+        let kv = self.config_map()?;
+        let get = |k: &str| kv.get(k).cloned().unwrap_or_default();
+        let parse_bool = |k: &str, default: bool| match get(k).as_str() {
+            "" => default,
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => default,
+        };
+        let parse_u64 = |k: &str, default: u64| get(k).parse::<u64>().unwrap_or(default);
+        let d = AuthConfig::default();
+        Ok(AuthConfig {
+            enabled: parse_bool("auth_enabled", false),
+            admin_user: {
+                let v = get("auth_admin_user");
+                if v.is_empty() { d.admin_user } else { v }
+            },
+            admin_salt: get("auth_admin_salt"),
+            admin_hash: get("auth_admin_hash"),
+            secret: get("auth_secret"),
+            user_mode: {
+                let v = get("auth_user_mode");
+                if v.is_empty() { d.user_mode } else { v }
+            },
+            session_ttl_secs: parse_u64("auth_session_ttl_secs", d.session_ttl_secs),
+            cas_server_url: get("cas_server_url"),
+            cas_login_path: {
+                let v = get("cas_login_path");
+                if v.is_empty() { d.cas_login_path } else { v }
+            },
+            cas_validate_path: {
+                let v = get("cas_validate_path");
+                if v.is_empty() { d.cas_validate_path } else { v }
+            },
+            cas_logout_path: {
+                let v = get("cas_logout_path");
+                if v.is_empty() { d.cas_logout_path } else { v }
+            },
+            cas_service_path: {
+                let v = get("cas_service_path");
+                if v.is_empty() { d.cas_service_path } else { v }
+            },
+            cas_srcsys: get("cas_srcsys"),
+            cas_tls_reject: parse_bool("cas_tls_reject", true),
+        })
+    }
+
+    /// Persist auth keys in one transaction. Empty secret/password fields are
+    /// written as-is (callers pass the already-resolved values from auth_config
+    /// when they want to keep an existing one).
+    pub fn set_auth_config(&self, cfg: &AuthConfig) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        let ttl = cfg.session_ttl_secs.to_string();
+        let kvs: [(&str, &str); 14] = [
+            ("auth_enabled", if cfg.enabled { "true" } else { "false" }),
+            ("auth_admin_user", &cfg.admin_user),
+            ("auth_admin_salt", &cfg.admin_salt),
+            ("auth_admin_hash", &cfg.admin_hash),
+            ("auth_secret", &cfg.secret),
+            ("auth_user_mode", &cfg.user_mode),
+            ("auth_session_ttl_secs", &ttl),
+            ("cas_server_url", &cfg.cas_server_url),
+            ("cas_login_path", &cfg.cas_login_path),
+            ("cas_validate_path", &cfg.cas_validate_path),
+            ("cas_logout_path", &cfg.cas_logout_path),
+            ("cas_service_path", &cfg.cas_service_path),
+            ("cas_srcsys", &cfg.cas_srcsys),
+            ("cas_tls_reject", if cfg.cas_tls_reject { "true" } else { "false" }),
+        ];
+        for (key, value) in kvs {
+            upsert_kv(&tx, key, value)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- session ownership (which user may see which session) ----
+
+    pub fn claim_session(&self, session_id: &str, owner: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO session_owner (session_id,owner,created_at) VALUES (?1,?2,?3)
+             ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner",
+            params![session_id, owner, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn unclaim_session(&self, session_id: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute("DELETE FROM session_owner WHERE session_id=?1", params![session_id])?;
+        Ok(())
+    }
+
+    /// `None` = unowned (created before auth was enabled). Unowned sessions are
+    /// visible to everyone only while auth is off; once on, only the owner
+    /// sees a session (admin included).
+    pub fn session_owner(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = lock(&self.conn);
+        Ok(conn
+            .query_row(
+                "SELECT owner FROM session_owner WHERE session_id=?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 }
 

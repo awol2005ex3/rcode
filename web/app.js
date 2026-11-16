@@ -91,6 +91,18 @@ function bindUI() {
     });
     renderSettingsList();
   };
+  const casTest = $('#btn-cas-test');
+  if (casTest) casTest.onclick = async () => {
+    const status = $('#cas-test-status');
+    status.textContent = '测试中…';
+    // Test uses the currently saved CAS config; remind admin to save first.
+    try {
+      const r = await api('/api/auth/cas/test', { method: 'POST', body: '{}' });
+      status.textContent = r.note || 'CAS 可连接';
+    } catch (err) {
+      status.textContent = `失败：${err.message}`;
+    }
+  };
   $('#reset-roles').onclick = async () => {
     try {
       await api('/api/roles/reset', { method: 'POST', body: '{}' });
@@ -126,6 +138,8 @@ function bindUI() {
   bindImageAttach();
   $('#btn-export').onclick = exportSession;
   $('#btn-settings').onclick = openSettings;
+  const logoutBtn = $('#btn-logout');
+  if (logoutBtn) logoutBtn.onclick = adminLogout;
   $('#btn-close-settings').onclick = () => $('#settings').classList.add('hidden');
   $('#btn-save-settings').onclick = saveSettings;
   $('#settings').onclick = (e) => { if (e.target.id === 'settings') $('#settings').classList.add('hidden'); };
@@ -215,14 +229,23 @@ function bindPromptDrop() {
 }
 
 async function init() {
+  console.log('[AUTH-DBG] init start, url=', window.location.href);
+  // CAS may append a one-shot ?ticket= to the root URL (service="/"). Hand it
+  // to the backend exactly once before anything else; this redirects away.
+  if (consumeCasTicket()) return;
   bindUI();
   bindSuggestions();
   bindLayout();
+  // Identity first: when login is enabled, nothing else is fetched until the
+  // user signs in. Regular users get a CAS entry point, admin a separate
+  // password form — see login.js.
+  await loadAuth();
+  if (!authGate()) return;
   try {
     await loadConfig();
     await loadSessions();
-    if (!S.sessions.length) await createSession();
-    selectSession(S.sessions[0].id);
+    if (!S.sessions.length && isAdmin()) await createSession();
+    if (S.sessions.length) selectSession(S.sessions[0].id);
     await loadTree();
     await loadCapabilities();
   } catch (err) {
