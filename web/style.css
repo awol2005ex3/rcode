@@ -145,6 +145,7 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 /* Chunked-upload progress strip. */
 .upload-progress { padding: 6px 4px 10px; }
 .upload-progress.hidden { display: none; }
+.hidden { display: none; }
 .upload-progress .up-label { font: 10.5px var(--mono); color: var(--muted); margin-bottom: 4px; word-break: break-all; }
 .upload-progress .up-label.error { color: var(--red); }
 .upload-progress .up-bar { height: 4px; border-radius: 2px; background: var(--panel-3); overflow: hidden; }
