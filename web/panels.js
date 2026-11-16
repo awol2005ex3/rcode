@@ -559,12 +559,17 @@ function renderCapabilities() {
   const errorBlock = errors.length
     ? `<div class="cap-errors">${errors.map((e) => `<div>· ${esc(e)}</div>`).join('')}</div>` : '';
 
+  const agentsMdLine = d.agents_md_bytes > 0
+    ? `<div class="cap-root"><span class="cap-tag">project</span><code>AGENTS.md</code><span class="cap-flags">已注入系统提示词 · ${(d.agents_md_bytes / 1024).toFixed(1)} KiB</span></div>`
+    : `<div class="cap-root"><span class="cap-tag">project</span><code>AGENTS.md</code><span class="cap-flags">未找到（工作区根目录无此文件）</span></div>`;
+
   pane.innerHTML = `
     <div class="cap-bar">
       <div class="pane-title">能力来源 · ${esc(d.workspace || '')}</div>
       <button id="btn-reload-agents" class="btn ghost small">⟳ 重新加载</button>
     </div>
     <div class="cap-roots">${roots}</div>
+    ${agentsMdLine}
     ${errorBlock}
     <div class="pane-title">内置工具 · ${builtin.length}</div>${builtinToolRows(builtin)}
     <div class="pane-title">技能 · ${skills.length}</div>${skillCards}

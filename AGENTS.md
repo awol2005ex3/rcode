@@ -5,8 +5,8 @@
 ## 1. 协作约定（用户明确要求，必须遵守）
 
 1. **用户自己测试**。助手不编写/运行端到端脚本、不做回归验证、不反复刷接口。交付前只需要保证 `cargo build` 通过（改了 `web/` 下任一 JS 可对全部 JS 跑一次 `node --check web/core.js` 等），然后重启服务交给用户。用户反馈现象后按现象定位，不要先跑一遍复现。
-2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把全部 Web 静态文件（index.html、7 个 JS、style.css）编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（**全部** Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让各 JS/CSS 的 `?v=...` 随内容变化。**不要删掉这两层，新增 JS 文件必须同步加进 `asset_version()` 的数组与路由**，否则新文件的更新永远无法失效缓存。URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。
-3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState）、`markdown.js`（Markdown 渲染 + mermaid）、`transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`panels.js`（时间线/变更/文件树/能力面板/switchTab）、`sessions.js`（配置 chip、会话列表 CRUD、选择、发送/中断/导出）、`settings.js`（设置面板）与入口 `app.js`（bindUI + init）。index.html 按依赖顺序 `<script>` 依次加载，共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
+2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把全部 Web 静态文件（index.html、8 个 JS、style.css、`vendor/mermaid.min.js`）编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（**全部** Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让各 JS/CSS 的 `?v=...` 随内容变化。**不要删掉这两层，新增 JS 文件必须同步加进 `asset_version()` 的数组与路由**，否则新文件的更新永远无法失效缓存。URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。
+3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState、轨迹 trace 助手 `tracePush`/`traceEnd`/`traceClose`）、`markdown.js`（Markdown 渲染 + mermaid + 表格导出 Excel）、`transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`panels.js`（时间线轨迹/变更/文件管理/统计/能力五个面板、switchTab、分片上传）、`sessions.js`（顶栏模型/角色下拉、会话列表 CRUD、选择、发送/中断/导出）、`settings.js`（设置面板，四标签页）、`layout.js`（三栏分隔条拖拽/折叠）与入口 `app.js`（bindUI + init + 文件拖拽引用）。index.html 按依赖顺序 `<script>` 依次加载，共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
 4. **本机产物路径**：全局 `~/.cargo/config.toml` 设了 `target-dir = "D:/cargo-target"`，可执行文件是 `D:/cargo-target/debug/rcode.exe`，**不在**项目 `target/`。别再去项目目录找 exe。
 5. 服务默认 `127.0.0.1:7878`；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
 6. 后台任务里的长驻服务可能被宿主在轮次结束时回收，报 `exit 1` 且 stderr 为空时先查端口和进程再判断，不要当成崩溃去改代码。长时间测试建议用户自己在终端启动。
@@ -30,7 +30,7 @@
              +------------------------+---------------------------+
              |                        |                           |
          session.rs              workspace.rs                 store.rs
-       (Agent 生命周期)         (文件树/diff)      GlobalDb ~/.rcode/config.sqlite
+       (Agent 生命周期)         (文件树/diff/上传/下载)   GlobalDb ~/.rcode/config.sqlite
              |                                    WorkspaceDb <ws>/.rcode/workspace.sqlite
      capabilities.rs (装配)          events.rs (EventBus / ApprovalBroker / ToolTimings)
         |          |                      ^
@@ -43,7 +43,8 @@
 ```
 
 `AppState` 持有：`global: Arc<GlobalDb>`、`workspaces: RwLock<HashMap<workspace_id, Arc<WorkspaceDb>>>`、
-`config: SharedConfig`（由 DB 解析出的**内存投影**）、`sessions`（所有工作区的会话，扁平 map）。
+`config: SharedConfig`（由 DB 解析出的**内存投影**）、`sessions`（所有工作区的会话，扁平 map）、
+`uploads: Mutex<HashMap<upload_id, UploadSession>>`（分片上传进行中会话，临时文件在 `<工作区>/.rcode/uploads/`，重启即丢，每次 init 清扫 24h 前残留）。
 
 | 文件 | 唯一职责 | 不要往里塞 |
 | --- | --- | --- |
@@ -52,9 +53,10 @@
 | `protocol.rs` | WireEvent、Model/Workspace/Settings 结构、默认提示词、脱敏 | IO |
 | `store.rs` | 两个 SQLite 库的表结构与全部 CRUD、effective config 解析 | 事件编号、广播 |
 | `events.rs` | 事件编号与广播、审批 broker、工具计时 | 业务语义 |
-| `session.rs` | Agent 构建与缓存、`AgentEvent` → `WireEvent`、取消、上下文恢复 | 文件 IO 细节 |
+| `session.rs` | Agent 构建与缓存、`AgentEvent` → `WireEvent`、取消、上下文恢复、自动压缩（maybe_compact）、连接超时 watchdog 与可配重试 | 文件 IO 细节 |
+| `context_stats.rs` | 上下文统计：从 `messages` 汇总 provider 上报的 `Usage` + 无 usage 消息估算（UTF-8 字节/3，与压缩触发同一启发式），从 `events` 读 `compaction` 事件 → 统计面板 payload；只读，不缓存 | 写库、UI |
 | `tools.rs` | 工具组装、审批门、快照 diff、平台命令工具 | HTTP |
-| `workspace.rs` | 路径安全、树、预览、diff 计算 | 会话状态 |
+| `workspace.rs` | 路径安全、树、预览、diff 计算、下载/新建/删除、分片上传（临时文件 + 原子改名） | 会话状态 |
 | `export.rs` | 会话导出：`AgentMessage` 流 → Markdown 转录、文件名与 Content-Disposition | 事件流、HTTP |
 | `skills.rs` | `.agents/skills` 发现、frontmatter 解析、`load_skill` 工具 | MCP、网络 |
 | `mcp.rs` | `.agents/mcp.json` 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配 | 会话状态、UI |
@@ -90,6 +92,9 @@
 25. **MCP 子进程随 Agent 回收**：stdio `Child` 由后台 pump task 持有并 `kill_on_drop(true)`，task 的 `JoinHandle` 用 `DropTask` 在最后一个 `Arc<Client>` 释放时 abort。不要改成全局长驻连接池，否则 `invalidate()` 后子进程泄漏。Windows 上 `npx` 等 `.cmd` shim 必须走 `cmd.exe /C`（见第 9 节）。
 26. **MCP `isError` 以文本返回**：`tools/call` 结果里的 `isError` 用 `AgentToolResult::text(...)` 让模型自行调整，不要抛 `AgentError` 触发重试风暴（同不变量 10）；传输层 / JSON-RPC 层的失败才返回 `Err(AgentError::Tool)`。`load_skill` 找不到技能时也返回带目录清单的 `Ok(...)`。
 27. **文件树默认折叠、按层懒加载**：`workspace::tree` 每次只返回 `rel` 的**直接子项**（`WalkDir` `min_depth(1).max_depth(1)`，`depth` 是相对工作区的绝对层级），不要退回深度 3 的全量平铺，否则左侧栏会被深层目录撑满。前端 `S.treeExpanded` / `S.treeChildren` 维护展开态与缓存，`loadTree()` 时清空（刷新、切工作区都回到全折叠），`renderTree()` 必须同时更新 `#side-tree` 与 `#pane-tree`；行点击用 `document` 上的事件委托，因为每次展开都会重建行 DOM。
+28. **上下文统计只读、不加新表**：`GET /api/sessions/{id}/context-stats` 由 `context_stats::compute` 现场从 `messages`（provider `Usage` + 估算）与 `events`（`compaction` 事件）计算，不写库、不缓存、不在 `AppState` 里存结果；新增统计字段只改 `ContextStats` 与 payload，不要为它开表。压缩历史读的是结构化 `compaction` 事件，**不要**去解析 `status` 文案。
+29. **分片上传的顺序与原子性**：客户端顺序发 chunk，服务端按 `chunk_index` 追加写**同一个**临时文件（无分片目录、无 merge 阶段、不在内存攒整文件）；`received[i]` 必须在字节落盘之后才置位；`complete` 先校验全部分片齐全再 `rename` 入位（跨盘降级 copy+delete），未完成的半成品永远不出现在文件树里。临时文件放 `<工作区>/.rcode/uploads/`（在 `IGNORED` 列表内，树不可见），会话过期由 `upload_init` 的清扫逻辑删除。
+30. **轨迹 trace 与 S.tools 是两套数据**：`S.trace`（按序的用户/助手/思考/工具/上下文条目，供时间线面板渲染）与 `S.tools`（仅工具，供 badge 计数）各自维护、不要合并；流式事件（`message_delta` / `thinking_delta` / `tool_update`）靠 `key` 命中已有条目**原地更新**，不要每个 delta 追加一行；计时只用浏览器时钟（`Date.now()`），start/end/duration 同钟且不为负；`traceClose()` 保证瞬时步骤（user prompt / 上下文注记）不会永远停在「进行中」。
 
 ### 4.1 SQLite 表结构速查
 
@@ -97,7 +102,8 @@
 | --- | --- | --- |
 | 全局 `~/.rcode/config.sqlite` | `models` | `id, name, provider, model_id, base_url, api_key, enabled, sort_order, created_at` |
 | | `workspaces` | `id, name, path, created_at, last_used_at` |
-| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs`） |
+| | `roles` | `id, name, prompt, description, builtin, sort_order, created_at` |
+| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `active_role_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` / `compaction_enabled` / `compaction_threshold_ratio` / `compaction_retain_ratio`） |
 | 工作区 `<path>/.rcode/workspace.sqlite` | `session` | `id, title, created_at, updated_at, provider, model, workspace_id, workspace, status` |
 | | `events` | `session_id, seq, ts, type, payload`，主键 `(session_id, seq)` |
 | | `messages` | `session_id, idx, json`，主键 `(session_id, idx)` |
@@ -123,7 +129,7 @@
 1. `src/protocol.rs` — 若新增了数据结构或请求体，加类型；
 2. 发射方（`session.rs::map_agent_event` / `tools.rs` / `api.rs`）— `bus.emit("kind", json!({...}))`；
 3. `web/core.js` 的 `EVENT_KINDS` 数组 — SSE 是按 `addEventListener(kind)` 逐个注册的，**没列进来的事件浏览器收不到**；
-4. `web/transcript.js` 的 `applyEvent` `switch` — 加渲染分支；
+4. `web/transcript.js` 的 `applyEvent` `switch` — 加渲染分支；若该事件属于轨迹（用户 / 助手 / 思考 / 工具 / 上下文五类之一），同步调 `core.js` 的 `tracePush` / `traceEnd` 维护 `S.trace`，时间线面板才会显示这一步；
 5. `web/style.css` — 新卡片/状态的样式；
 6. `README.md` 的事件表 — 补一行；
 7. 若事件代表运行态变化，确认 `setState` / `replay_end` 的状态恢复逻辑仍正确。
@@ -136,7 +142,7 @@
 - **加 provider**：在 `session.rs::build_agent` 的 `(provider, model)` 分支里加；`provider` 必须能转成 `Arc<dyn Provider>`，模型用 `Model::new(...)` 并配好 `Api`；同时把新值加进设置页 `renderSettingsList` 的 provider 下拉（`models.provider` 是自由文本，DB 不校验枚举）。注意 `make_stream_fn` 负责把 async `stream_simple` 桥接到同步 `StreamFn`（返回 consumer 立刻交回、spawn 任务推事件），换 provider 不要破坏这个桥。
 - **加 REST 接口**：`api.rs::router` 注册路由，返回 `Result<Json<Value>, ApiError>`（错误统一 400 + `{"error":...}`）；文件相关一律走 `workspace_path()` + `safe_join`。
 - **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`WorkspaceDb::rename` / `delete_session` 三表事务）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写库）、`web/sessions.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
-- **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `protocol.rs`（`AppConfig` + `Default`、`ConfigView`/`ConfigPatch` 若兼容接口也要支持、`SettingsView` / `SettingsPatch`）、`store.rs`（`seed` 里 `INSERT OR IGNORE` 默认值、`effective_config()` / `settings_view()` 读取，数值类走 `clamp_*` 兜底）、`api.rs`（`put_settings` 的 `kv` 组装 + `put_config`，都经 `clamp_timeout_secs` / `clamp_retry_attempts` / `clamp_retry_interval_secs` 之类的校验）、设置页 `index.html` 表单 + `web/settings.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。改完必须 `refresh_config()` + invalidate 所有 Agent 才能生效。
+- **加配置字段**：`config` 表是 KV，无需改表结构。要动的是 `protocol.rs`（`AppConfig` + `Default`、`ConfigView`/`ConfigPatch` 若兼容接口也要支持、`SettingsView` / `SettingsPatch`）、`store.rs`（`seed` 里 `INSERT OR IGNORE` 默认值、`effective_config()` / `settings_view()` 读取，数值类走 `clamp_*` 兜底）、`api.rs`（`put_settings` 的 `kv` 组装 + `put_config`，都经 `clamp_timeout_secs` / `clamp_retry_attempts` / `clamp_retry_interval_secs` 之类的校验）、设置页 `index.html` 表单 + `web/settings.js` 的 `openSettings` / `saveSettings`。只有运行时真正需要的值才加进 `AppConfig`（它只是投影）。改完必须 `refresh_config()` + invalidate 所有 Agent 才能生效。三个 active id（`active_model_id` / `active_workspace_id` / `active_role_id`）都要经 `active_ids()` 校验回写；角色字段（`roles` 表、内置角色种子、`restore_builtin_roles`）改动要同步 `POST /api/roles/reset` 语义与顶栏角色下拉。
 - **改设置面板**：模型/工作区列表由 `renderSettingsList()` 渲染，`data-kind` / `data-idx` / `data-field` 三个属性驱动就地编辑；重渲染会重建 DOM，所以输入值必须实时写回 `S.settings`（`oninput` / `onchange`），否则「设为当前」「删除」后用户填写的内容会丢。新增行要给一个非空临时 id，否则无法被设为当前。
 - **改 `faux` 演示**：`demo_steps` 里每个 `FauxStep` 对应一次 `stream_simple` 调用（一次工具回合 = 一步），改动步数要确认最后一轮仍是文本回复，否则 Agent 可能不停调用工具；每次 prompt 前会 `script.set_responses(...)` 重置共享队列。
 - **改技能 / MCP**：`skills.rs` 只做发现与解析（`split_frontmatter` 是极简实现，只取标量字符串和 `>` / `|` 折叠值，别为两个键引入 YAML 依赖）；`mcp.rs` 做配置解析、两种 transport 的 JSON-RPC 和工具适配；`capabilities.rs` 做装配与静态报告。新增 transport 要保持 `Client::request(method, params, expect, timeout)` 单一入口，并同步 `configs_view` 的脱敏视图与 README 支持矩阵。新增能力工具必须明确 `wrap_tool` 的 `force_approval`，且系统提示词片段要追加到 `cfg.system_prompt` 之后——用户自定义提示词不能丢掉能力目录。新增事件按第 6 节清单同步前端。
@@ -189,9 +195,11 @@
 
 提交/交付前逐项确认：
 
-- [ ] `cargo build` 通过、无新增警告；改过 JS 时对 `web/` 下全部 JS 跑 `node --check`（core / markdown / transcript / panels / sessions / settings / app）。
+- [ ] `cargo build` 通过、无新增警告；改过 JS 时对 `web/` 下全部 JS 跑 `node --check`（core / markdown / transcript / panels / sessions / settings / layout / app）。
 - [ ] 前端拆分未被破坏：新增 JS 文件已同步加进 `asset_version()` 的数组、api.rs 的路由与 index.html 的 `<script>` 加载序列（core 最先、app.js 最后）。
-- [ ] `events` 表仍 append-only、seq 单调、先写库再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`（本次新增 `agents_loaded`）。
+- [ ] `events` 表仍 append-only、seq 单调、先写库再广播；新增事件已同步 `EVENT_KINDS` 与 `applyEvent`（轨迹类事件另需 `tracePush`/`traceEnd`）。
+- [ ] 工作区文件管理端点（下载 / 分片上传 init·chunk·complete·abort / mkdir / delete）仍全部走 `workspace_path()` + `safe_join`，无路径穿越；上传临时文件在 `.rcode/uploads/` 且完成后原子入位。
+- [ ] 上下文统计仍只读 `messages` + `events`、不加新表；压缩历史读结构化 `compaction` 事件而非 `status` 文案。
 - [ ] `.agents` 仍在 `build_agent()` 装配、经 invalidate 刷新；MCP 工具强制审批、名称 sanitize/去重、`env`/`headers` 不回显；能力发现失败不阻断 Agent 构建，stdio 子进程随 Agent 回收。
 - [ ] 审批门覆盖新增的敏感工具；审批卡片渲染仍然幂等、null-safe。
 - [ ] 取消路径仍然 `abort` + `reject_all` + 抑制尾部事件 + 复位标志；连接超时路径同样能复位 idle 且推送 `error`（见不变量 20）。

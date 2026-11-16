@@ -48,17 +48,66 @@ pub async fn load(
         extra_tools.push(wrap_tool(Arc::new(tool), runtime, true));
     }
 
+    // Workspace-root AGENTS.md is inlined into the system prompt. Surface its
+    // loaded size so the timeline / capabilities panel can prove it happened —
+    // a silently-inlined instruction file is otherwise invisible to the user.
+    let agents_md = read_workspace_agents_md(workspace);
+    let agents_md_bytes = agents_md.len() as u64;
+
     let event = json!({
         "skills": skill_names,
         "mcp_tools": mcp_names,
         "mcp_servers": servers,
         "errors": errors,
+        "agents_md_bytes": agents_md_bytes,
     });
     Capabilities {
-        system_prompt,
+        system_prompt: system_prompt + &agents_md,
         extra_tools,
         event,
     }
+}
+
+/// Upper bound on the workspace `AGENTS.md` inlined into the system prompt.
+/// The cap only guards against someone parking a huge document at the root and
+/// ballooning every session's context; larger files are truncated, not dropped.
+const MAX_AGENTS_MD_BYTES: u64 = 64 * 1024;
+
+/// Read the workspace-root `AGENTS.md` (project instructions) as a labelled
+/// system-prompt section. Returns an empty string when it is absent, empty, or
+/// unreadable, so nothing extra is appended for workspaces without one. The
+/// path is joined on the session's own workspace root, so the instructions
+/// always match the workspace the agent's tools run in (see invariant 18).
+fn read_workspace_agents_md(workspace: &Path) -> String {
+    let path = workspace.join("AGENTS.md");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return String::new();
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return String::new();
+    }
+    let truncated = meta.len() > MAX_AGENTS_MD_BYTES;
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        // Non-UTF8 or unreadable: skip rather than fail the build.
+        tracing::warn!("AGENTS.md unreadable, skipped: {}", path.display());
+        return String::new();
+    };
+    let mut body = text.trim().to_string();
+    if body.is_empty() {
+        return String::new();
+    }
+    if truncated {
+        // Keep the head; the tail of an oversized instruction file is least load-bearing.
+        let cut = body
+            .char_indices()
+            .map(|(i, _)| i)
+            .take_while(|&i| (i as u64) < MAX_AGENTS_MD_BYTES)
+            .last()
+            .unwrap_or(0);
+        body.truncate(cut);
+        body.push_str("\n\n<!-- AGENTS.md truncated (exceeds 64 KiB) -->");
+    }
+    format!("\n# Workspace instructions (AGENTS.md)\n\n{body}")
 }
 
 /// Static discovery only — never spawns an MCP process. Used by
@@ -77,9 +126,11 @@ pub fn report(workspace: &Path) -> Value {
         })
         .collect();
     let (servers, errors) = mcp::configs_view(workspace);
+    let agents_md_bytes = read_workspace_agents_md(workspace).len() as u64;
     json!({
         "workspace": workspace.to_string_lossy(),
         "roots": roots,
+        "agents_md_bytes": agents_md_bytes,
         "builtin_tools": crate::tools::builtin_tool_views(workspace),
         "skills": skills.iter().map(|s| s.view()).collect::<Vec<_>>(),
         "mcp_servers": servers,

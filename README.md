@@ -11,22 +11,25 @@
 | 能力 | 说明 |
 | --- | --- |
 | 会话与事件流回放 | 多会话，支持新建、重命名（列表 ✎ 或双击顶栏标题）、删除（列表 ✕，需二次确认）；每个会话一条 append-only 的 `events` 表事件流；SSE 支持 `?since=<seq>` 增量回放，刷新页面从 seq 0 重建界面 |
-| 工具调用时间线 | 右侧面板记录每次调用的参数、状态、耗时；消息流内是可展开的工具卡片（参数 + 输出） |
+| 工具调用时间线 | 右侧「时间线」标签渲染**轨迹**（trajectory trace）：用户 / 助手 / 思考 / 工具 / 上下文五类事件按序成行，顶部密度条 + 图例一览本轮全过程，行可展开看时间与内容；`S.tools` 仍单独保留喂工具计数徽标 |
 | 文件树与 diff | 工作区文件树、内容预览；`write` / `edit` 成功前后自动快照（相对 / 绝对路径均可，工作区外文件以绝对路径标注），生成结构化 unified diff |
 | 权限确认与取消 | 敏感工具执行前在 Web 上询问批准；随时中断，中断会 `abort()` 并拒绝所有待审批调用 |
+| 工作区文件管理 | 「文件」标签与文件树行内操作：上传（大文件自动 2 MiB 分片，先落临时文件、完成后原子改名入位）、下载（≤512 KiB，文件名 RFC 5987 编码）、新建文件夹（含缺失父目录）、删除（目录递归，前端二次确认）；全部经 `safe_join` 路径安全检查 |
+| 上下文统计 | 右侧「统计」标签展示当前会话的上下文窗口占用（真实 provider 用量 + 估算）、消息构成环图、逐请求用量趋势柱状图、工具结果 token 排行与压缩历史；数据按需从 `messages` + `events` 计算，无额外存储 |
 | 真实模型 / 离线演示 | `faux` 脚本化 provider 无需密钥即可跑通全流程；`openai` 兼容协议可接任意 OpenAI 兼容服务 |
 | 多模型 / 多工作区 | 模型和工作区都可在设置里配置多条并随时切换；会话按工作区分组展示 |
 | 技能（Skills） | 发现 `<工作区>/.agents/skills` 与 `<用户目录>/.agents/skills` 下的 `SKILL.md`；系统提示词只放名称与描述清单，模型用只读 `load_skill` 工具按需取回正文 |
 | MCP 工具 | 读取两处 `.agents/mcp.json`，连接 stdio / Streamable HTTP server，把 `tools/list` 的每个工具映射成带 `mcp_` 前缀、走审批门的 Agent 工具 |
-| 消息渲染 | 助手消息支持 Markdown 渲染（标题 / 列表 / 表格 / 引用 / 代码块 / 任务列表 / 链接 / 图片 / 分隔线，默认转义防 XSS）；` ```mermaid ` 代码块通过内嵌的官方 Mermaid 库（本地、按需懒加载、无运行时 CDN）渲染成图表 |
+| 消息渲染 | 助手消息支持 Markdown 渲染（标题 / 列表 / 表格 / 引用 / 代码块 / 任务列表 / 链接 / 图片 / 分隔线，默认转义防 XSS）；` ```mermaid ` 代码块通过内嵌的官方 Mermaid 库（本地、按需懒加载、无运行时 CDN）渲染成图表；表格带「导出 Excel」按钮（零依赖生成 `.xlsx`，表头样式 / 列宽 / 数值识别） |
 | 会话导出 | 顶栏「导出」按钮把当前会话下载为 Markdown 文件：用户消息引用块、最终回复正文，中间的助手说明与工具调用/结果折叠进 `<details>`；数据来自 `messages` 表（Agent 的真实上下文），运行中会话导出已提交的部分 |
+| 文件拖拽引用 | 把操作系统里的文件拖进输入框（或从文件树拖文件行）会插入 `@路径` 引用：工作区内的文件用工作区相对路径，工作区外的用本地绝对路径 |
 
-界面是深色 IDE 风格单页应用：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件」三个标签页，另有设置面板。
+界面是深色 IDE 风格单页应用：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件 / 统计 / 能力」五个标签页，另有设置面板（按「模型 / 工作区 / 角色 / 其他」四个标签页分组）。
 
 ## 技术栈
 
 - **内核**：`rpi-ai` 0.22.1（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 0.22.1（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 0.22.1（read / write / edit / grep / find / ls / bash / powershell 及执行环境）。
-- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树。
+- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）。
 - **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成多个模块文件（`core` / `markdown` / `transcript` / `panels` / `sessions` / `settings` / `layout` + 入口 `app.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
@@ -126,7 +129,19 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 4. **替换**：检查点包在 `<compacted-summary>` 标签里作为一条 user 消息，替换被压缩区写入 `messages` 表——事件流回放不受影响（`events` 表是完整历史），下一次 `build_agent()` 起就用压缩后的上下文；
 5. **失败不阻断**：摘要调用失败（网络 / 限流 / 超时 / 取消）只推一条 `status`，本轮按完整历史照常运行。
 
-设置页「其他配置」新增三项（存 `config` 表）：`compaction_enabled`（默认开）、`compaction_threshold_ratio`（默认 0.8）、`compaction_retain_ratio`（默认 0.16）。`faux` 演示模式不参与压缩。
+设置页「其他配置」新增三项（存 `config` 表）：`compaction_enabled`（默认开）、`compaction_threshold_ratio`（默认 0.8）、`compaction_retain_ratio`（默认 0.16）。`faux` 演示模式不参与压缩。每次压缩成功同时发一条人类可读的 `status` 和一条结构化的 `compaction` 事件（`compacted` / `before_tokens` / `after_tokens`），供统计面板直接读取、不解析文案。
+
+### 上下文统计面板
+
+右侧「统计」标签（`GET /api/sessions/{id}/context-stats`，切到该标签或点刷新时按需计算）回答「上下文现在被谁占了、还剩多少」：
+
+- **窗口压力**：当前估算 tokens / 模型窗口（128k）的进度条，叠加压缩触发线与保留线；估算 = 各助手轮 provider 上报的真实 `Usage`（input / output / cache read / cache write / reasoning / total）+ 无 usage 消息（user、tool 结果等）按 UTF-8 字节 / 3 的估算值；
+- **构成**：消息数拆解（user / assistant / tool 结果 / tool 调用 / 压缩检查点）+ 按来源的 token 环图（用户 / 助手文本 / 思考 / 工具结果，内联 SVG、零依赖）；
+- **趋势**：每个有 usage 的助手轮一个柱，柱内绿色段为缓存命中部分；
+- **工具排行**：各工具结果的 token 占用（估算）降序，前端取前 8；
+- **压缩历史**：`events` 表里所有 `compaction` 事件（时间 / seq / 前后 tokens / 被合并条数）。
+
+计算在 `src/context_stats.rs`，只读 `messages` + `events` 两张既有表，无新表、无缓存；provider 未上报 usage 时（如某些兼容网关）面板退化为纯估算。
 
 ## 技能与 MCP（`.agents` 目录）
 
@@ -200,7 +215,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/`、`/app.js`、`/core.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/style.css` | 编译进二进制的静态资源 |
+| GET | `/`、`/app.js`、`/core.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/vendor/mermaid.min.js`、`/style.css` | 编译进二进制的静态资源（mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载） |
 | GET | `/api/config` | 当前生效配置（脱敏投影，含 `models` 列表、`active_model_id`、`roles` 列表与 `active_role_id`，供顶栏下拉） |
 | PUT | `/api/config` | 兼容接口，写杂项 KV 与角色/模型切换：`active_role_id` / `active_model_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
 | GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
@@ -220,8 +235,16 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/sessions/{id}/cancel` | 中断当前运行 |
 | GET | `/api/sessions/{id}/diffs` | 该会话的全部 diff 事件 |
 | GET | `/api/sessions/{id}/export` | 导出会话转录为 Markdown 附件下载（`Content-Disposition: attachment`，文件名 `rcode-<标题>.md`） |
+| GET | `/api/sessions/{id}/context-stats` | 上下文统计：窗口压力、provider token 明细、消息构成、逐请求趋势、工具 token 排行、压缩历史（按需计算，无额外存储） |
 | GET | `/api/workspace/tree?path=` | 单层目录列表（省略 `path` 为根目录；展开目录时按 `path` 懒加载，目录优先排序，每层最多 600 项、忽略常见构建目录）。前端默认全部折叠 |
 | GET | `/api/workspace/file?path=` | 文件内容预览（上限 512 KiB，UTF-8） |
+| GET | `/api/workspace/download?path=` | 下载工作区文件（≤512 KiB）：附件下载，文件名 RFC 5987 编码（非 ASCII 可存活），Content-Type 按扩展名推断 |
+| POST | `/api/workspace/upload/init` | `{"path","total_chunks","overwrite"}` → `{"upload_id","chunk_size"}`（默认 2 MiB）；临时文件落 `<工作区>/.rcode/uploads/`，不在文件树可见；每次 init 顺带清扫 24h 前的残留 |
+| POST | `/api/workspace/upload/chunk?upload_id=&chunk_index=` | 原始 body 为一个分片，客户端**顺序**发送，服务端追加写同一临时文件 |
+| POST | `/api/workspace/upload/complete` | `{"upload_id"}`；校验分片齐全后原子改名入位（跨盘降级 copy+delete） |
+| POST | `/api/workspace/upload/abort` | `{"upload_id"}`；丢弃会话并删临时文件 |
+| POST | `/api/workspace/mkdir` | `{"path"}`；建目录（含缺失父目录），已存在则报错 |
+| POST | `/api/workspace/delete` | `{"path"}`；删文件或**递归**删目录，前端已二次确认；路径不存在时静默成功（幂等），禁止删工作区根 |
 
 错误统一返回 `400 {"error":"..."}`。SSE 回放结束后会推一个**不写入 `events` 表**的控制事件 `replay_end`，其 `payload.running` 告诉前端当前是否仍在运行；心跳 15 秒一次。
 
@@ -247,6 +270,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | `error` | session / AgentEvent | `message` |
 | `cancelled` | session | `text` |
 | `agents_loaded` | capabilities（Agent 构建时） | `skills`, `mcp_tools`, `mcp_servers`（含连接状态/错误）, `errors` |
+| `compaction` | session（自动压缩成功时） | `compacted`, `before_tokens`, `after_tokens`（结构化记录，供上下文统计面板读取；同一时刻另有一条人类可读的 `status`） |
 
 新增事件的完整改动清单见 [AGENTS.md](AGENTS.md)。
 
@@ -278,20 +302,22 @@ src/
   main.rs       启动、配置装配、会话恢复、axum 绑定
   api.rs        REST + SSE 路由，静态资源
   protocol.rs   WireEvent / 配置 / 请求响应结构体
-  store.rs      两个 SQLite 库：全局配置（models/workspaces/config）与工作区数据（session/events/messages）
+  store.rs      两个 SQLite 库：全局配置（models/workspaces/roles/config）与工作区数据（session/events/messages）
   events.rs     EventBus、ApprovalBroker、ToolTimings
-  session.rs    Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复
+  session.rs    Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复、自动压缩
+  context_stats.rs  上下文统计：messages 的 provider 用量 + 估算、events 的 compaction 历史 → 统计面板 payload
   tools.rs      GuardedTool、平台命令工具、审批门、diff 快照
-  workspace.rs  路径安全、文件树、文件预览、diff 生成
+  workspace.rs  路径安全、文件树、文件预览、diff 生成、下载/新建/删除、分片上传
   export.rs     会话导出：AgentMessage 流 → Markdown 转录、文件名与 Content-Disposition
   skills.rs     .agents/skills 发现、frontmatter 解析、load_skill 工具
   mcp.rs        .agents/mcp.json 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配
   capabilities.rs  统筹装配（提示词片段 + 额外工具 + 静态报告）
   faux.rs       离线演示脚本
 web/
-  index.html / style.css
-  core.js（状态与工具）/ markdown.js（渲染 + 表格导出 Excel）/ transcript.js（消息流与事件）
-  panels.js（右侧面板）/ sessions.js（会话、配置下拉与导出）/ settings.js（设置）/ layout.js（三栏分隔条）/ app.js（入口）
+  index.html / style.css / vendor/mermaid.min.js（内嵌 UMD 库，不参与 asset_version 的 hash）
+  core.js（状态 / 工具 / 轨迹 trace 助手）/ markdown.js（渲染 + mermaid + 表格导出 Excel）
+  transcript.js（消息流与事件）/ panels.js（右侧五个标签页：时间线轨迹 / 变更 / 文件管理 / 统计 / 能力）
+  sessions.js（会话、配置下拉与导出）/ settings.js（设置，四标签页）/ layout.js（三栏分隔条）/ app.js（入口 + 文件拖拽引用）
 ```
 
 后续开发规范（不变量、扩展步骤、历史坑）见 [AGENTS.md](AGENTS.md)。

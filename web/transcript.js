@@ -251,6 +251,10 @@ function applyEvent(event) {
       const mcpTools = (p.mcp_tools || []).length;
       const problems = (p.errors || []).length;
       let note = `已加载 ${skills} 个技能、${mcpTools} 个 MCP 工具`;
+      if (p.agents_md_bytes > 0) {
+        const kb = (p.agents_md_bytes / 1024).toFixed(1);
+        note += `、AGENTS.md（${kb} KiB）`;
+      }
       if (problems) note += `（${problems} 条配置或连接提示，见「能力」面板）`;
       appendNote(note, problems ? 'warn' : '');
       if (S.tab === 'agents') loadCapabilities();

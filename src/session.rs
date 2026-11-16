@@ -365,8 +365,9 @@ impl Session {
         let agent = AgentBuilder::new()
             .model(model)
             // Ordered sections, dsh-style: role persona → shared tool/safety
-            // baseline → platform shell hint → `.agents` capabilities addon.
-            // The user-editable role prompt always comes first and is never
+            // baseline → platform shell hint → `.agents` capabilities addon
+            // (skills catalogue + any workspace AGENTS.md instructions). The
+            // user-editable role prompt always comes first and is never
             // replaced by these append-only sections.
             .system_prompt(format!(
                 "{}\n\n{}\n{}\n{}",
