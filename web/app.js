@@ -244,7 +244,10 @@ async function init() {
   try {
     await loadConfig();
     await loadSessions();
-    if (!S.sessions.length && isAdmin()) await createSession();
+    // Every identity, including a first-time CAS user, gets a default session.
+    // create_session pins regular users to their locked /tmp/<user>/workspace
+    // and claims ownership, so there is never a stray session in another dir.
+    if (!S.sessions.length) await createSession();
     if (S.sessions.length) selectSession(S.sessions[0].id);
     await loadTree();
     await loadCapabilities();

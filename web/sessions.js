@@ -179,7 +179,9 @@ async function selectSession(id) {
   if (!meta) return;
   // Selecting a session from another workspace also makes that workspace
   // active, so the file tree and new sessions follow the conversation.
-  if (meta.workspace_id && meta.workspace_id !== S.activeWorkspaceId) {
+  // Regular users are pinned to their own workspace — never call the admin-only
+  // activate endpoint for them (it would 403 and could point them elsewhere).
+  if (isAdmin() && meta.workspace_id && meta.workspace_id !== S.activeWorkspaceId) {
     try {
       await api(`/api/workspaces/${encodeURIComponent(meta.workspace_id)}/activate`, {
         method: 'POST', body: '{}',
