@@ -136,6 +136,8 @@ function bindUI() {
   // `@path` reference (workspace-relative when possible) so the agent knows
   // which files the task is about.
   bindPromptDrop();
+  // File-preview selection → "@path:line" reference toolbar (see panels.js).
+  bindPreviewSelectionGlobal();
   $$('.tab').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
   $$('.settings-tab').forEach((btn) => { btn.onclick = () => switchSettingsTab(btn.dataset.stab); });
   document.addEventListener('keydown', (e) => {

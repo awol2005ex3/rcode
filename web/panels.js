@@ -312,12 +312,181 @@ async function openFile(path, row) {
     S.selectedFile = path;
     $$('.tree-row').forEach((el) => el.classList.toggle('selected', el.dataset.path === path));
     const preview = $('#file-preview');
-    if (preview) preview.innerHTML = `<div class="fp-path">${esc(data.path)} · ${data.size} B</div><pre>${esc(data.content)}</pre>`;
+    if (preview) {
+      const lines = String(data.content).split('\n');
+      // Render as a line-numbered grid so the selection toolbar can compute
+      // which line range the user selected (row index = DOM position).
+      const body = lines.map((l, i) =>
+        `<div class="fp-line" data-ln="${i + 1}"><span class="fp-ln">${i + 1}</span><span class="fp-tx">${esc(l) || ' '}</span></div>`
+      ).join('');
+      preview.innerHTML = `<div class="fp-path">${esc(data.path)} · ${data.size} B</div><div class="fp-code">${body}</div>`;
+      // Store a workspace-relative path for the @reference.
+      const root = String(S.treeRoot || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      const abs = String(data.path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      if (root && abs.toLowerCase().startsWith(root.toLowerCase() + '/')) {
+        S.currentPreviewRef = abs.slice(root.length + 1);
+      } else {
+        S.currentPreviewRef = abs || null;
+      }
+    }
     if (row && !$('#pane-files').contains(row)) switchTab('files');
   } catch (err) {
+    S.currentPreviewRef = null;
     const preview = $('#file-preview');
     if (preview) preview.innerHTML = `<div class="fp-path">读取失败：${esc(err.message)}</div>`;
   }
+}
+
+// ── preview selection → composer reference ─────────────────────────────────
+// Mirrors dsh-file-extra's document-preview selection toolbar: select lines in
+// the file preview, a floating bar offers to reference them in the prompt box.
+// The inserted text is a plain `@path:start-end` reference plus the selected
+// snippet in a fenced code block — no screenshots, no clipboard writes.
+
+/// Guess a fenced-code language tag from a workspace-relative path extension.
+function codeLangForPath(path) {
+  const ext = String(path || '').split('.').pop().toLowerCase();
+  const map = {
+    rs: 'rust', js: 'javascript', ts: 'typescript', py: 'python', go: 'go',
+    java: 'java', c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp', cs: 'csharp',
+    rb: 'ruby', php: 'php', sh: 'bash', ps1: 'powershell', json: 'json',
+    yaml: 'yaml', yml: 'yaml', toml: 'toml', md: 'markdown', html: 'html',
+    css: 'css', sql: 'sql', txt: '',
+  };
+  return Object.prototype.hasOwnProperty.call(map, ext) ? map[ext] : '';
+}
+
+const PREVIEW_TOOLBAR_ID = 'preview-sel-toolbar';
+const PREVIEW_SNIPPET_MAX_LINES = 80;
+
+/// Ensure the floating toolbar exists and return it (hidden by default).
+function previewToolbar() {
+  let bar = document.getElementById(PREVIEW_TOOLBAR_ID);
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = PREVIEW_TOOLBAR_ID;
+    bar.className = 'preview-sel-toolbar';
+    bar.style.display = 'none';
+    const btn = document.createElement('button');
+    btn.className = 'preview-sel-btn';
+    btn.type = 'button';
+    btn.textContent = '引用到提问框';
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const info = currentPreviewSelection;
+      hidePreviewToolbar();
+      if (info) insertPreviewRef(info);
+    };
+    bar.appendChild(btn);
+    document.body.appendChild(bar);
+  }
+  return bar;
+}
+
+function hidePreviewToolbar() {
+  const bar = document.getElementById(PREVIEW_TOOLBAR_ID);
+  if (bar) bar.style.display = 'none';
+}
+
+let currentPreviewSelection = null;
+
+/// Read the active selection; when it spans whole line(s) inside the preview
+/// code area, record { ref, start, end, snippet } and show the toolbar.
+function updatePreviewSelection() {
+  const sel = document.getSelection();
+  const preview = $('#file-preview');
+  const bar = previewToolbar();
+  currentPreviewSelection = null;
+  if (!sel || sel.isCollapsed || !preview || !S.currentPreviewRef) {
+    bar.style.display = 'none';
+    return;
+  }
+  // Both endpoints must sit inside the preview pane (dragged selections can
+  // anchor outside; require anchor and focus both within for a clean range).
+  if (!preview.contains(sel.anchorNode) || !preview.contains(sel.focusNode)) {
+    bar.style.display = 'none';
+    return;
+  }
+  const code = preview.querySelector('.fp-code');
+  if (!code) { bar.style.display = 'none'; return; }
+  const rows = Array.from(code.querySelectorAll('.fp-line'));
+  if (!rows.length) { bar.style.display = 'none'; return; }
+  const lineOf = (node) => {
+    let n = node;
+    while (n && n !== code) {
+      if (n.nodeType === 1 && n.classList && n.classList.contains('fp-line')) {
+        return Number(n.dataset.ln) || 0;
+      }
+      n = n.parentNode;
+    }
+    return 0;
+  };
+  let start = lineOf(sel.anchorNode);
+  let end = lineOf(sel.focusNode);
+  if (!start || !end) { bar.style.display = 'none'; return; }
+  if (start > end) { const t = start; start = end; end = t; }
+  const span = end - start + 1;
+  const truncated = span > PREVIEW_SNIPPET_MAX_LINES;
+  const snippet = rows
+    .filter((r) => { const ln = Number(r.dataset.ln); return ln >= start && ln <= end; })
+    .map((r) => { const tx = r.querySelector('.fp-tx'); return tx ? tx.textContent : ''; })
+    .slice(0, PREVIEW_SNIPPET_MAX_LINES)
+    .join('\n');
+  if (!snippet.trim()) { bar.style.display = 'none'; return; }
+  currentPreviewSelection = {
+    ref: S.currentPreviewRef, start, end,
+    snippet: truncated ? `${snippet}\n…（已截断，共 ${span} 行）` : snippet,
+  };
+  // Position the toolbar just above the selection.
+  const range = sel.getRangeAt(0);
+  const rect = range.getBoundingClientRect();
+  bar.style.display = 'flex';
+  const bw = bar.offsetWidth || 120;
+  const bh = bar.offsetHeight || 28;
+  let left = rect.left + rect.width / 2 - bw / 2;
+  let top = rect.top - bh - 6;
+  left = Math.max(8, Math.min(left, window.innerWidth - bw - 8));
+  if (top < 8) top = rect.bottom + 6;
+  bar.style.left = `${Math.round(left)}px`;
+  bar.style.top = `${Math.round(top)}px`;
+}
+
+/// Build the `@path:start-end` reference + fenced snippet and append it to the
+/// prompt textarea (without sending). Paths with spaces get quoted.
+function insertPreviewRef(info) {
+  const prompt = $('#prompt');
+  if (!prompt) return;
+  const p = String(info.ref || '').replace(/\\/g, '/');
+  const hasSpace = /\s/.test(p);
+  const ref = hasSpace ? `@"${p}":${info.start}-${info.end}` : `@${p}:${info.start}-${info.end}`;
+  const lang = codeLangForPath(p);
+  const fence = '```' + lang;
+  const block = `${ref}\n${fence}\n${info.snippet}\n\`\`\``;
+  const sep = prompt.value.trim() ? '\n' : '';
+  prompt.value = prompt.value + sep + block;
+  prompt.focus();
+  // Move caret to the end so the user can keep typing the question.
+  prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+}
+
+/// One-time global wiring: track selection changes and hide the toolbar on
+/// scroll / outside clicks. Called from bindUI(); safe to call once.
+function bindPreviewSelectionGlobal() {
+  if (window.__previewSelBound) return;
+  window.__previewSelBound = true;
+  document.addEventListener('selectionchange', updatePreviewSelection);
+  const pane = $('#pane-files');
+  if (pane) pane.addEventListener('scroll', hidePreviewToolbar, { passive: true });
+  window.addEventListener('resize', hidePreviewToolbar);
+  // Clicking elsewhere in the document (but not the toolbar button) hides it.
+  document.addEventListener('mousedown', (e) => {
+    const bar = document.getElementById(PREVIEW_TOOLBAR_ID);
+    if (bar && !bar.contains(e.target)) {
+      // Let the new selection settle first; selectionchange will re-evaluate.
+      setTimeout(updatePreviewSelection, 0);
+    }
+  });
 }
 
 // ── file management: download, delete, mkdir, chunked upload ───────────────

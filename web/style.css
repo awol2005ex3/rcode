@@ -448,7 +448,19 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .file-row .f-glyph { color: var(--dim); }
 .file-preview { margin-top: 12px; border-top: 1px solid var(--border-soft); padding-top: 10px; }
 .file-preview .fp-path { font: 10.5px var(--mono); color: var(--accent); margin-bottom: 7px; word-break: break-all; }
-.file-preview pre { margin: 0; background: #0c1118; border: 1px solid var(--border-soft); border-radius: 6px; padding: 9px; font: 10.5px/1.6 var(--mono); color: #b9c7d6; white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; }
+/* Line-numbered preview body. Rows are the selection unit for the
+   "reference to composer" toolbar; the gutter number stays unselectable. */
+.file-preview .fp-code { background: #0c1118; border: 1px solid var(--border-soft); border-radius: 6px; padding: 6px 0; font: 10.5px/1.6 var(--mono); color: #b9c7d6; max-height: 420px; overflow: auto; }
+.file-preview .fp-line { display: flex; align-items: flex-start; }
+.file-preview .fp-line:hover { background: rgba(122, 162, 255, .06); }
+.file-preview .fp-ln { flex: 0 0 44px; text-align: right; padding: 0 8px 0 0; color: var(--dim); user-select: none; -webkit-user-select: none; border-right: 1px solid var(--border-soft); margin-right: 8px; }
+.file-preview .fp-tx { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; padding-right: 9px; }
+
+/* Floating selection toolbar for the file preview (dsh-style). Fixed-position
+   so it can sit just above the selection regardless of the pane's scroll. */
+.preview-sel-toolbar { position: fixed; z-index: 40; display: flex; align-items: center; gap: 4px; padding: 3px; background: var(--panel-3); border: 1px solid var(--border); border-radius: 7px; box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+.preview-sel-btn { border: 1px solid rgba(122,162,255,.35); background: var(--accent-soft); color: var(--accent); border-radius: 5px; padding: 3px 9px; font-size: 11px; cursor: pointer; white-space: nowrap; }
+.preview-sel-btn:hover { background: rgba(122,162,255,.2); }
 
 /* ── modal ───────────────────────────────────────────────── */
 .modal { position: fixed; inset: 0; background: rgba(3,6,10,.72); backdrop-filter: blur(4px); display: grid; place-items: center; z-index: 50; }

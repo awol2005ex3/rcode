@@ -37,6 +37,9 @@ const S = {
   // Kept separate from S.tools (which stays tool-only, feeding the badge).
   trace: [], traceIndex: new Map(), thinkingEntry: null,
   domCounter: 0, tree: [], selectedFile: null,
+  // Workspace-relative path of the file currently shown in the preview pane.
+  // Lets the selection toolbar build an `@path:line` reference for the composer.
+  currentPreviewRef: null,
   contextStats: null, // last-loaded context-stats payload for the stats pane
   treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),
   uploadDir: '', // target directory (workspace-relative, '' = root) for uploads / new folder
