@@ -198,6 +198,7 @@ async function selectSession(id) {
   S.currentId = id;
   S.lastSeq = 0;
   S.tools = []; S.toolIndex = new Map(); S.approvals = new Map(); S.diffs = [];
+  S.trace = []; S.traceIndex = new Map(); S.thinkingEntry = null;
   S.streaming = null; S.domCounter = 0; S.selectedFile = null;
   S.replaying = true;
   resetTranscript();

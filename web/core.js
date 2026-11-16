@@ -32,6 +32,10 @@ const S = {
   busy: false, tab: 'timeline', streaming: null, replaying: true,
   settingsTab: 'models',
   tools: [], toolIndex: new Map(), approvals: new Map(), diffs: [],
+  // Trajectory trace: every transcript-worthy event (user / assistant / thinking
+  // / tool / context) in order, plus a seq -> trace-index map for in-place updates.
+  // Kept separate from S.tools (which stays tool-only, feeding the badge).
+  trace: [], traceIndex: new Map(), thinkingEntry: null,
   domCounter: 0, tree: [], selectedFile: null,
   treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),
   uploadDir: '', // target directory (workspace-relative, '' = root) for uploads / new folder
@@ -85,4 +89,85 @@ function setState(state, text) {
   S.busy = cls !== 'idle';
   $('#btn-cancel').disabled = !S.busy;
   $('#btn-send').disabled = S.busy;
+}
+
+// ── trajectory trace ───────────────────────────────────────────────────────
+// A transcript-wide record of "what happened, in order": user prompts,
+// assistant replies, thinking, tool calls and context notes. The timeline
+// pane renders it (with a density strip) instead of a bare tool list.
+const TRACE_KIND = {
+  user:      { label: '用户',   cls: 'user' },
+  assistant: { label: '助手',   cls: 'assistant' },
+  thinking:  { label: '思考',   cls: 'thinking' },
+  tool:      { label: '工具',   cls: 'tool' },
+  context:   { label: '上下文', cls: 'context' },
+};
+
+/// Append a new trace entry (or update an existing one addressed by `key`).
+/// Returns the entry. `key` lets streaming events (message_delta / thinking_delta
+/// / tool_update) mutate one entry instead of appending a new row per delta.
+/// Timing always uses the browser clock (`Date.now()`), never the server `ts`,
+/// so start/end/duration stay on one clock and never go negative.
+function tracePush(kind, data = {}, key = null) {
+  let entry;
+  if (key && S.traceIndex.has(key)) {
+    entry = S.trace[S.traceIndex.get(key)];
+    Object.assign(entry, { kind }, data);
+    scheduleTimeline();
+    return entry;
+  }
+  // Adding a new step: close any previous instantaneous step that never got an
+  // explicit end event (user prompt / context note), so only genuinely active
+  // steps (streaming assistant/thinking, running tool) stay at "进行中".
+  traceClose();
+
+  entry = {
+    kind, order: S.trace.length + 1,
+    startedAt: Date.now(), endedAt: 0, duration: 0, dom: '',
+    text: '', name: '', args: null, state: '',
+    ...data,
+  };
+  if (!entry.startedAt) entry.startedAt = Date.now();
+  if (key) S.traceIndex.set(key, S.trace.length);
+  S.trace.push(entry);
+  scheduleTimeline();
+  return entry;
+}
+
+/// Mark an entry finished (records end time + clamped duration).
+function traceEnd(entry, ts = Date.now()) {
+  if (!entry) return;
+  entry.endedAt = ts;
+  if (!entry.startedAt || entry.startedAt > ts) entry.startedAt = ts;
+  entry.duration = Math.max(0, ts - entry.startedAt);
+  scheduleTimeline();
+}
+
+/// Close the most recent still-open entry, if nothing else is actively running.
+/// Instantaneous steps (user prompt / a reasoning turn / a finished tool) have
+/// no explicit end event, so without this they would sit at "进行中" forever
+/// even after later steps complete. Streaming entries (assistant / thinking) and
+/// running tools are excluded — they close via traceEnd when their stream ends.
+function traceClose() {
+  for (let i = S.trace.length - 1; i >= 0; i--) {
+    const e = S.trace[i];
+    if (e.endedAt) return;
+    const streaming = (e.kind === 'assistant' || e.kind === 'thinking') ||
+      (e.kind === 'tool' && (e.state === 'run' || e.state === 'wait'));
+    if (streaming) return;
+    traceEnd(e);
+    return;
+  }
+}
+
+// Streaming deltas fire many times a second; coalesce re-renders into one
+// animation frame so the timeline stays cheap without losing the final state.
+let timelineScheduled = false;
+function scheduleTimeline() {
+  if (timelineScheduled) return;
+  timelineScheduled = true;
+  requestAnimationFrame(() => {
+    timelineScheduled = false;
+    renderTimeline();
+  });
 }

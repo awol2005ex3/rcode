@@ -104,18 +104,40 @@ function applyEvent(event) {
       appendNote(`会话已创建 · 工作区 ${p.workspace || ''}`);
       break;
     case 'user_message':
-      appendHtml(`<div class="bubble"><span class="who">你</span>${esc(p.text || '')}</div>`, 'msg msg-user');
-      S.streaming = null;
+      {
+        const node = appendHtml(`<div class="bubble"><span class="who">你</span>${esc(p.text || '')}</div>`, 'msg msg-user');
+        const entry = tracePush('user', { text: p.text || '' });
+        entry.dom = `trace-${entry.order}`;
+        node.id = entry.dom;
+        S.streaming = null;
+      }
       break;
     case 'status':
       setState(p.state, p.text);
+      // status fires often (running / retry / idle); the trajectory only marks
+      // turn boundaries, handled by turn_start / agent_end below.
+      if (p.state === 'idle' && S.thinkingEntry) {
+        traceEnd(S.thinkingEntry); S.thinkingEntry = null;
+      }
+      if (p.state === 'idle') traceClose();
+      break;
+    case 'turn_start':
+      if (S.thinkingEntry) { traceEnd(S.thinkingEntry); S.thinkingEntry = null; }
+      tracePush('context', { text: '新的推理轮次' });
       break;
     case 'message_start':
       if (p.kind === 'assistant') {
+        // A reasoning block, if any, is complete once prose starts.
+        if (S.thinkingEntry) { traceEnd(S.thinkingEntry); S.thinkingEntry = null; }
         const node = appendHtml(
           `<div class="who">rcode</div><div class="md"><span class="caret"></span></div>`,
           'msg msg-assistant');
         S.streaming = { el: node, text: '' };
+        // Register the assistant reply on the trajectory; deltas update it in place.
+        const entry = tracePush('assistant', { text: '' });
+        entry.dom = `trace-${entry.order}`;
+        node.id = entry.dom;
+        S.streaming.traceEntry = entry;
       }
       break;
     case 'message_delta':
@@ -124,6 +146,10 @@ function applyEvent(event) {
         const target = streamingMd();
         if (target) target.innerHTML = md(S.streaming.text) + '<span class="caret"></span>';
         scrollToBottom();
+        if (S.streaming.traceEntry) {
+          S.streaming.traceEntry.text = S.streaming.text;
+          scheduleTimeline();
+        }
       }
       break;
     case 'message_end':
@@ -131,13 +157,31 @@ function applyEvent(event) {
         if (!S.streaming) {
           const node = appendHtml(`<div class="who">rcode</div><div class="md"></div>`, 'msg msg-assistant');
           S.streaming = { el: node, text: '' };
+          const entry = tracePush('assistant', { text: '' });
+          entry.dom = `trace-${entry.order}`;
+          node.id = entry.dom;
+          S.streaming.traceEntry = entry;
         }
         const target = streamingMd();
         if (target) { target.innerHTML = md(p.text || S.streaming.text); renderDiagrams(target).catch(() => {}); }
+        if (S.streaming.traceEntry) {
+          S.streaming.traceEntry.text = p.text || S.streaming.text;
+          traceEnd(S.streaming.traceEntry);
+        }
         S.streaming = null;
         scrollToBottom();
       }
       break;
+    case 'thinking_delta': {
+      // Reasoning stream — one trajectory row that grows in place.
+      if (!S.thinkingEntry) {
+        const entry = tracePush('thinking', { text: '' });
+        S.thinkingEntry = entry;
+      }
+      S.thinkingEntry.text = (S.thinkingEntry.text || '') + (p.delta || '');
+      scheduleTimeline();
+      break;
+    }
     case 'tool_start':
       startTool(p);
       break;
@@ -154,6 +198,15 @@ function applyEvent(event) {
       item.text = resultText(p.result);
       updateToolCard(item);
       renderTimeline();
+      // Reflect the settled state on the trajectory row; its duration comes
+      // from startedAt/endedAt (set by traceEnd), matching the other rows.
+      if (item.traceEntry) {
+        const entry = tracePush('tool', {
+          name: item.name, args: item.args, state: item.state,
+          text: item.text,
+        }, `tool-${item.id}`);
+        traceEnd(entry);
+      }
       break;
     }
     case 'approval_request':
@@ -166,11 +219,15 @@ function applyEvent(event) {
       addDiff(event.seq, p.diff || {});
       break;
     case 'agent_end':
+      if (S.thinkingEntry) { traceEnd(S.thinkingEntry); S.thinkingEntry = null; }
       if (S.streaming) {
         const target = streamingMd();
         if (target) { target.innerHTML = md(S.streaming.text); renderDiagrams(target).catch(() => {}); }
         S.streaming = null;
       }
+      // The run is over: close any trailing instantaneous step (a final diff /
+      // context note) so nothing is left stuck at "进行中".
+      traceClose();
       break;
     case 'error':
       appendNote(p.message || '发生错误', 'error');
@@ -203,6 +260,13 @@ function startTool(p) {
   };
   S.tools.push(item);
   S.toolIndex.set(item.id, item);
+  // Mirror the tool call onto the trajectory as a kind='tool' entry.
+  const entry = tracePush('tool', {
+    name: item.name, args: item.args, state: 'run',
+    id: item.id,
+  }, `tool-${item.id}`);
+  item.traceEntry = entry;
+  entry.dom = item.dom;
   const card = document.createElement('div');
   card.className = 'tool-card pending';
   card.id = item.dom;
@@ -240,7 +304,10 @@ function updateToolCard(item) {
 // ── approvals ──────────────────────────────────────────────────────────────
 function showApproval(p) {
   const item = S.toolIndex.get(p.tool_call_id);
-  if (item && item.state === 'run') { item.state = 'wait'; updateToolCard(item); renderTimeline(); }
+  if (item && item.state === 'run') {
+    item.state = 'wait'; updateToolCard(item); renderTimeline();
+    if (item.traceEntry) tracePush('tool', { name: item.name, args: item.args, state: 'wait' }, `tool-${item.id}`);
+  }
   const card = document.createElement('div');
   card.className = 'approval-card';
   card.dataset.requestId = p.request_id;
@@ -309,7 +376,10 @@ function resolveApprovalCard(p) {
     S.approvals.delete(p.request_id);
   }
   const item = S.toolIndex.get(p.tool_call_id);
-  if (item && item.state === 'wait') { item.state = 'run'; updateToolCard(item); renderTimeline(); }
+  if (item && item.state === 'wait') {
+    item.state = 'run'; updateToolCard(item); renderTimeline();
+    if (item.traceEntry) tracePush('tool', { name: item.name, args: item.args, state: 'run' }, `tool-${item.id}`);
+  }
 }
 
 // ── diffs ──────────────────────────────────────────────────────────────────
