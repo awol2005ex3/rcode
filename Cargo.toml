@@ -33,3 +33,9 @@ sha2 = "0.10"
 subtle = "2"
 hex = "0.4"
 base64 = "0.22"
+
+# Linux shell sandbox: confine the agent's shell subprocess (and all its
+# descendants) to the session workspace at the kernel level. Windows is a
+# dev/test target only and does not get this hardening.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"

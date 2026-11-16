@@ -14,6 +14,7 @@ mod faux;
 mod git;
 mod mcp;
 mod protocol;
+mod sandbox;
 mod session;
 mod skills;
 mod store;
@@ -32,8 +33,19 @@ use crate::api::AppState;
 use crate::session::{Session, SharedConfig};
 use crate::store::{GlobalDb, WorkspaceDb};
 
+fn main() -> Result<()> {
+    // Landlock helper: a hidden subcommand that confines itself and execs the
+    // real shell. Must run before the Tokio runtime so the process is
+    // single-threaded when restrict_self() is called. On Linux this either
+    // never returns (exec) or exits; on other platforms it returns false.
+    if sandbox::maybe_run_helper() {
+        return Ok(());
+    }
+    async_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn async_main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

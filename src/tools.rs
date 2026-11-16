@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,16 +16,17 @@ use rpi_tools::{
     ExecutionEnv, ExecutionToolContext, MutatingEnv, OsExecutionEnv, create_edit_tool,
     create_find_tool, create_grep_tool, create_ls_tool, create_read_tool, create_write_tool,
 };
-#[cfg(not(windows))]
-use rpi_tools::create_bash_tool;
 #[cfg(windows)]
-use rpi_tools::create_powershell_tool;
+use base64::Engine as _;
+use rpi_agent::types::TextContentOrImage;
+use rpi_ai::types::{ConstrainedSamplingConfig, ConstrainedStrictness};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::events::{SharedApprovals, SharedBus};
-use crate::workspace::{diff_payload, safe_join};
+use crate::workspace::{diff_payload, resolve_agent_path, safe_join};
 
 #[derive(Clone)]
 pub struct ToolRuntime {
@@ -89,13 +90,29 @@ impl ShellKind {
     /// Appended to the system prompt so a real model picks the right tool and
     /// the right command syntax for this host.
     pub fn hint(self) -> &'static str {
+        // The sandbox note is inlined into each literal to keep &'static str.
         match self {
-            ShellKind::Bash => "The command tool is `bash`; use POSIX shell syntax.",
-            ShellKind::Sh => "The command tool is named `bash` but runs /bin/sh; use POSIX sh syntax only, no bash-specific features.",
-            ShellKind::PowerShell => "The command tool is `powershell`; use PowerShell syntax.",
-            ShellKind::Cmd => "The command tool is `cmd`; use Windows CMD syntax.",
+            ShellKind::Bash => concat!(
+                "The command tool is `bash`; use POSIX shell syntax.",
+                " The command's working directory is the workspace root and the process is sandboxed to it: use relative paths for your files (e.g. `script.py`), never '/workspace/...' or absolute home paths. Reads/writes outside the workspace are blocked by the OS."
+            ),
+            ShellKind::Sh => concat!(
+                "The command tool is named `bash` but runs /bin/sh; use POSIX sh syntax only, no bash-specific features.",
+                " The command's working directory is the workspace root and the process is sandboxed to it: use relative paths for your files (e.g. `script.py`), never '/workspace/...' or absolute home paths. Reads/writes outside the workspace are blocked by the OS."
+            ),
+            ShellKind::PowerShell => concat!(
+                "The command tool is `powershell`; use PowerShell syntax.",
+                " The command's working directory is the workspace root and the process is sandboxed to it: use relative paths for your files (e.g. `.\\script.py`), never absolute home paths. Reads/writes outside the workspace may be restricted."
+            ),
+            ShellKind::Cmd => concat!(
+                "The command tool is `cmd`; use Windows CMD syntax.",
+                " The command's working directory is the workspace root: use relative paths for your files (e.g. `script.py`), never absolute home paths."
+            ),
         }
     }
+}
+
+impl ShellKind {
 }
 
 pub fn shell_kind() -> ShellKind {
@@ -179,17 +196,21 @@ fn build_execution_env(workspace: &Path) -> OsExecutionEnv {
 }
 
 #[cfg(windows)]
-fn push_shell_tool(raw: &mut Vec<Arc<dyn AgentTool>>, ctx: &ExecutionToolContext, workspace: &Path) {
+fn push_shell_tool(
+    raw: &mut Vec<Arc<dyn AgentTool>>,
+    _ctx: &ExecutionToolContext,
+    workspace: &Path,
+) {
     if shell_kind() == ShellKind::Cmd {
         raw.push(Arc::new(CmdTool::new(workspace.to_path_buf())));
     } else {
-        raw.push(create_powershell_tool(ctx));
+        raw.push(Arc::new(PowerShellTool::new(workspace.to_path_buf())));
     }
 }
 
 #[cfg(not(windows))]
-fn push_shell_tool(raw: &mut Vec<Arc<dyn AgentTool>>, ctx: &ExecutionToolContext, _workspace: &Path) {
-    raw.push(create_bash_tool(ctx, None));
+fn push_shell_tool(raw: &mut Vec<Arc<dyn AgentTool>>, _ctx: &ExecutionToolContext, workspace: &Path) {
+    raw.push(Arc::new(BashTool::new(workspace)));
 }
 
 /// The unguarded rpi built-ins. `build_tools` wraps these with the approval
@@ -251,6 +272,405 @@ pub fn wrap_tool(
         runtime: runtime.clone(),
         force_approval,
     }) as Arc<dyn AgentTool>
+}
+
+/// Keep only the last `max` chars (error detail usually lives at the tail).
+fn tail_chars(s: &str, max: usize) -> String {
+    let mut chars: Vec<char> = s.chars().rev().take(max).collect();
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+/// Verbose shell failure: the upstream rpi tools only report the exit code
+/// (plus a combined output that is often empty), which leaves the UI card
+/// saying nothing but `tool error: PowerShell exited with code 1`. Always show
+/// what was run, where, and both streams separately so the model and the user
+/// can actually diagnose the failure.
+fn shell_failure(
+    shell: &str,
+    command: &str,
+    cwd: &Path,
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> AgentError {
+    shell_failure_status(
+        shell,
+        command,
+        cwd,
+        &format!("退出码 {code}"),
+        stdout,
+        stderr,
+    )
+}
+
+/// Same as `shell_failure` but with a free-form status (timeout, aborted, …).
+fn shell_failure_status(
+    shell: &str,
+    command: &str,
+    cwd: &Path,
+    status: &str,
+    stdout: &str,
+    stderr: &str,
+) -> AgentError {
+    let out = tail_chars(stdout.trim_end(), 4000);
+    let err = tail_chars(stderr.trim_end(), 4000);
+    let mut text = format!(
+        "{shell} 执行失败\n命令: {command}\n工作目录: {}\n状态: {status}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        cwd.display(),
+        if out.is_empty() { "(空)" } else { &out },
+        if err.is_empty() { "(空)" } else { &err },
+    );
+    if out.is_empty() && err.is_empty() {
+        let first = command.trim().split_whitespace().next().unwrap_or("");
+        let probe = match shell {
+            "PowerShell" => format!("Get-Command {first} 或 where.exe {first}"),
+            "CMD" => format!("where.exe {first}"),
+            _ => format!("command -v {first} 或 type {first}"),
+        };
+        text.push_str(&format!(
+            "\n提示: 命令没有任何输出就退出了。常见原因：命令不存在、程序静默失败，或被 shell 吞掉了错误；可先执行 {probe} 确认。"
+        ));
+    }
+    AgentError::Tool(text)
+}
+
+/// Self-contained POSIX shell tool. Unlike rpi-tools' `create_bash_tool`,
+/// which folds stdout+stderr into one rolling buffer and reports only the exit
+/// code on failure, this keeps both streams separate (for diagnostics) and
+/// reuses `shell_failure_status` for verbose errors.
+///
+/// Kept free of platform `#[cfg]` (except the process-group line) so it still
+/// type-checks when built on Windows — that's how we validate it here.
+pub struct BashTool {
+    schema: Tool,
+    program: PathBuf,
+    cwd: PathBuf,
+}
+
+impl BashTool {
+    fn new(workspace: &Path) -> Self {
+        let program = if let Ok(custom) = std::env::var("RCODE_SHELL_PATH") {
+            let p = PathBuf::from(&custom);
+            if p.is_file() { p } else { Self::discover_program() }
+        } else {
+            Self::discover_program()
+        };
+        Self {
+            schema: Tool {
+                name: "bash".into(),
+                description: "Execute a Bash/POSIX command in the working directory. Returns stdout and stderr. Non-zero exit is a normal command result (e.g. grep with no match).".into(),
+                parameters: rpi_ai::types::Schema::new(json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Bash/POSIX command to execute" },
+                        "timeout": { "type": "number", "description": "Timeout in seconds (default 120)" }
+                    },
+                    "required": ["command"]
+                })),
+                constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
+                    strict: ConstrainedStrictness::Prefer,
+                }),
+            },
+            program,
+            cwd: workspace.to_path_buf(),
+        }
+    }
+
+    fn discover_program() -> PathBuf {
+        let candidates: &[&str] = match shell_kind() {
+            ShellKind::Bash => &["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"],
+            _ => &["/bin/sh", "/usr/bin/sh"],
+        };
+        candidates
+            .iter()
+            .find(|p| Path::new(p).is_file())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(*candidates.first().unwrap()))
+    }
+}
+
+#[async_trait]
+impl AgentTool for BashTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+    fn label(&self) -> &str {
+        "bash"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        signal: CancellationToken,
+        on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let command = params["command"]
+            .as_str()
+            .ok_or_else(|| AgentError::Validation("bash 缺少 command 参数".into()))?
+            .to_string();
+        let timeout = params["timeout"].as_f64().unwrap_or(120.0).max(1.0);
+
+        // Build via the sandbox module: on Linux with Landlock enabled this
+        // re-execs our own helper, which confines the process then execs the
+        // shell. The stdio pipes and cwd below pass through unchanged.
+        let argv: Vec<std::ffi::OsString> = vec!["-c".into(), command.clone().into()];
+        let std_cmd = crate::sandbox::shell_command(&self.program, argv, &self.cwd);
+        let mut cmd = tokio::process::Command::from(std_cmd);
+        cmd.current_dir(&self.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| AgentError::Tool(format!("bash 启动失败: {e}")))?;
+        let mut stdout = child.stdout.take().expect("stdout piped");
+        let mut stderr = child.stderr.take().expect("stderr piped");
+
+        // Drain both pipes concurrently so neither can fill up and stall the
+        // child. Each reader owns its own buffer; a shared rolling buffer
+        // feeds the partial-update callback (tool card live output).
+        let combined = Arc::new(Mutex::new(String::new()));
+        let out_updates = combined.clone();
+        let out_cb = on_update.clone();
+        let out_task = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            let mut text = String::new();
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        text.push_str(&chunk);
+                        {
+                            let mut c = out_updates.lock().unwrap();
+                            c.push_str(&chunk);
+                            let snapshot = c.clone();
+                            drop(c);
+                            out_cb(AgentToolResult {
+                                content: vec![TextContentOrImage::text(snapshot)],
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+            text
+        });
+        let err_updates = combined.clone();
+        let err_cb = on_update.clone();
+        let err_task = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            let mut text = String::new();
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        text.push_str(&chunk);
+                        {
+                            let mut c = err_updates.lock().unwrap();
+                            c.push_str(&chunk);
+                            let snapshot = c.clone();
+                            drop(c);
+                            err_cb(AgentToolResult {
+                                content: vec![TextContentOrImage::text(snapshot)],
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+            text
+        });
+
+        enum WaitOutcome {
+            Exited(std::process::ExitStatus),
+            TimedOut,
+            Cancelled,
+        }
+        let outcome = tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs_f64(timeout), child.wait()) => {
+                match res {
+                    Ok(Ok(st)) => WaitOutcome::Exited(st),
+                    Ok(Err(e)) => return Err(AgentError::Tool(format!("bash 等待进程失败: {e}"))),
+                    Err(_) => WaitOutcome::TimedOut,
+                }
+            }
+            _ = signal.cancelled() => WaitOutcome::Cancelled,
+        };
+
+        if matches!(outcome, WaitOutcome::TimedOut | WaitOutcome::Cancelled) {
+            let _ = child.kill().await;
+        }
+        let out = out_task.await.unwrap_or_default();
+        let err = err_task.await.unwrap_or_default();
+
+        match outcome {
+            WaitOutcome::TimedOut => {
+                return Err(shell_failure_status(
+                    "bash", &command, &self.cwd,
+                    &format!("执行超时（{timeout:.0}s）"), &out, &err,
+                ));
+            }
+            WaitOutcome::Cancelled => {
+                return Err(shell_failure_status("bash", &command, &self.cwd, "已取消", &out, &err));
+            }
+            WaitOutcome::Exited(status) => {
+                if !status.success() {
+                    return Err(shell_failure(
+                        "bash", &command, &self.cwd,
+                        status.code().unwrap_or(-1), &out, &err,
+                    ));
+                }
+            }
+        }
+
+        let mut text = out;
+        if !err.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&err);
+        }
+        Ok(AgentToolResult::text(if text.trim().is_empty() {
+            "(no output)".into()
+        } else {
+            text
+        }))
+    }
+}
+
+/// Drop-in replacement for rpi-tools' `PowerShellTool` with useful errors.
+/// Tool name and schema stay identical, so the model and the capabilities
+/// panel see exactly the same tool as before.
+#[cfg(windows)]
+pub struct PowerShellTool {
+    schema: Tool,
+    cwd: PathBuf,
+}
+
+#[cfg(windows)]
+impl PowerShellTool {
+    fn new(cwd: PathBuf) -> Self {
+        Self {
+            schema: Tool {
+                name: "powershell".into(),
+                description: "Execute a PowerShell command on Windows. Returns stdout and stderr."
+                    .into(),
+                parameters: rpi_ai::types::Schema::new(json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "PowerShell command to execute" },
+                        "timeout": { "type": "number", "description": "Timeout in seconds" }
+                    },
+                    "required": ["command"]
+                })),
+                constrained_sampling: None,
+            },
+            cwd,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[async_trait]
+impl AgentTool for PowerShellTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "powershell"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let command = params["command"]
+            .as_str()
+            .ok_or_else(|| AgentError::Validation("powershell 缺少 command 参数".into()))?
+            .to_string();
+        let timeout = params["timeout"].as_f64().unwrap_or(60.0).max(1.0);
+
+        // Same transport as rpi-tools: UTF-16LE + base64 so quotes and
+        // newlines in the model-authored command cannot be reinterpreted.
+        let utf16: Vec<u8> = command
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        let program = std::env::var_os("ProgramFiles")
+            .map(|p| PathBuf::from(p).join("PowerShell/7/pwsh.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+        let mut cmd = tokio::process::Command::new(program);
+        let args = [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded.as_str(),
+        ];
+        cmd.args(args)
+            .current_dir(&self.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let wait = tokio::time::timeout(Duration::from_secs_f64(timeout), cmd.output());
+        tokio::pin!(wait);
+        let output = tokio::select! {
+            res = &mut wait => match res {
+                Ok(out) => out.map_err(|e| AgentError::Tool(format!("PowerShell 启动失败: {e}")))?,
+                Err(_) => return Err(AgentError::Tool(format!("命令执行超时（{timeout:.0}s）：{command}"))),
+            },
+            _ = signal.cancelled() => return Err(AgentError::Tool("命令已中断".into())),
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(shell_failure(
+                "PowerShell",
+                &command,
+                &self.cwd,
+                output.status.code().unwrap_or(-1),
+                &stdout,
+                &stderr,
+            ));
+        }
+        let mut text = stdout;
+        if !stderr.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&stderr);
+        }
+        Ok(AgentToolResult::text(if text.trim().is_empty() {
+            "(no output)".into()
+        } else {
+            text
+        }))
+    }
 }
 
 /// Minimal CMD fallback for Windows releases without PowerShell.
@@ -331,18 +751,21 @@ impl AgentTool for CmdTool {
 
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(shell_failure(
+                "CMD",
+                &command,
+                &self.cwd,
+                output.status.code().unwrap_or(-1),
+                &text,
+                &stderr,
+            ));
+        }
         if !stderr.is_empty() {
             if !text.is_empty() {
                 text.push('\n');
             }
             text.push_str(&stderr);
-        }
-        if !output.status.success() {
-            return Err(AgentError::Tool(format!(
-                "命令退出码 {}：{}",
-                output.status.code().unwrap_or(-1),
-                text
-            )));
         }
         Ok(AgentToolResult::text(if text.is_empty() {
             "（无输出）".into()
@@ -360,6 +783,22 @@ pub struct GuardedTool {
 }
 
 impl GuardedTool {
+    /// Reject built-in file-tool paths that escape the session workspace.
+    /// Only the local file tools have workspace-relative path semantics; MCP
+    /// tools are external and are gated by approval instead.
+    fn check_path(&self, name: &str, params: &Value) -> Result<(), String> {
+        if !matches!(name, "read" | "write" | "edit" | "grep" | "find" | "ls") {
+            return Ok(());
+        }
+        // grep/find/ls have an optional path (absent means the workspace root).
+        let Some(raw) = params.get("path").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        resolve_agent_path(&self.runtime.workspace, raw)
+            .map(|_| ())
+            .map_err(|e| format!("{name} 工具路径被拒绝：{e}。请只访问工作区内的文件。"))
+    }
+
     fn snapshot(&self, name: &str, params: &Value) -> Option<(String, PathBuf, String)> {
         if !matches!(name, "write" | "edit") {
             return None;
@@ -484,6 +923,19 @@ impl AgentTool for GuardedTool {
                     "工具 {name} 未执行：{reason}。请改用其他方式或告知用户。"
                 )));
             }
+        }
+
+        // ---- workspace containment (built-in file tools only) ----
+        if let Err(reason) = self.check_path(&name, &params) {
+            self.runtime.bus.emit(
+                "tool_rejected",
+                json!({
+                    "tool_call_id": tool_call_id,
+                    "tool_name": name,
+                    "reason": reason,
+                }),
+            );
+            return Ok(AgentToolResult::text(reason));
         }
 
         // ---- snapshot before ----

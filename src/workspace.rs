@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use std::ffi::OsString;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use walkdir::WalkDir;
@@ -42,6 +43,77 @@ pub fn safe_join(workspace: &Path, rel: &str) -> Result<PathBuf> {
         }
     }
     Ok(joined)
+}
+
+/// Resolve an agent file-tool path and guarantee it stays inside `workspace`.
+///
+/// Unlike the Web-facing `safe_join`, agent tools legitimately accept absolute
+/// paths and `..` from the model, so we cannot reject those outright. Instead
+/// we resolve them the same way rpi does (relative → cwd = workspace) and then
+/// verify containment after canonicalization, which also collapses symlinks.
+/// This is a defence-in-depth layer on top of the kernel sandbox: it stops the
+/// model from *asking* to read `~/.rcode/config.sqlite` or `../other-user/...`
+/// directly through a file tool, and produces a clear error instead.
+pub fn resolve_agent_path(workspace: &Path, raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(workspace.to_path_buf());
+    }
+    let candidate = Path::new(trimmed);
+    // Resolve relative paths against the workspace, which is the tools' cwd.
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace.join(candidate)
+    };
+
+    // Canonicalize the deepest existing ancestor so the check also works for
+    // paths that don't exist yet (e.g. a `write` target), then re-append the
+    // remaining components. canonicalize() resolves symlinks and `..`.
+    let (base, tail): (PathBuf, Vec<OsString>) = deepest_existing_ancestor(&joined);
+    let canon_base = base
+        .canonicalize()
+        .map_err(|e| anyhow!("路径不可解析: {} ({e})", base.display()))?;
+    let root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+
+    if !canon_base.starts_with(&root) {
+        bail!("路径超出工作区: {}", trimmed);
+    }
+
+    let mut resolved = canon_base;
+    for part in tail {
+        // Reject a symlink that appears only in the not-yet-existing tail by
+        // re-checking each progressively longer path.
+        resolved.push(part);
+        if resolved.exists() {
+            let canon = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+            if !canon.starts_with(&root) {
+                bail!("路径超出工作区（符号链接逃逸）: {}", trimmed);
+            }
+            resolved = canon;
+        }
+    }
+    Ok(resolved)
+}
+
+/// Split `path` into its deepest existing ancestor and the remaining components.
+fn deepest_existing_ancestor(path: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<OsString> = Vec::new();
+    while !cur.exists() {
+        match cur.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => break,
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    tail.reverse();
+    (cur, tail)
 }
 
 /// One-level listing of `rel` (defaults to the workspace root). The Web UI
