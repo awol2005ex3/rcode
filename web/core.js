@@ -41,6 +41,10 @@ const S = {
   treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),
   uploadDir: '', // target directory (workspace-relative, '' = root) for uploads / new folder
   mcpExpanded: new Set(), mcpTools: new Map(),
+  // Images staged for the next prompt (multimodal input). Each entry:
+  // { dataUrl, mime, data } where data is raw base64 (no data: prefix).
+  // Cleared after a successful send.
+  pendingImages: [],
 };
 
 // ── helpers ────────────────────────────────────────────────────────────────

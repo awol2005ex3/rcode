@@ -78,6 +78,9 @@ pub struct AppConfig {
     pub compaction_threshold_ratio: f64,
     /// Fraction of the context window retained verbatim as the recent tail.
     pub compaction_retain_ratio: f64,
+    /// Whether the active model accepts image inputs; when false attached images
+    /// are dropped with a warning before the model is called.
+    pub supports_vision: bool,
 }
 
 impl Default for AppConfig {
@@ -97,6 +100,7 @@ impl Default for AppConfig {
             compaction_enabled: true,
             compaction_threshold_ratio: DEFAULT_COMPACTION_THRESHOLD_RATIO,
             compaction_retain_ratio: DEFAULT_COMPACTION_RETAIN_RATIO,
+            supports_vision: false,
         }
     }
 }
@@ -447,9 +451,25 @@ pub struct RenameSessionRequest {
     pub title: String,
 }
 
+/// One inline image attached to a prompt. `data` is raw base64 (no `data:` URL
+/// prefix) and `mime_type` is the browser-reported image type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptImage {
+    pub data: String,
+    #[serde(default = "default_image_mime")]
+    pub mime_type: String,
+}
+
+fn default_image_mime() -> String {
+    "image/png".into()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct PromptRequest {
+    #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub images: Vec<PromptImage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -519,6 +539,10 @@ pub struct ModelConfig {
     pub api_key: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Whether this model accepts image inputs (multimodal / vision). When
+    /// false, attached images are silently dropped with a one-time warning.
+    #[serde(default)]
+    pub supports_vision: bool,
     #[serde(default)]
     pub sort_order: i64,
     #[serde(default)]
@@ -539,6 +563,7 @@ pub struct ModelView {
     pub api_key_set: bool,
     pub api_key_masked: String,
     pub enabled: bool,
+    pub supports_vision: bool,
     pub sort_order: i64,
     pub created_at: i64,
 }
@@ -554,6 +579,7 @@ impl ModelView {
             api_key_set: !m.api_key.is_empty(),
             api_key_masked: mask_key(&m.api_key),
             enabled: m.enabled,
+            supports_vision: m.supports_vision,
             sort_order: m.sort_order,
             created_at: m.created_at,
         }

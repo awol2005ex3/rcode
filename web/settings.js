@@ -51,6 +51,11 @@ function renderSettingsList() {
         ${settingsField('model', i, 'api_key',
           `API Key ${m.api_key_set ? `已保存 ${m.api_key_masked}` : '未配置'}`,
           m.api_key || '', { type: 'password', placeholder: '留空不修改 · 输入 - 清除', wide: true })}
+        <label class="field wide" style="flex-direction:row;align-items:center;gap:8px;">
+          <input type="checkbox" data-kind="model" data-idx="${i}" data-field="supports_vision"
+            ${m.supports_vision ? 'checked' : ''} />
+          <span>支持图片（多模态）— 关闭时附加的图片会被忽略并告警</span>
+        </label>
       </div>
     </div>`).join('') || '<div class="pane-empty">暂无模型，点右上角新增</div>';
 
@@ -92,7 +97,9 @@ function renderSettingsList() {
         : kind === 'workspace' ? S.settings.workspaces
         : S.settings.roles;
       const item = list[Number(el.dataset.idx)];
-      if (item) item[el.dataset.field] = el.value;
+      if (!item) return;
+      // Checkboxes carry booleans via .checked; every other control is a string.
+      item[el.dataset.field] = el.type === 'checkbox' ? el.checked : el.value;
     };
     el.oninput = apply;
     el.onchange = apply;
@@ -148,8 +155,8 @@ async function saveSettings() {
     models: (S.settings.models || []).map((m) => ({
       id: m.id, name: m.name, provider: m.provider, model_id: m.model_id || '',
       base_url: m.base_url || '', api_key: m.api_key || '',
-      enabled: m.enabled !== false, sort_order: m.sort_order || 0,
-      created_at: m.created_at || 0,
+      enabled: m.enabled !== false, supports_vision: !!m.supports_vision,
+      sort_order: m.sort_order || 0, created_at: m.created_at || 0,
     })),
     workspaces: (S.settings.workspaces || []).map((w) => ({
       id: w.id, name: w.name, path: w.path, created_at: w.created_at || 0,

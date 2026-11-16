@@ -123,6 +123,7 @@ function bindUI() {
   };
   $('#btn-send').onclick = sendPrompt;
   $('#btn-cancel').onclick = cancelRun;
+  bindImageAttach();
   $('#btn-export').onclick = exportSession;
   $('#btn-settings').onclick = openSettings;
   $('#btn-close-settings').onclick = () => $('#settings').classList.add('hidden');
@@ -191,13 +192,22 @@ function bindPromptDrop() {
     e.preventDefault();
     depth = 0;
     box.classList.remove('drop-target');
-    // Internal drag: a workspace file row carrying a relative path.
+    // Internal drag: a workspace file row carrying a relative path -> @path ref.
     const internal = e.dataTransfer.getData(INTERNAL);
-    const refs = internal
-      ? `@${internal}`
-      : Array.from(e.dataTransfer.files || []).filter((f) => f).map(fileToRef).join('\n');
-    if (!refs) return;
-    prompt.value = (prompt.value + (prompt.value.trim() ? '\n' : '') + refs);
+    if (internal) {
+      prompt.value = (prompt.value + (prompt.value.trim() ? '\n' : '') + `@${internal}`);
+      prompt.focus();
+      return;
+    }
+    // OS files: images become multimodal attachments, everything else an @path.
+    const files = Array.from(e.dataTransfer.files || []).filter((f) => f);
+    const imageFiles = files.filter((f) => f.type && f.type.startsWith('image/'));
+    const otherFiles = files.filter((f) => !(f.type && f.type.startsWith('image/')));
+    if (imageFiles.length) stageImages(imageFiles);
+    if (otherFiles.length) {
+      const refs = otherFiles.map(fileToRef).join('\n');
+      prompt.value = (prompt.value + (prompt.value.trim() ? '\n' : '') + refs);
+    }
     prompt.focus();
   });
 }

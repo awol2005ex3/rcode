@@ -74,11 +74,20 @@
 
       <footer class="composer">
         <div class="composer-box">
-          <textarea id="prompt" rows="2" placeholder="描述一个编码任务…  (Enter 发送 · Shift+Enter 换行)"></textarea>
+          <!-- Attached images preview (multimodal input). Rendered by
+               transcript.js; hidden when empty. -->
+          <div id="image-preview" class="image-preview hidden"></div>
+          <textarea id="prompt" rows="2" placeholder="描述一个编码任务…  (Enter 发送 · Shift+Enter 换行 · 可附图片)"></textarea>
           <div class="composer-foot">
-            <span id="composer-hint" class="hint">rpi-agent · 事件流已连接</span>
+            <span class="composer-left">
+              <button id="btn-attach-image" class="btn ghost" title="附加图片（需模型支持多模态）">🖼 图片</button>
+              <span id="composer-hint" class="hint">rpi-agent · 事件流已连接</span>
+            </span>
             <button id="btn-send" class="btn primary">发送 <span>↵</span></button>
           </div>
+          <!-- Hidden image picker: opened by the 🖼 button; lives outside any
+               re-rendered pane so a selection is never detached mid-change. -->
+          <input id="image-upload-input" type="file" accept="image/*" multiple class="hidden" />
         </div>
       </footer>
     </main>

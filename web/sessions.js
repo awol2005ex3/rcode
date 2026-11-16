@@ -212,20 +212,76 @@ async function selectSession(id) {
 }
 
 // ── actions ────────────────────────────────────────────────────────────────
+// Stage picked image files for the next prompt. Reads each as raw base64 so the
+// JSON payload can embed it directly (server strips the data: prefix itself).
+function stageImages(files) {
+  const list = Array.from(files || []).filter((f) => f.type.startsWith('image/'));
+  if (!list.length) return;
+  list.forEach((file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      const data = comma >= 0 ? result.slice(comma + 1) : result;
+      S.pendingImages.push({ dataUrl: result, mime: file.type, data });
+      renderImagePreview();
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+// Re-render the staged-image strip above the composer.
+function renderImagePreview() {
+  const box = $('#image-preview');
+  if (!box) return;
+  const imgs = S.pendingImages || [];
+  box.classList.toggle('hidden', !imgs.length);
+  box.innerHTML = imgs.map((im, i) => `
+    <span class="img-chip">
+      <img src="${esc(im.dataUrl)}" alt="附件 ${i + 1}" />
+      <button class="img-remove" data-idx="${i}" title="移除图片">×</button>
+    </span>`).join('');
+  box.querySelectorAll('.img-remove').forEach((btn) => {
+    btn.onclick = () => {
+      S.pendingImages.splice(Number(btn.dataset.idx), 1);
+      renderImagePreview();
+    };
+  });
+}
+
+function bindImageAttach() {
+  const btn = $('#btn-attach-image');
+  const input = $('#image-upload-input');
+  if (!btn || !input) return;
+  btn.onclick = () => input.click();
+  input.onchange = () => {
+    stageImages(input.files);
+    input.value = '';
+  };
+}
+
 async function sendPrompt() {
   const input = $('#prompt');
   const text = input.value.trim();
-  if (!text || !S.currentId || S.busy) return;
+  const images = (S.pendingImages || []).slice();
+  // Allow sending with images but no text (server adds a default caption).
+  if ((!text && !images.length) || !S.currentId || S.busy) return;
   input.value = '';
+  // Optimistically clear the staged images; restore on failure.
+  S.pendingImages = [];
+  renderImagePreview();
   try {
     await api(`/api/sessions/${encodeURIComponent(S.currentId)}/prompt`, {
-      method: 'POST', body: JSON.stringify({ text }),
+      method: 'POST',
+      body: JSON.stringify({ text, images: images.map((im) => ({ data: im.data, mime_type: im.mime })) }),
     });
     // Title may have been renamed server-side; refresh the sidebar.
     setTimeout(async () => { try { await loadSessions(); } catch (_) {} }, 400);
   } catch (err) {
     appendNote(`发送失败：${err.message}`, 'error');
     input.value = text;
+    S.pendingImages = images;
+    renderImagePreview();
   }
 }
 

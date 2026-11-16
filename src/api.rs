@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, PRAGMA, HeaderValue};
 use axum::middleware::{self, Next};
@@ -26,13 +26,20 @@ use crate::protocol::{
     ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery, PathBody, PathQuery,
-    PromptRequest, RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery,
-    UploadIdBody, UploadInitBody, WireEvent,
+    PromptRequest, PromptImage, RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView,
+    SinceQuery, UploadIdBody, UploadInitBody, WireEvent,
     clamp_compaction_ratio, clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs,
     now_ms,
 };
 use crate::session::{Session, SharedConfig, SharedFlag};
 use crate::store::{GlobalDb, WorkspaceDb};
+
+/// Cap on images attached to a single prompt. Vision models charge per image and
+/// huge galleries blow the context window, so we truncate rather than reject.
+const MAX_PROMPT_IMAGES: usize = 8;
+/// A single inline image (base64) is capped so one request cannot carry an
+/// unbounded payload; ~4 MiB of raw bytes ≈ 5.6 MiB base64.
+const MAX_PROMPT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct AppState {
     pub global: Arc<GlobalDb>,
@@ -107,7 +114,14 @@ pub fn router(state: SharedState) -> Router {
             axum::routing::put(rename_session).delete(delete_session),
         )
         .route("/api/sessions/{id}/events", get(sse_events))
-        .route("/api/sessions/{id}/prompt", axum::routing::post(post_prompt))
+        // Inline base64 images ride the JSON body; the 2 MiB default would
+        // reject a single image, so raise the cap for this route only.
+        .route(
+            "/api/sessions/{id}/prompt",
+            axum::routing::post(post_prompt).layer(DefaultBodyLimit::max(
+                MAX_PROMPT_IMAGE_BYTES * MAX_PROMPT_IMAGES + 256 * 1024,
+            )),
+        )
         .route("/api/sessions/{id}/cancel", axum::routing::post(post_cancel))
         .route("/api/sessions/{id}/approve", axum::routing::post(post_approve))
         .route("/api/sessions/{id}/export", get(export_session))
@@ -692,6 +706,30 @@ async fn delete_session(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Reject oversized / empty / non-image attachments before they reach the model.
+fn validate_prompt_image(image: &PromptImage) -> Result<(), ApiError> {
+    if image.data.trim().is_empty() {
+        return Err(ApiError(anyhow!("图片内容为空")));
+    }
+    if !image.mime_type.starts_with("image/") {
+        return Err(ApiError(anyhow!(
+            "仅支持图片附件（收到 {}）",
+            image.mime_type
+        )));
+    }
+    // base64 expands to 4 chars per 3 bytes; approximate the raw size so a
+    // single attachment cannot carry an unbounded payload.
+    let raw_len = image.data.len() * 3 / 4;
+    if raw_len > MAX_PROMPT_IMAGE_BYTES {
+        return Err(ApiError(anyhow!(
+            "单张图片过大（约 {} MiB），请压缩后重试（上限 {} MiB）",
+            raw_len / (1024 * 1024),
+            MAX_PROMPT_IMAGE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 async fn post_prompt(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -699,6 +737,20 @@ async fn post_prompt(
 ) -> Result<Json<Value>, ApiError> {
     let session = find_session(&state, &id).await?;
     let text = req.text.trim().to_string();
+    // Images may arrive with or without accompanying text; an image-only prompt
+    // gets a short default caption so the model always has some instruction.
+    let mut images = req.images;
+    if images.len() > MAX_PROMPT_IMAGES {
+        images.truncate(MAX_PROMPT_IMAGES);
+    }
+    for image in &images {
+        validate_prompt_image(image)?;
+    }
+    let text = if text.is_empty() && !images.is_empty() {
+        "请分析这张（些）图片。".to_string()
+    } else {
+        text
+    };
     if text.is_empty() {
         return Err(ApiError(anyhow!("消息不能为空")));
     }
@@ -710,7 +762,7 @@ async fn post_prompt(
     }
     let runner = session.clone();
     tokio::spawn(async move {
-        if let Err(err) = runner.run_prompt(text).await {
+        if let Err(err) = runner.run_prompt(text, images).await {
             runner
                 .bus
                 .emit("error", json!({ "message": format!("{err:#}") }));

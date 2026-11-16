@@ -108,7 +108,11 @@ function applyEvent(event) {
       break;
     case 'user_message':
       {
-        const node = appendHtml(`<div class="bubble"><span class="who">你</span>${esc(p.text || '')}</div>`, 'msg msg-user');
+        const imgs = Number(p.image_count) || 0;
+        const thumb = imgs > 0
+          ? `<span class="img-attached" title="${imgs} 张图片附件">🖼 ${imgs}</span>`
+          : '';
+        const node = appendHtml(`<div class="bubble"><span class="who">你</span>${thumb}${esc(p.text || '')}</div>`, 'msg msg-user');
         const entry = tracePush('user', { text: p.text || '' });
         entry.dom = `trace-${entry.order}`;
         node.id = entry.dom;

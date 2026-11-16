@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS models (
   base_url    TEXT NOT NULL DEFAULT '',
   api_key     TEXT NOT NULL DEFAULT '',
   enabled     INTEGER NOT NULL DEFAULT 1,
+  supports_vision INTEGER NOT NULL DEFAULT 0,
   sort_order  INTEGER NOT NULL DEFAULT 0,
   created_at  INTEGER NOT NULL
 );
@@ -169,6 +170,21 @@ impl GlobalDb {
         if has_desc == 0 {
             conn.execute(
                 "ALTER TABLE roles ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        // An older install predates per-model vision support; add the column in
+        // place (default off = text-only) without touching existing rows.
+        let has_vision: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('models') WHERE name='supports_vision'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_vision == 0 {
+            conn.execute(
+                "ALTER TABLE models ADD COLUMN supports_vision INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -325,7 +341,7 @@ impl GlobalDb {
     pub fn models(&self) -> Result<Vec<ModelConfig>> {
         let conn = lock(&self.conn);
         let mut stmt = conn.prepare(
-            "SELECT id,name,provider,model_id,base_url,api_key,enabled,sort_order,created_at
+            "SELECT id,name,provider,model_id,base_url,api_key,enabled,supports_vision,sort_order,created_at
              FROM models ORDER BY sort_order, created_at",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -337,8 +353,9 @@ impl GlobalDb {
                 base_url: r.get(4)?,
                 api_key: r.get(5)?,
                 enabled: r.get::<_, i64>(6)? != 0,
-                sort_order: r.get(7)?,
-                created_at: r.get(8)?,
+                supports_vision: r.get::<_, i64>(7)? != 0,
+                sort_order: r.get(8)?,
+                created_at: r.get(9)?,
             })
         })?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -537,6 +554,7 @@ impl GlobalDb {
             out.model_id = m.model_id.clone();
             out.base_url = m.base_url.clone();
             out.api_key = m.api_key.clone();
+            out.supports_vision = m.supports_vision;
         }
         let active_ws = kv.get("active_workspace_id");
         let ws = active_ws
@@ -682,11 +700,11 @@ impl GlobalDb {
                 m.created_at = now_ms();
             }
             tx.execute(
-                "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,sort_order,created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,supports_vision,sort_order,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     m.id, m.name, m.provider, m.model_id, m.base_url, m.api_key,
-                    i64::from(m.enabled), i as i64, m.created_at
+                    i64::from(m.enabled), i64::from(m.supports_vision), i as i64, m.created_at
                 ],
             )?;
         }

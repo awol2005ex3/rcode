@@ -13,16 +13,18 @@ use rpi_agent::{Agent, AgentBuilder, AgentEvent, AgentMessage, StreamFn, stream_
 use rpi_ai::event_stream::create_assistant_message_event_stream;
 use rpi_ai::providers::faux::{FauxProvider, FauxScript};
 use rpi_ai::providers::openai_completions::OpenAiCompletionsProvider;
+use rpi_ai::types::ImageContentType;
 use rpi_ai::{
-    Api, AssistantMessageEvent, Content, Context as AiContext, Message as AiMessage, Model,
-    Provider, SimpleStreamOptions, UserContent, UserMessage,
+    Api, AssistantMessageEvent, Content, Context as AiContext, ImageContent,
+    InputModality, Message as AiMessage, Model, Provider, SimpleStreamOptions, UserContent,
+    UserMessage,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
 use crate::events::{ApprovalBroker, EventBus, SharedApprovals, SharedBus, ToolTimings};
 use crate::faux::demo_steps;
-use crate::protocol::{AppConfig, BASELINE_SYSTEM_PROMPT, SessionMeta, now_ms};
+use crate::protocol::{AppConfig, BASELINE_SYSTEM_PROMPT, PromptImage, SessionMeta, now_ms};
 use crate::store::WorkspaceDb;
 use crate::tools::{ToolRuntime, build_tools, shell_kind};
 
@@ -123,21 +125,43 @@ impl Session {
         self.bus.emit("cancelled", json!({ "text": "用户中断了本次运行" }));
     }
 
-    pub async fn run_prompt(self: &Arc<Self>, text: String) -> Result<()> {
+    pub async fn run_prompt(self: &Arc<Self>, text: String, images: Vec<PromptImage>) -> Result<()> {
         if self.running.swap(true, Ordering::SeqCst) {
             bail!("该会话正在运行中，请先等待或点击中断");
         }
         self.cancel_requested.store(false, Ordering::SeqCst);
-        let result = self.do_run(text).await;
+        let result = self.do_run(text, images).await;
         self.running.store(false, Ordering::SeqCst);
         result
     }
 
-    async fn do_run(self: &Arc<Self>, text: String) -> Result<()> {
+    async fn do_run(self: &Arc<Self>, text: String, images: Vec<PromptImage>) -> Result<()> {
         let cfg = self.config.read().await.clone();
         self.first_event_deadline_ms.store(0, Ordering::SeqCst);
         if cfg.provider == "faux" {
             self.script.set_responses(demo_steps(&text));
+        }
+
+        // A text-only model cannot see images: warn once and drop them before the
+        // model is called (the provider would silently ignore them anyway).
+        let mut dropped_images = 0usize;
+        let images: Vec<PromptImage> = if !images.is_empty() && !cfg.supports_vision {
+            dropped_images = images.len();
+            Vec::new()
+        } else {
+            images
+        };
+        if dropped_images > 0 {
+            self.bus.emit(
+                "status",
+                json!({
+                    "state": "running",
+                    "text": format!(
+                        "当前模型「{}」不支持图片输入，已忽略 {dropped_images} 张图片，继续按文字处理",
+                        cfg.model_id
+                    ),
+                }),
+            );
         }
 
         // Compact before the Agent is built/cached: the compacted transcript is
@@ -201,9 +225,16 @@ impl Session {
             return Ok(());
         }
         let mut rx = agent.subscribe(); // must subscribe BEFORE prompt()
+        // Announce image attachments on the user bubble so the transcript can
+        // render thumbnails; the raw base64 never goes through the event log.
         self.bus.emit(
             "user_message",
-            json!({ "text": text, "provider": cfg.provider, "model": if cfg.provider == "faux" { "faux-script" } else { &cfg.model_id } }),
+            json!({
+                "text": text,
+                "image_count": images.len(),
+                "provider": cfg.provider,
+                "model": if cfg.provider == "faux" { "faux-script" } else { &cfg.model_id },
+            }),
         );
         let connect_secs = cfg.connect_timeout_secs;
         let connect_timeout = Duration::from_secs(connect_secs);
@@ -216,8 +247,10 @@ impl Session {
         }));
 
         let runner = agent.clone();
-        let prompt_text = text.clone();
-        let mut handle = Box::pin(tokio::spawn(async move { runner.prompt(prompt_text).await }));
+        let prompt_message = build_user_message(text.clone(), &images);
+        let mut handle = Box::pin(tokio::spawn(async move {
+            runner.prompt_message(prompt_message).await
+        }));
         let mut prompt_finished = false;
 
         // A dead endpoint (unreachable host, wrong base URL, hung gateway)
@@ -477,6 +510,12 @@ fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider>, Model)> 
     );
     model.context_window = MODEL_CONTEXT_WINDOW;
     model.max_tokens = 8192;
+    // Only advertise image input when the model profile says it supports vision.
+    // The OpenAI-compatible provider drops image blocks entirely when `Image` is
+    // absent from `model.input`, so a text-only model silently ignores them.
+    if cfg.supports_vision {
+        model.input.push(InputModality::Image);
+    }
     // reqwest's per-request `timeout` covers the whole streamed body,
     // so it cannot be shortened without truncating long replies.
     // `connect_timeout` bounds the TCP/TLS handshake instead; the
@@ -742,6 +781,27 @@ fn counts_as_model_response(event: &AgentEvent) -> bool {
         | AgentEvent::AgentEnd { .. } => true,
         _ => false,
     }
+}
+
+/// Build the user `AgentMessage` sent to the model. Plain text stays a simple
+/// string (cheaper, and identical to the pre-image behaviour); any attached
+/// images promote the content to a block list so the provider serialises them.
+fn build_user_message(text: String, images: &[PromptImage]) -> AgentMessage {
+    if images.is_empty() {
+        return AgentMessage::User(UserMessage::new(UserContent::Text(text), now_ms()));
+    }
+    let mut blocks = Vec::with_capacity(images.len() + 1);
+    if !text.trim().is_empty() {
+        blocks.push(Content::text(text));
+    }
+    for image in images {
+        blocks.push(Content::Image(ImageContent {
+            kind: ImageContentType,
+            data: image.data.clone().into(),
+            mime_type: image.mime_type.clone(),
+        }));
+    }
+    AgentMessage::User(UserMessage::new(UserContent::Blocks(blocks), now_ms()))
 }
 
 fn message_kind(message: &AgentMessage) -> &'static str {
