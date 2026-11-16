@@ -500,7 +500,7 @@ struct CompactionReport {
 
 /// Build the non-faux provider used both by `build_agent` and by the
 /// compaction summarizer (same endpoint, same credentials).
-fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider>, Model)> {
+pub(crate) fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider>, Model)> {
     let mut model = Model::new(
         cfg.model_id.clone(),
         cfg.model_id.clone(),

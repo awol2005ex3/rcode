@@ -100,6 +100,7 @@
         <button class="tab active" data-tab="timeline">时间线 <span id="badge-tools" class="badge">0</span></button>
         <button class="tab" data-tab="changes">变更 <span id="badge-diffs" class="badge">0</span></button>
         <button class="tab" data-tab="files">文件</button>
+        <button class="tab" data-tab="git">Git <span id="badge-git" class="badge">0</span></button>
         <button class="tab" data-tab="context">统计</button>
         <button class="tab" data-tab="agents">能力 <span id="badge-agents" class="badge">0</span></button>
       </div>
@@ -110,6 +111,7 @@
            handled in panels.js. Lives outside the pane so a tree re-render
            never detaches it mid-selection. -->
       <input id="file-upload-input" type="file" multiple class="hidden" />
+      <div id="pane-git" class="pane"></div>
       <div id="pane-agents" class="pane"></div>
       <div id="pane-context" class="pane"></div>
     </aside>

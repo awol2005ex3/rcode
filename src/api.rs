@@ -16,6 +16,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response, sse::Event, sse::KeepAlive, sse::Sse};
 use axum::{Json, Router, routing::get};
 use futures_util::Stream;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -136,6 +137,23 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/workspace/upload/abort", axum::routing::post(upload_abort))
         .route("/api/workspace/mkdir", axum::routing::post(mkdir))
         .route("/api/workspace/delete", axum::routing::post(delete_path))
+        .route("/api/git/status", get(git_status))
+        .route("/api/git/diff", get(git_diff))
+        .route("/api/git/log", get(git_log))
+        .route("/api/git/branches", get(git_branches))
+        .route("/api/git/head-message", get(git_head_message))
+        .route("/api/git/amend-check", get(git_amend_check))
+        .route("/api/git/stage", axum::routing::post(git_stage))
+        .route("/api/git/commit", axum::routing::post(git_commit))
+        .route("/api/git/push", axum::routing::post(git_push))
+        .route("/api/git/fetch", axum::routing::post(git_fetch))
+        .route("/api/git/pull", axum::routing::post(git_pull))
+        .route("/api/git/stash", axum::routing::post(git_stash))
+        .route("/api/git/stash-pop", axum::routing::post(git_stash_pop))
+        .route("/api/git/checkout", axum::routing::post(git_checkout))
+        .route("/api/git/create-branch", axum::routing::post(git_create_branch))
+        .route("/api/git/discard", axum::routing::post(git_discard))
+        .route("/api/git/generate-message", axum::routing::post(git_generate_message))
         .with_state(state)
         .layer(middleware::from_fn(no_store))
 }
@@ -1059,4 +1077,195 @@ async fn delete_path(
 ) -> Result<Json<Value>, ApiError> {
     let workspace = state.workspace_path().await;
     Ok(Json(crate::workspace::delete_path(&workspace, &body.path)?))
+}
+
+// ---------------------------------------------------------------------------
+// git (read-only panel backend; port of dsh-git status / diff / log)
+// ---------------------------------------------------------------------------
+
+/// One changed path for the diff viewer. `orig_path` is supplied for a rename
+/// (the old path the staged diff is measured against).
+#[derive(Debug, Deserialize)]
+pub struct GitDiffQuery {
+    pub path: String,
+    pub orig_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitLogQuery {
+    pub count: Option<usize>,
+}
+
+// --- mutating git endpoints: request bodies ---
+
+#[derive(Debug, Deserialize)]
+pub struct GitCommitBody {
+    pub message: String,
+    #[serde(default)]
+    pub amend: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitGenerateBody {
+    /// Which changes to draft from: staged / unstaged / all.
+    pub mode: String,
+    /// Optional plain language name; absent / "auto" follows repo conventions.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitStashBody {
+    pub message: Option<String>,
+    #[serde(default)]
+    pub include_untracked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitRefBody {
+    pub ref_: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitBranchBody {
+    pub branch: String,
+    pub base: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitTargetBody {
+    pub target: String,
+}
+
+async fn git_status(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::status(&workspace).await?))
+}
+
+async fn git_diff(
+    State(state): State<SharedState>,
+    Query(query): Query<GitDiffQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    // Workspace-relative path; safe_join rejects absolute paths and `..`.
+    crate::workspace::safe_join(&workspace, &query.path)?;
+    if let Some(orig) = query.orig_path.as_deref() {
+        crate::workspace::safe_join(&workspace, orig)?;
+    }
+    Ok(Json(crate::git::diff(&workspace, &query.path, query.orig_path.as_deref()).await?))
+}
+
+async fn git_log(
+    State(state): State<SharedState>,
+    Query(query): Query<GitLogQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::log(&workspace, query.count.unwrap_or(20)).await?))
+}
+
+// --- git mutations (Web UI confirms before calling) ---
+
+async fn git_stage(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::stage(&workspace).await?))
+}
+
+async fn git_commit(
+    State(state): State<SharedState>,
+    Json(body): Json<GitCommitBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::commit(&workspace, &body.message, body.amend).await?))
+}
+
+async fn git_head_message(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::head_message(&workspace).await?))
+}
+
+/// AI-drafted commit message. Uses the active model profile directly (no
+/// Session/Agent), so nothing is written to the session log or message history.
+async fn git_generate_message(
+    State(state): State<SharedState>,
+    Json(body): Json<GitGenerateBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    let cfg = state.config.read().await.clone();
+    Ok(Json(crate::git::generate_message(
+        &workspace,
+        &cfg,
+        &body.mode,
+        body.language.as_deref(),
+    ).await?))
+}
+
+async fn git_amend_check(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::amend_check(&workspace).await?))
+}
+
+async fn git_push(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::push(&workspace).await?))
+}
+
+async fn git_stash(
+    State(state): State<SharedState>,
+    Json(body): Json<GitStashBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::stash(
+        &workspace,
+        body.message.as_deref(),
+        body.include_untracked,
+    ).await?))
+}
+
+async fn git_stash_pop(
+    State(state): State<SharedState>,
+    Json(body): Json<GitRefBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::stash_pop(&workspace, &body.ref_).await?))
+}
+
+async fn git_fetch(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::fetch(&workspace).await?))
+}
+
+async fn git_pull(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::pull(&workspace).await?))
+}
+
+async fn git_branches(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::branches(&workspace).await?))
+}
+
+async fn git_checkout(
+    State(state): State<SharedState>,
+    Json(body): Json<GitTargetBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::checkout(&workspace, &body.target).await?))
+}
+
+async fn git_create_branch(
+    State(state): State<SharedState>,
+    Json(body): Json<GitBranchBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::git::create_branch(&workspace, &body.branch, body.base.as_deref()).await?))
+}
+
+async fn git_discard(
+    State(state): State<SharedState>,
+    Json(body): Json<PathBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    // Reject absolute paths and `..`.
+    crate::workspace::safe_join(&workspace, &body.path)?;
+    Ok(Json(crate::git::discard(&workspace, &body.path).await?))
 }

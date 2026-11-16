@@ -48,6 +48,8 @@ const S = {
   // { dataUrl, mime, data } where data is raw base64 (no data: prefix).
   // Cleared after a successful send.
   pendingImages: [],
+  // Git panel read-only state (dsh-git status/diff/log port).
+  gitStatus: null, gitLog: [],
 };
 
 // ── helpers ────────────────────────────────────────────────────────────────
