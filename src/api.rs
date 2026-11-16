@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::context_stats;
 use crate::events::EventBus;
 use crate::protocol::{
     ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
@@ -111,6 +112,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/{id}/approve", axum::routing::post(post_approve))
         .route("/api/sessions/{id}/export", get(export_session))
         .route("/api/sessions/{id}/diffs", get(get_diffs))
+        .route("/api/sessions/{id}/context-stats", get(get_context_stats))
         .route("/api/workspace/tree", get(get_tree))
         .route("/api/workspace/file", get(get_file))
         .route("/api/workspace/download", get(download_file))
@@ -774,6 +776,20 @@ async fn export_session(
         markdown,
     )
         .into_response())
+}
+
+/// Context-window statistics for one session: real provider-reported token
+/// usage from the persisted transcript, the current compaction pressure
+/// against the model window, and the compaction history. Computed on demand
+/// from `messages` + `events`, so it needs no extra storage.
+async fn get_context_stats(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let session = find_session(&state, &id).await?;
+    let cfg = state.config.read().await.clone();
+    let stats = context_stats::compute(&session.store, &session.bus, &cfg)?;
+    Ok(Json(stats))
 }
 
 // ---------------------------------------------------------------------------

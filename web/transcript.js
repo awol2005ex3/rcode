@@ -92,6 +92,9 @@ function applyEvent(event) {
     setState(event.payload && event.payload.running ? 'running' : 'idle',
       event.payload && event.payload.running ? '运行中（已恢复）' : '空闲');
     $('#composer-hint').textContent = 'rpi-agent · 事件流已连接';
+    // The replay covers the persisted transcript, so the stats pane (which reads
+    // the same rows) is now valid — refresh it only when that tab is showing.
+    if (S.tab === 'context') loadContextStats();
     renderDiagrams(document.getElementById('transcript-inner')).catch(() => {});
     return;
   }
@@ -218,6 +221,10 @@ function applyEvent(event) {
     case 'diff':
       addDiff(event.seq, p.diff || {});
       break;
+    case 'compaction':
+      appendNote(`上下文已压缩：${p.compacted ?? '?'} 条历史 → 1 条摘要（${fmtNum(p.before_tokens)} → ${fmtNum(p.after_tokens)} tokens）`, 'warn');
+      if (S.tab === 'context') loadContextStats();
+      break;
     case 'agent_end':
       if (S.thinkingEntry) { traceEnd(S.thinkingEntry); S.thinkingEntry = null; }
       if (S.streaming) {
@@ -228,6 +235,9 @@ function applyEvent(event) {
       // The run is over: close any trailing instantaneous step (a final diff /
       // context note) so nothing is left stuck at "进行中".
       traceClose();
+      // A finished run may have added a model turn with real usage, so the
+      // stats pane is now stale — refresh it when that tab is showing.
+      if (S.tab === 'context') loadContextStats();
       break;
     case 'error':
       appendNote(p.message || '发生错误', 'error');

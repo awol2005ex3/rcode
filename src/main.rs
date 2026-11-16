@@ -6,6 +6,7 @@
 
 mod api;
 mod capabilities;
+mod context_stats;
 mod events;
 mod export;
 mod faux;

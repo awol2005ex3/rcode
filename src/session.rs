@@ -156,6 +156,16 @@ impl Session {
                             )
                         }),
                     );
+                    // Structured record so the context-stats page can parse it
+                    // without relying on the human-readable `status` text.
+                    self.bus.emit(
+                        "compaction",
+                        json!({
+                            "compacted": report.compacted,
+                            "before_tokens": report.before_tokens,
+                            "after_tokens": report.after_tokens,
+                        }),
+                    );
                 }
                 Ok(None) => {}
                 Err(err) => {

@@ -38,6 +38,12 @@ impl EventBus {
         }
     }
 
+    /// The session this bus writes to — used by context-stats to read the
+    /// matching transcript without threading an extra id parameter.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub fn mark_deleted(&self) {
         self.deleted.store(true, Ordering::SeqCst);
     }

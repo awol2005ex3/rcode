@@ -628,4 +628,248 @@ function switchTab(tab) {
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $$('.pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${tab}`));
   if (tab === 'agents') loadCapabilities();
+  if (tab === 'context') loadContextStats();
+}
+
+// ── context statistics (dsh-context port) ────────────────────────────────────
+// The server computes real provider-reported token usage plus an estimated
+// remainder for messages that carry no usage, then returns the current window
+// pressure and compaction history. We cache the last payload so switching back
+// to the tab is instant.
+
+async function loadContextStats() {
+  const pane = $('#pane-context');
+  if (!pane || !S.currentId) return;
+  try {
+    const stats = await api(`/api/sessions/${encodeURIComponent(S.currentId)}/context-stats`);
+    S.contextStats = stats;
+    renderContext(stats);
+  } catch (err) {
+    pane.innerHTML = `<div class="pane-empty">统计加载失败：${esc(err.message)}</div>`;
+  }
+}
+
+function fmtNum(n) {
+  return (n ?? 0).toLocaleString('en-US');
+}
+
+function contextBar(pct) {
+  const safe = Math.max(0, Math.min(100, pct));
+  return `<div class="ctx-bar" title="${safe.toFixed(1)}% 已占用"><div class="ctx-bar-fill" style="width:${safe}%;"></div></div>`;
+}
+
+// ── inline-SVG charts (zero dependencies, matches the project's no-build rule)
+const CTX_PALETTE = ['#7aa2ff', '#a78bfa', '#48d597', '#e3b341', '#ff6b6b', '#5fd4e8', '#f28fb2', '#9aa7ff'];
+
+/// Donut chart. `slices` = [{ label, value, color }]. Returns '' when empty.
+function contextDonut(slices) {
+  const data = slices.filter((s) => (s.value || 0) > 0);
+  const total = data.reduce((acc, s) => acc + s.value, 0);
+  if (!total) return '';
+  const size = 132, r = 52, cx = size / 2, cy = size / 2;
+  const circ = 2 * Math.PI * r;
+  let offset = 0;
+  const segs = data.map((s, i) => {
+    const frac = s.value / total;
+    const len = frac * circ;
+    const seg = `<circle class="ctx-donut-seg" cx="${cx}" cy="${cy}" r="${r}" fill="none"`
+      + ` stroke="${s.color || CTX_PALETTE[i % CTX_PALETTE.length]}" stroke-width="20"`
+      + ` stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}"`
+      + ` stroke-dashoffset="${(-offset).toFixed(2)}"><title>${esc(s.label)}: ${fmtNum(s.value)}</title></circle>`;
+    offset += len;
+    return seg;
+  }).join('');
+  const legend = data.map((s, i) => `
+    <div class="ctx-legend-item">
+      <i style="background:${s.color || CTX_PALETTE[i % CTX_PALETTE.length]}"></i>
+      <span class="ctx-legend-label">${esc(s.label)}</span>
+      <span class="ctx-legend-val">${fmtNum(s.value)}</span>
+      <span class="ctx-legend-pct">${((s.value / total) * 100).toFixed(0)}%</span>
+    </div>`).join('');
+  return `
+    <div class="ctx-donut-wrap">
+      <svg class="ctx-donut" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">
+        <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--panel-3)" stroke-width="20"/>
+        ${segs}
+        <text x="${cx}" y="${cy - 4}" class="ctx-donut-total">${compactNum(total)}</text>
+        <text x="${cx}" y="${cy + 12}" class="ctx-donut-cap">tokens</text>
+      </svg>
+      <div class="ctx-legend">${legend}</div>
+    </div>`;
+}
+
+function compactNum(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + 'k';
+  return String(v);
+}
+
+/// Vertical bar chart of per-request context size. `points` = [{ total, cache_read, ... }].
+function contextTrendChart(points) {
+  if (!points.length) return '<div class="ctx-foot">还没有逐请求用量数据。</div>';
+  const W = 520, H = 130, padL = 6, padB = 16, padT = 6;
+  const innerH = H - padB - padT;
+  const max = Math.max(...points.map((p) => p.total || 0), 1);
+  const n = points.length;
+  // Bars share width; a gap keeps them readable up to ~60 points then thin out.
+  const gap = n > 40 ? 1 : 2;
+  const bw = Math.max(2, (W - padL * 2 - gap * (n - 1)) / n);
+  const bars = points.map((p, i) => {
+    const h = Math.max(1, ((p.total || 0) / max) * innerH);
+    const x = padL + i * (bw + gap);
+    const y = padT + innerH - h;
+    const cacheH = Math.max(0, Math.min(h, ((p.cache_read || 0) / max) * innerH));
+    const cachedSeg = cacheH > 0
+      ? `<rect x="${x.toFixed(1)}" y="${(y + h - cacheH).toFixed(1)}" width="${bw.toFixed(1)}" height="${cacheH.toFixed(1)}" fill="var(--green)" opacity="0.55"><title>#${i + 1} 缓存命中 ${fmtNum(p.cache_read)}</title></rect>`
+      : '';
+    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="var(--accent)" opacity="0.9"><title>#${i + 1} · 总 ${fmtNum(p.total)} · 入 ${fmtNum(p.input)} · 出 ${fmtNum(p.output)}</title></rect>${cachedSeg}`;
+  }).join('');
+  return `
+    <div class="ctx-trend">
+      <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none">
+        <line x1="0" y1="${padT + innerH}" x2="${W}" y2="${padT + innerH}" stroke="var(--border)"/>
+        ${bars}
+      </svg>
+      <div class="ctx-trend-axis">
+        <span>峰值 ${compactNum(max)}</span>
+        <span>${n} 轮请求 · 每柱为一次模型响应</span>
+      </div>
+    </div>`;
+}
+
+/// Horizontal bar list: [{ name, tokens }] ranked by tokens desc.
+function contextToolBars(rows) {
+  if (!rows.length) return '<div class="ctx-foot">还没有工具结果可统计。</div>';
+  const max = Math.max(...rows.map((r) => r.tokens || 0), 1);
+  return rows.map((r, i) => {
+    const pctv = (r.tokens / max) * 100;
+    return `
+      <div class="ctx-tool-row">
+        <span class="ctx-tool-name">${esc(r.name || '(unknown)')}</span>
+        <span class="ctx-tool-track"><i style="width:${pctv.toFixed(1)}%;background:${CTX_PALETTE[i % CTX_PALETTE.length]}"></i></span>
+        <span class="ctx-tool-val">${compactNum(r.tokens)}</span>
+      </div>`;
+  }).join('');
+}
+
+function renderContext(stats) {
+  const pane = $('#pane-context');
+  if (!pane) return;
+
+  const usage = stats.provider_tokens || {};
+  const msg = stats.message_breakdown || {};
+  const compactions = stats.compactions || [];
+  const trend = stats.trend || [];
+  const toolRank = (stats.tool_rank || []).slice(0, 8);
+
+  // ── 1. window pressure card ────────────────────────────────────────────
+  const pct = stats.usage_pct ?? 0;
+  const estTokens = stats.estimated_context_tokens ?? 0;
+  const window = stats.window ?? 0;
+  const threshold = stats.threshold_tokens ?? 0;
+  const remain = Math.max(0, window - estTokens);
+  const compactOn = !!stats.compaction_enabled;
+
+  const pressureHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head">
+        <strong>上下文窗口占用（当前）</strong>
+        <span class="ctx-badge ${compactOn ? 'ok' : 'off'}">${compactOn ? '自动压缩开启' : '自动压缩关闭'}</span>
+      </div>
+      <div class="ctx-big">
+        <span class="ctx-num">${fmtNum(estTokens)}</span>
+        <span class="ctx-den">/ ${fmtNum(window)} tokens</span>
+        <span class="ctx-pct ${pct >= 80 ? 'warn' : ''}">${pct.toFixed(1)}%</span>
+      </div>
+      ${contextBar(pct)}
+      <div class="ctx-row"><span>触发压缩阈值</span><code>${fmtNum(threshold)} tokens (80%)</code></div>
+      <div class="ctx-row"><span>剩余可用</span><code>${fmtNum(remain)} tokens</code></div>
+      <div class="ctx-foot">这是压缩后<strong>实际发送给模型</strong>的窗口大小——触发压缩会下降。下方「累计消耗」是历史累计，只增不减。</div>
+    </div>`;
+
+  // ── 2. token composition donut ────────────────────────────────────────
+  const comp = stats.composition || {};
+  const donutSlices = [
+    { label: '用户消息', value: comp.user || 0, color: CTX_PALETTE[0] },
+    { label: '助手回答', value: comp.assistant || 0, color: CTX_PALETTE[1] },
+    { label: '推理思考', value: comp.reasoning || 0, color: CTX_PALETTE[2] },
+    { label: '工具结果', value: comp.tool_results || 0, color: CTX_PALETTE[3] },
+  ];
+  const compHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head"><strong>Token 组成</strong><span class="ctx-badge dim">按来源估算</span></div>
+      ${contextDonut(donutSlices) || '<div class="ctx-foot">暂无消息可统计。</div>'}
+    </div>`;
+
+  // ── 3. real provider usage (cumulative) ───────────────────────────────
+  const reports = stats.usage_reports ?? 0;
+  const usageHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head"><strong>累计消耗（真实用量）</strong><span class="ctx-badge dim">${reports} 轮报告</span></div>
+      ${reports > 0 ? `
+        <div class="ctx-row"><span>Input</span><code>${fmtNum(usage.input)}</code></div>
+        <div class="ctx-row"><span>Output</span><code>${fmtNum(usage.output)}</code></div>
+        <div class="ctx-row"><span>Cache Read</span><code>${fmtNum(usage.cache_read)}</code></div>
+        <div class="ctx-row"><span>Cache Write</span><code>${fmtNum(usage.cache_write)}</code></div>
+        <div class="ctx-row"><span>Reasoning</span><code>${fmtNum(usage.reasoning)}</code></div>
+        <div class="ctx-row"><span><strong>累计 Total</strong></span><code><strong>${fmtNum(usage.total)}</strong></code></div>
+      ` : '<div class="ctx-foot">当前会话还没有模型 usage 报告（尚未对话，或模型未回传 usage）。</div>'}
+    </div>`;
+
+  // ── 4. per-request trend chart ────────────────────────────────────────
+  const trendHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head"><strong>逐请求上下文趋势</strong><span class="ctx-badge dim">绿=缓存命中</span></div>
+      ${contextTrendChart(trend)}
+    </div>`;
+
+  // ── 5. per-tool token ranking ─────────────────────────────────────────
+  const toolHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head"><strong>工具消耗排行</strong><span class="ctx-badge dim">Top ${toolRank.length}</span></div>
+      ${contextToolBars(toolRank)}
+    </div>`;
+
+  // ── 6. message breakdown ──────────────────────────────────────────────
+  const msgHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head"><strong>消息构成</strong></div>
+      <div class="ctx-grid">
+        <div class="ctx-metric"><div class="ctx-metric-val">${msg.user ?? 0}</div><div class="ctx-metric-lab">用户</div></div>
+        <div class="ctx-metric"><div class="ctx-metric-val">${msg.assistant ?? 0}</div><div class="ctx-metric-lab">助手</div></div>
+        <div class="ctx-metric"><div class="ctx-metric-val">${msg.tool_results ?? 0}</div><div class="ctx-metric-lab">工具结果</div></div>
+        <div class="ctx-metric"><div class="ctx-metric-val">${msg.tool_calls ?? 0}</div><div class="ctx-metric-lab">工具调用</div></div>
+      </div>
+      <div class="ctx-row"><span>消息总数</span><code>${fmtNum(stats.message_count)}</code></div>
+      <div class="ctx-row"><span>上下文检查点</span><code>${msg.checkpoints ?? 0} 个压缩摘要</code></div>
+    </div>`;
+
+  // ── 7. compaction history ─────────────────────────────────────────────
+  const compHtmlHist = compactions.length
+    ? `<div class="ctx-card">
+        <div class="ctx-card-head"><strong>压缩历史</strong><span class="ctx-badge dim">${stats.compaction_count} 次</span></div>
+        ${compactions.slice().reverse().map((c) => `
+          <div class="ctx-compact">
+            <span class="ctx-compact-time">${new Date(c.ts || 0).toLocaleTimeString()}</span>
+            <span class="ctx-compact-flow">${fmtNum(c.before_tokens)} → ${fmtNum(c.after_tokens)}</span>
+            <span class="ctx-compact-saved">-${compactNum(Math.max(0, (c.before_tokens || 0) - (c.after_tokens || 0)))}</span>
+          </div>`).join('')}
+      </div>`
+    : '<div class="ctx-card"><div class="ctx-card-head"><strong>压缩历史</strong></div><div class="ctx-foot">本会话还未触发过自动压缩。</div></div>';
+
+  pane.innerHTML = `
+    <div class="ctx-toolbar">
+      <div class="pane-title">上下文统计</div>
+      <button id="btn-reload-context" class="btn ghost small">⟳ 刷新</button>
+    </div>
+    ${pressureHtml}
+    ${compHtml}
+    ${trendHtml}
+    ${usageHtml}
+    ${toolHtml}
+    ${msgHtml}
+    ${compHtmlHist}`;
+  const btn = $('#btn-reload-context');
+  if (btn) btn.onclick = loadContextStats;
 }

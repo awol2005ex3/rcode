@@ -11,7 +11,7 @@ const EVENT_KINDS = [
   'message_start', 'message_delta', 'thinking_delta', 'message_end',
   'tool_start', 'tool_update', 'tool_end',
   'approval_request', 'approval_resolved', 'diff', 'agent_end', 'error', 'cancelled',
-  'agents_loaded', 'replay_end',
+  'agents_loaded', 'replay_end', 'compaction',
 ];
 
 const EMPTY_HTML = `
@@ -37,6 +37,7 @@ const S = {
   // Kept separate from S.tools (which stays tool-only, feeding the badge).
   trace: [], traceIndex: new Map(), thinkingEntry: null,
   domCounter: 0, tree: [], selectedFile: null,
+  contextStats: null, // last-loaded context-stats payload for the stats pane
   treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),
   uploadDir: '', // target directory (workspace-relative, '' = root) for uploads / new folder
   mcpExpanded: new Set(), mcpTools: new Map(),
