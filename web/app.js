@@ -14,8 +14,31 @@ function bindUI() {
     if (meta && el) startRename(el, meta);
   };
   $('#refresh-tree').onclick = loadTree;
+  // Upload input: hidden in index.html, opened by the files-pane toolbar button.
+  // change fires once per selection; reassigning value lets the same file be
+  // picked again after a successful upload.
+  const uploadInput = $('#file-upload-input');
+  if (uploadInput) {
+    uploadInput.onchange = async () => {
+      if (uploadInput.files && uploadInput.files.length) {
+        await handleFileUpload(uploadInput.files);
+      }
+      uploadInput.value = '';
+    };
+  }
   // Delegated because renderTree() rebuilds the rows on every expand/collapse.
   document.addEventListener('click', (e) => {
+    // Per-row actions sit inside the row; intercept them before the row's own
+    // open/expand handler runs.
+    const act = e.target.closest && e.target.closest('.t-act');
+    if (act) {
+      e.stopPropagation();
+      const row = act.closest('.tree-row');
+      if (!row || !row.dataset.path) return;
+      if (act.classList.contains('t-dl')) downloadFile(row.dataset.path);
+      else if (act.classList.contains('t-del')) deletePath(row.dataset.path, !!row.dataset.dir);
+      return;
+    }
     const row = e.target.closest && e.target.closest('.tree-row');
     if (!row) return;
     if (row.dataset.dir) toggleTreeDir(row.dataset.path);

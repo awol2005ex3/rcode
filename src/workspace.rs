@@ -1,6 +1,8 @@
 //! Workspace browsing helpers: path containment, file tree, file preview and
-//! unified diff construction.
+//! unified diff construction, plus the browser-driven file-management mutations
+//! (download / chunked upload / mkdir / delete).
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -150,4 +152,263 @@ pub fn diff_payload(rel: &str, before: &str, after: &str) -> Value {
         "added": added,
         "removed": removed,
     })
+}
+
+// ---------------------------------------------------------------------------
+// workspace mutations (browser-driven file management)
+// ---------------------------------------------------------------------------
+
+/// Stream a workspace file to the caller for download. Returns the raw bytes
+/// plus a best-effort content type and an ASCII-safe file name, so the HTTP
+/// layer can build `Content-Disposition` without re-reading the file.
+pub fn download_file(workspace: &Path, rel: &str) -> Result<(Vec<u8>, String, String)> {
+    let path = safe_join(workspace, rel)?;
+    let meta = std::fs::metadata(&path)?;
+    if !meta.is_file() {
+        bail!("not a file: {}", path.display());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        bail!("file too large to download ({} bytes)", meta.len());
+    }
+    let bytes = std::fs::read(&path)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".into());
+    let mime = mime_for(&name);
+    Ok((bytes, mime, name))
+}
+
+/// Create a directory (and any missing parents) at `rel`.
+pub fn create_dir(workspace: &Path, rel: &str) -> Result<Value> {
+    let trimmed = rel.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        bail!("目录名不能为空");
+    }
+    let path = safe_join(workspace, trimmed)?;
+    if path.exists() {
+        bail!("路径已存在：{}", trimmed);
+    }
+    std::fs::create_dir_all(&path)?;
+    Ok(json!({ "path": trimmed.replace('\\', "/") }))
+}
+
+/// Delete a file or a directory. Directories are removed recursively — this is
+/// the browser's explicit destructive action, gated by a confirm dialog.
+/// Silently succeeds on a missing path so a stale UI click stays idempotent.
+pub fn delete_path(workspace: &Path, rel: &str) -> Result<Value> {
+    let trimmed = rel.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        bail!("不能删除工作区根目录");
+    }
+    let path = safe_join(workspace, trimmed)?;
+    if !path.exists() {
+        return Ok(json!({ "path": trimmed.replace('\\', "/"), "deleted": false }));
+    }
+    let was_dir = path.is_dir();
+    let result = if was_dir {
+        std::fs::remove_dir_all(&path)
+    } else {
+        std::fs::remove_file(&path)
+    };
+    result?;
+    Ok(json!({
+        "path": trimmed.replace('\\', "/"),
+        "deleted": true,
+        "dir": was_dir,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// chunked upload
+// ---------------------------------------------------------------------------
+// A large file would blow the request body limit and pin memory if sent in one
+// shot. Mirrors http_file_server_rs: `init` opens a single temp file, `chunk`
+// appends to it in order, `complete` atomically renames it into the workspace.
+// No chunk directories, no merge phase, no whole-file `Bytes` accumulation.
+
+/// Default chunk size the client should use (2 MiB).
+pub const UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Single in-flight upload. Chunks arrive in order, so appending to one temp
+/// file is enough; `received` tracks completeness for the final validation.
+pub struct UploadSession {
+    pub tmp_path: PathBuf,
+    pub dest_rel: String,
+    pub total_chunks: usize,
+    pub received: Vec<bool>,
+    pub overwrite: bool,
+    pub created_at_ms: i64,
+}
+
+/// Stale sessions (browser closed mid-upload) would leak temp files forever.
+/// Sweep anything older than 24h on each `init`.
+fn sweep_stale(sessions: &mut HashMap<String, UploadSession>) {
+    let cutoff = crate::protocol::now_ms() - 24 * 60 * 60 * 1000;
+    let stale: Vec<String> = sessions
+        .iter()
+        .filter(|(_, s)| s.created_at_ms < cutoff)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in stale {
+        if let Some(s) = sessions.remove(&id) {
+            let _ = std::fs::remove_file(&s.tmp_path);
+        }
+    }
+}
+
+/// Begin a chunked upload. Returns an `upload_id` the client sends back on every
+/// chunk and on completion. The temp file lives outside the workspace so a
+/// half-uploaded blob is never visible in the file tree.
+pub fn upload_init(
+    workspace: &Path,
+    tmp_dir: &Path,
+    rel: &str,
+    total_chunks: usize,
+    overwrite: bool,
+    sessions: &mut HashMap<String, UploadSession>,
+) -> Result<Value> {
+    let trimmed = rel.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        bail!("上传路径不能为空");
+    }
+    if total_chunks == 0 || total_chunks > 100_000 {
+        bail!("total_chunks 越界");
+    }
+    // Surface "parent missing" / "target is a dir" now, not after all chunks land.
+    let dest = safe_join(workspace, trimmed)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.exists() {
+            bail!("目标目录不存在：{}", trimmed);
+        }
+    }
+    if dest.exists() && !dest.is_file() {
+        bail!("目标路径不是文件：{}", trimmed);
+    }
+
+    sweep_stale(sessions);
+    let upload_id = uuid::Uuid::new_v4().simple().to_string();
+    std::fs::create_dir_all(tmp_dir)?;
+    let tmp_path = tmp_dir.join(&upload_id);
+    std::fs::write(&tmp_path, b"")?;
+    sessions.insert(
+        upload_id.clone(),
+        UploadSession {
+            tmp_path,
+            dest_rel: trimmed.replace('\\', "/"),
+            total_chunks,
+            received: vec![false; total_chunks],
+            overwrite,
+            created_at_ms: crate::protocol::now_ms(),
+        },
+    );
+    Ok(json!({
+        "upload_id": upload_id,
+        "chunk_size": UPLOAD_CHUNK_BYTES,
+    }))
+}
+
+/// Append one chunk to the temp file. Chunks arrive in order (the client sends
+/// them sequentially), so each is written with plain append semantics.
+pub fn upload_chunk(
+    sessions: &mut HashMap<String, UploadSession>,
+    upload_id: &str,
+    index: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    let tmp_path = {
+        let session = sessions
+            .get(upload_id)
+            .ok_or_else(|| anyhow::anyhow!("上传会话不存在或已过期"))?;
+        if index >= session.total_chunks {
+            bail!("chunk_index 越界");
+        }
+        session.tmp_path.clone()
+    };
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&tmp_path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    // Mark only after the bytes are durably on disk.
+    if let Some(session) = sessions.get_mut(upload_id) {
+        session.received[index] = true;
+    }
+    Ok(())
+}
+
+/// Finish a chunked upload: verify every chunk arrived, then atomically rename
+/// the temp file to its final workspace path. Falls back to copy+delete if the
+/// rename crosses a device boundary.
+pub fn upload_complete(
+    workspace: &Path,
+    sessions: &mut HashMap<String, UploadSession>,
+    upload_id: &str,
+) -> Result<Value> {
+    let (tmp_path, dest_rel, overwrite) = {
+        let session = sessions
+            .get(upload_id)
+            .ok_or_else(|| anyhow::anyhow!("上传会话不存在或已过期"))?;
+        let missing: Vec<usize> = session
+            .received
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !**r)
+            .map(|(i, _)| i)
+            .collect();
+        if !missing.is_empty() {
+            bail!("缺少分片：{:?}", missing);
+        }
+        (session.tmp_path.clone(), session.dest_rel.clone(), session.overwrite)
+    };
+    let dest = safe_join(workspace, &dest_rel)?;
+    if dest.exists() && !overwrite {
+        bail!("已存在同名文件：{}", dest_rel);
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Err(_err) = std::fs::rename(&tmp_path, &dest) {
+        // Cross-device rename fails; fall back to copy+delete.
+        std::fs::copy(&tmp_path, &dest)?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    let size = std::fs::metadata(&dest)?.len();
+    sessions.remove(upload_id);
+    Ok(json!({
+        "path": dest_rel,
+        "size": size,
+        "overwritten": true,
+    }))
+}
+
+/// Drop a session and its temp file — the client aborts a failed upload.
+pub fn upload_abort(sessions: &mut HashMap<String, UploadSession>, upload_id: &str) {
+    if let Some(s) = sessions.remove(upload_id) {
+        let _ = std::fs::remove_file(&s.tmp_path);
+    }
+}
+
+/// Best-effort content type for a downloaded file name.
+fn mime_for(name: &str) -> String {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" | "toml" | "json" | "js" | "ts" | "md" | "txt" | "py" | "kt" | "java" | "c" | "cpp"
+        | "h" | "go" | "yaml" | "yml" | "html" | "css" | "sh" | "lock" => "text/plain; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+    .to_string()
 }

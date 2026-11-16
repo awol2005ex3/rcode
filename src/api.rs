@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, PRAGMA, HeaderValue};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, PRAGMA, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response, sse::Event, sse::KeepAlive, sse::Sse};
 use axum::{Json, Router, routing::get};
@@ -24,8 +24,9 @@ use crate::events::EventBus;
 use crate::protocol::{
     ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
-    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, PathQuery, PromptRequest,
-    RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery, WireEvent,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery, PathBody, PathQuery,
+    PromptRequest, RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView, SinceQuery,
+    UploadIdBody, UploadInitBody, WireEvent,
     clamp_compaction_ratio, clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs,
     now_ms,
 };
@@ -40,6 +41,9 @@ pub struct AppState {
     pub config: SharedConfig,
     pub auto_approve: SharedFlag,
     pub sessions: RwLock<HashMap<String, Arc<Session>>>,
+    /// In-flight chunked uploads keyed by `upload_id`; lives outside the
+    /// workspace so half-uploaded blobs are never visible in the file tree.
+    pub uploads: tokio::sync::Mutex<HashMap<String, crate::workspace::UploadSession>>,
     pub addr: String,
 }
 
@@ -109,6 +113,13 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/{id}/diffs", get(get_diffs))
         .route("/api/workspace/tree", get(get_tree))
         .route("/api/workspace/file", get(get_file))
+        .route("/api/workspace/download", get(download_file))
+        .route("/api/workspace/upload/init", axum::routing::post(upload_init))
+        .route("/api/workspace/upload/chunk", axum::routing::post(upload_chunk))
+        .route("/api/workspace/upload/complete", axum::routing::post(upload_complete))
+        .route("/api/workspace/upload/abort", axum::routing::post(upload_abort))
+        .route("/api/workspace/mkdir", axum::routing::post(mkdir))
+        .route("/api/workspace/delete", axum::routing::post(delete_path))
         .with_state(state)
         .layer(middleware::from_fn(no_store))
 }
@@ -859,4 +870,125 @@ async fn get_file(
     let workspace = state.workspace_path().await;
     let path = query.path.ok_or_else(|| ApiError(anyhow!("缺少 path 参数")))?;
     Ok(Json(crate::workspace::read_file(&workspace, &path)?))
+}
+
+/// Stream a workspace file to the browser as a download attachment. The file
+/// name is RFC 5987 encoded so non-ASCII names survive the header.
+async fn download_file(
+    State(state): State<SharedState>,
+    Query(query): Query<PathQuery>,
+) -> Result<Response, ApiError> {
+    let workspace = state.workspace_path().await;
+    let rel = query.path.ok_or_else(|| ApiError(anyhow!("缺少 path 参数")))?;
+    let (bytes, mime, name) = crate::workspace::download_file(&workspace, &rel)?;
+    let byte_len = bytes.len();
+    // ASCII-safe fallback plus the UTF-8 encoded real name.
+    let ascii: String = name
+        .chars()
+        .map(|c| if c.is_ascii() && !c.is_control() { c } else { '_' })
+        .collect();
+    let mut encoded = String::with_capacity(name.len() * 3);
+    for byte in name.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    let disposition = format!(
+        "attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"
+    );
+    let mut res = (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, mime.as_str()),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        bytes,
+    )
+        .into_response();
+    // The no_store middleware already sets Cache-Control, but an explicit
+    // content length helps the browser show download progress.
+    if let Ok(len) = HeaderValue::from_str(&byte_len.to_string()) {
+        res.headers_mut().insert(CONTENT_LENGTH, len);
+    }
+    Ok(res)
+}
+
+/// Chunked upload, mirroring http_file_server_rs: the browser splits a large
+/// file client-side and streams it as many small raw-body requests. `init`
+/// opens a temp file outside the workspace, `chunk` appends each piece in
+/// order, `complete` atomically renames it into place, `abort` cleans up.
+/// This keeps any single request tiny instead of buffering a whole file.
+async fn upload_init(
+    State(state): State<SharedState>,
+    Json(body): Json<UploadInitBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    let tmp_dir = workspace.join(".rcode").join("uploads");
+    let mut uploads = state.uploads.lock().await;
+    let result = crate::workspace::upload_init(
+        &workspace,
+        &tmp_dir,
+        &body.path,
+        body.total_chunks,
+        body.overwrite,
+        &mut uploads,
+    )?;
+    Ok(Json(result))
+}
+
+async fn upload_chunk(
+    State(state): State<SharedState>,
+    Query(params): Query<ChunkQuery>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let upload_id = params
+        .upload_id
+        .ok_or_else(|| ApiError(anyhow!("缺少 upload_id")))?;
+    let index = params
+        .chunk_index
+        .ok_or_else(|| ApiError(anyhow!("缺少 chunk_index")))?;
+    let mut uploads = state.uploads.lock().await;
+    crate::workspace::upload_chunk(&mut uploads, &upload_id, index, &body)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn upload_complete(
+    State(state): State<SharedState>,
+    Json(body): Json<UploadIdBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    let mut uploads = state.uploads.lock().await;
+    let result = crate::workspace::upload_complete(&workspace, &mut uploads, &body.upload_id)?;
+    Ok(Json(result))
+}
+
+async fn upload_abort(
+    State(state): State<SharedState>,
+    Json(body): Json<UploadIdBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut uploads = state.uploads.lock().await;
+    crate::workspace::upload_abort(&mut uploads, &body.upload_id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Create a directory (and missing parents) inside the workspace.
+async fn mkdir(
+    State(state): State<SharedState>,
+    Json(body): Json<PathBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::workspace::create_dir(&workspace, &body.path)?))
+}
+
+/// Delete a file or directory (recursive) inside the workspace. This is the
+/// browser's explicit destructive action, confirmed client-side first.
+async fn delete_path(
+    State(state): State<SharedState>,
+    Json(body): Json<PathBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_path().await;
+    Ok(Json(crate::workspace::delete_path(&workspace, &body.path)?))
 }

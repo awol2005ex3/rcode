@@ -121,11 +121,34 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .tree-row { display: flex; gap: 6px; padding: 1px 6px; border-radius: 5px; white-space: nowrap; cursor: pointer; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
 .tree-row:hover { background: var(--panel-2); color: var(--text); }
 .tree-row .t-glyph { flex: 0 0 10px; width: 10px; text-align: center; color: var(--dim); }
+.tree-row .t-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .tree-row.dir { color: var(--text); }
 .tree-row.dir .t-glyph { color: var(--accent); }
 .tree-row.open > .t-glyph { color: var(--text); }
 .tree-hint { padding: 1px 6px; font: 10.5px/1.9 var(--mono); color: var(--dim); white-space: nowrap; }
 .tree-row.selected { background: var(--accent-soft); color: var(--text); }
+/* Per-row actions (download / delete) revealed on hover. Kept narrow so they
+   don't crowd long file names; delete turns red to signal the destructive click. */
+.tree-row .t-actions { flex: 0 0 auto; display: none; gap: 2px; margin-left: 4px; }
+.tree-row:hover .t-actions { display: inline-flex; }
+.tree-row .t-act { width: 16px; text-align: center; font-size: 10px; line-height: 1.6; border-radius: 3px; color: var(--dim); cursor: pointer; }
+.tree-row .t-act:hover { background: var(--panel-3); color: var(--text); }
+.tree-row .t-act.t-del:hover { background: var(--red-soft); color: var(--red); }
+
+/* Files-pane toolbar (upload / new folder / refresh) above the tree. */
+.file-tools { display: flex; gap: 6px; padding: 0 4px 8px; flex-wrap: wrap; }
+/* Shows where the next upload / mkdir will land; the ✕ resets it to root. */
+.upload-target { font: 10.5px var(--mono); color: var(--dim); padding: 0 4px 8px; word-break: break-all; }
+.upload-target code { color: var(--accent); }
+.upload-target .ut-clear { cursor: pointer; color: var(--dim); padding: 0 3px; border-radius: 3px; }
+.upload-target .ut-clear:hover { background: var(--panel-3); color: var(--text); }
+/* Chunked-upload progress strip. */
+.upload-progress { padding: 6px 4px 10px; }
+.upload-progress.hidden { display: none; }
+.upload-progress .up-label { font: 10.5px var(--mono); color: var(--muted); margin-bottom: 4px; word-break: break-all; }
+.upload-progress .up-label.error { color: var(--red); }
+.upload-progress .up-bar { height: 4px; border-radius: 2px; background: var(--panel-3); overflow: hidden; }
+.upload-progress .up-fill { height: 100%; background: var(--accent); transition: width .12s; }
 .side-footer { height: 38px; border-top: 1px solid var(--border-soft); display: flex; align-items: center; gap: 8px; padding: 0 16px; font-size: 11px; color: var(--muted); }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 8px var(--amber); }
 .dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); }

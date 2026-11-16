@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
         config: shared_config,
         auto_approve,
         sessions: RwLock::new(sessions),
+        uploads: tokio::sync::Mutex::new(HashMap::new()),
         addr: addr.clone(),
     });
 

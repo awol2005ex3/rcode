@@ -64,9 +64,16 @@ function treeRows(items, depth) {
     const loading = isDir && S.treeLoading.has(i.path);
     const glyph = isDir ? (loading ? '&#8943;' : expanded ? '&#9662;' : '&#9656;') : '&#183;';
     const cls = `tree-row${isDir ? ' dir' : ''}${expanded ? ' open' : ''}${S.selectedFile === i.path ? ' selected' : ''}`;
+    // Per-row actions (download for files, delete for both) live inside the row
+    // so hovering reveals them. Their clicks are handled via delegation in app.js
+    // and must stopPropagation so they don't trigger open/expand.
+    const actions = `<span class="t-actions">` +
+      (isDir ? '' : `<span class="t-act t-dl" title="下载">⬇</span>`) +
+      `<span class="t-act t-del" title="删除">✕</span>` +
+      `</span>`;
     let html = `
-    <div class="${cls}" data-path="${esc(i.path)}" data-dir="${isDir ? '1' : ''}"${isDir ? '' : ' draggable="true"'} style="padding-left:${6 + depth * 12}px">
-      <span class="t-glyph">${glyph}</span><span>${esc(i.name)}</span>
+    <div class="${cls}" data-path="${esc(i.path)}" data-dir="${isDir ? '1' : ''}" data-name="${esc(i.name)}"${isDir ? '' : ' draggable="true"'} style="padding-left:${6 + depth * 12}px">
+      <span class="t-glyph">${glyph}</span><span class="t-name">${esc(i.name)}</span>${actions}
     </div>`;
     if (expanded) {
       const hintStyle = `padding-left:${6 + (depth + 1) * 12}px`;
@@ -91,6 +98,9 @@ function renderTree() {
 }
 
 async function toggleTreeDir(path) {
+  // Selecting a directory sets it as the upload / new-folder target.
+  S.uploadDir = path;
+  renderUploadTarget();
   if (S.treeExpanded.has(path)) {
     S.treeExpanded.delete(path);
     renderTree();
@@ -122,10 +132,25 @@ async function loadTree() {
     S.treeExpanded.clear();
     S.treeLoading.clear();
     S.selectedFile = null;
+    S.uploadDir = ''; // refresh / workspace switch resets the upload target to root
     const pane = $('#pane-files');
     if (pane) pane.innerHTML = `<div class="pane-title">${esc(S.treeRoot)}</div>
+      <div class="file-tools">
+        <button id="btn-upload-file" class="btn ghost small" title="上传文件到目标目录（大文件自动分片）">⬆ 上传</button>
+        <button id="btn-new-dir" class="btn ghost small" title="在目标目录下新建文件夹">＋ 文件夹</button>
+        <button id="btn-refresh-tree" class="btn ghost small" title="刷新文件树">⟳</button>
+      </div>
+      <div class="upload-target" id="upload-target"></div>
+      <div id="upload-progress" class="upload-progress hidden"></div>
       <div id="pane-tree"></div>
       <div class="file-preview" id="file-preview"><div class="fp-path">点击任意文件预览内容</div></div>`;
+    const up = $('#btn-upload-file');
+    if (up) up.onclick = () => $('#file-upload-input').click();
+    const nd = $('#btn-new-dir');
+    if (nd) nd.onclick = promptNewDir;
+    const rt = $('#btn-refresh-tree');
+    if (rt) rt.onclick = loadTree;
+    renderUploadTarget();
     renderTree();
   } catch (err) {
     const msg = `<div class="pane-empty">${esc(err.message)}</div>`;
@@ -134,6 +159,31 @@ async function loadTree() {
     if (side) side.innerHTML = msg;
     if (pane) pane.innerHTML = msg;
   }
+}
+
+/// Show where the next upload / new folder will land. Clicking a directory row
+/// sets it; the ✕ returns to the workspace root.
+function renderUploadTarget() {
+  const el = $('#upload-target');
+  if (!el) return;
+  const dir = S.uploadDir || '';
+  el.innerHTML = dir
+    ? `上传到：<code>${esc(dir)}</code> <span class="ut-clear" title="改回根目录">✕</span>`
+    : `上传到：<code>/</code>（工作区根目录，点击目录行可切换）`;
+  const clear = el.querySelector('.ut-clear');
+  if (clear) clear.onclick = () => { S.uploadDir = ''; renderUploadTarget(); renderTree(); };
+}
+
+/// The directory an upload / mkdir should target. Selecting a file uses its
+/// parent directory, so uploading after clicking a nested file still lands
+/// beside it rather than silently at the root.
+function currentUploadDir() {
+  const dir = S.uploadDir || '';
+  if (dir) return dir;
+  const sel = S.selectedFile || '';
+  if (!sel) return '';
+  const slash = sel.lastIndexOf('/');
+  return slash >= 0 ? sel.slice(0, slash) : '';
 }
 
 async function openFile(path, row) {
@@ -148,6 +198,168 @@ async function openFile(path, row) {
     const preview = $('#file-preview');
     if (preview) preview.innerHTML = `<div class="fp-path">读取失败：${esc(err.message)}</div>`;
   }
+}
+
+// ── file management: download, delete, mkdir, chunked upload ───────────────
+
+/// Trigger a file download. Uses a hidden <a download> click so the browser
+/// handles saving without leaving the page.
+function downloadFile(path) {
+  const a = document.createElement('a');
+  a.href = `/api/workspace/download?path=${encodeURIComponent(path)}`;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+/// Delete a file or directory after confirmation. Refreshes the tree on success.
+async function deletePath(path, isDir) {
+  const label = isDir ? '文件夹' : '文件';
+  if (!confirm(`确定删除${label}「${path}」？${isDir ? '\n文件夹内的所有内容都会一并删除，此操作不可撤销。' : ''}`)) return;
+  try {
+    await api('/api/workspace/delete', { method: 'POST', body: JSON.stringify({ path }) });
+    appendNote(`已删除${label}：${path}`);
+    // If the deleted item was open, close the preview.
+    if (S.selectedFile && (S.selectedFile === path || S.selectedFile.startsWith(path + '/'))) {
+      S.selectedFile = null;
+      const preview = $('#file-preview');
+      if (preview) preview.innerHTML = '<div class="fp-path">点击任意文件预览内容</div>';
+    }
+    await loadTree();
+  } catch (err) {
+    appendNote(`删除失败：${err.message}`, 'error');
+  }
+}
+
+/// Prompt for a directory name and create it under the target directory.
+async function promptNewDir() {
+  const dir = currentUploadDir();
+  const name = prompt('输入新文件夹名称：');
+  if (!name || !name.trim()) return;
+  const clean = name.trim().replace(/[\\/]/g, '');
+  if (!clean) { appendNote('文件夹名称不能包含路径分隔符', 'error'); return; }
+  const targetPath = dir ? `${dir}/${clean}` : clean;
+  try {
+    await api('/api/workspace/mkdir', { method: 'POST', body: JSON.stringify({ path: targetPath }) });
+    appendNote(`已创建文件夹：${targetPath}`);
+    // Ensure the parent chain is expanded before re-render so the new dir shows.
+    await loadTree();
+    if (dir) {
+      S.uploadDir = dir;
+      renderUploadTarget();
+    }
+    S.treeExpanded.add(targetPath);
+    toggleTreeDir(targetPath);
+  } catch (err) {
+    appendNote(`创建文件夹失败：${err.message}`, 'error');
+  }
+}
+
+// ── chunked upload ─────────────────────────────────────────────────────────
+// Mirrors http_file_server_rs: the file is split client-side into 2 MiB chunks,
+// each sent as a raw-body POST to /api/workspace/upload/chunk. Chunks are
+// written to a single temp file in order, and /complete atomically renames it
+// into the workspace. This keeps each request small so a large file never
+// blows the server body limit or pins a huge buffer in memory.
+
+const UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024; // must match workspace::UPLOAD_CHUNK_BYTES
+
+/// Upload a single File object via the chunked protocol into `dir`
+/// (workspace-relative, '' = root). The server safe_joins `dir/name`, so a
+/// nested target still can't escape the workspace.
+async function chunkedUpload(file, dir, overwrite = false) {
+  const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
+  const targetPath = dir ? `${dir}/${file.name}` : file.name;
+  // 1. init
+  const init = await api('/api/workspace/upload/init', {
+    method: 'POST',
+    body: JSON.stringify({ path: targetPath, total_chunks: totalChunks, overwrite }),
+  });
+  const uploadId = init.upload_id;
+  const progress = $('#upload-progress');
+  const showProgress = (pct, label) => {
+    if (!progress) return;
+    progress.classList.remove('hidden');
+    progress.innerHTML = `<div class="up-label">${esc(label)}</div>
+      <div class="up-bar"><div class="up-fill" style="width:${pct}%"></div></div>`;
+  };
+  showProgress(0, `上传中：${targetPath}（0/${totalChunks}）`);
+  try {
+    // 2. chunks — sequential; the server appends in order to one temp file.
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * UPLOAD_CHUNK_SIZE;
+      const end = Math.min(start + UPLOAD_CHUNK_SIZE, file.size);
+      const blob = file.slice(start, end);
+      const params = new URLSearchParams({ upload_id: uploadId, chunk_index: String(i) });
+      const res = await fetch(`/api/workspace/upload/chunk?${params}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: blob,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      showProgress(
+        Math.round(((i + 1) / totalChunks) * 100),
+        `上传中：${targetPath}（${i + 1}/${totalChunks}）`,
+      );
+    }
+    // 3. complete
+    const done = await api('/api/workspace/upload/complete', {
+      method: 'POST',
+      body: JSON.stringify({ upload_id: uploadId }),
+    });
+    appendNote(`已上传：${done.path}（${done.size} B）`);
+    showProgress(100, `上传完成：${targetPath}`);
+    setTimeout(() => { if (progress) progress.classList.add('hidden'); }, 2000);
+    return done;
+  } catch (err) {
+    // Clean up the server-side temp file so it doesn't leak.
+    try { await api('/api/workspace/upload/abort', { method: 'POST', body: JSON.stringify({ upload_id: uploadId }) }); } catch (_) {}
+    if (progress) {
+      progress.innerHTML = `<div class="up-label error">上传失败：${esc(err.message)}</div>`;
+      setTimeout(() => { if (progress) progress.classList.add('hidden'); }, 4000);
+    }
+    throw err;
+  }
+}
+
+/// Handle the file-upload-input change event: upload each selected file into
+/// the target directory sequentially, then refresh the tree.
+async function handleFileUpload(files) {
+  const list = Array.from(files || []).filter((f) => f);
+  if (!list.length) return;
+  const dir = currentUploadDir();
+  for (const file of list) {
+    // Check for an existing file in the target dir — offer overwrite or skip.
+    const targetPath = dir ? `${dir}/${file.name}` : file.name;
+    const exists = await fileExists(targetPath);
+    let overwrite = false;
+    if (exists) {
+      const choice = confirm(`目标目录已存在文件「${targetPath}」，是否覆盖？\n点击取消则跳过此文件。`);
+      if (!choice) { appendNote(`已跳过：${file.name}`); continue; }
+      overwrite = true;
+    }
+    try {
+      await chunkedUpload(file, dir, overwrite);
+    } catch (_) { /* error already shown by chunkedUpload */ }
+  }
+  await loadTree();
+  // Re-select the upload target dir after refresh so it stays where the user aimed.
+  if (dir) {
+    S.uploadDir = dir;
+    renderUploadTarget();
+  }
+}
+
+/// Lightweight existence check for a workspace-relative file path.
+async function fileExists(path) {
+  try {
+    const data = await api(`/api/workspace/file?path=${encodeURIComponent(path)}`);
+    return !!data.path;
+  } catch (_) { return false; }
 }
 
 // ── capabilities (.agents/skills + .agents/mcp.json) ──────────────────────

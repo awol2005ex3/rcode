@@ -34,6 +34,7 @@ const S = {
   tools: [], toolIndex: new Map(), approvals: new Map(), diffs: [],
   domCounter: 0, tree: [], selectedFile: null,
   treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),
+  uploadDir: '', // target directory (workspace-relative, '' = root) for uploads / new folder
   mcpExpanded: new Set(), mcpTools: new Map(),
 };
 

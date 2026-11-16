@@ -96,6 +96,10 @@
       <div id="pane-timeline" class="pane active"></div>
       <div id="pane-changes" class="pane"></div>
       <div id="pane-files" class="pane"></div>
+      <!-- Shared file-upload input: the files pane toolbar opens it; change is
+           handled in panels.js. Lives outside the pane so a tree re-render
+           never detaches it mid-selection. -->
+      <input id="file-upload-input" type="file" multiple class="hidden" />
       <div id="pane-agents" class="pane"></div>
     </aside>
   </div>

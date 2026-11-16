@@ -468,6 +468,37 @@ pub struct PathQuery {
     pub path: Option<String>,
 }
 
+/// Body for workspace mutation endpoints that need a single workspace-relative
+/// path (create directory / delete).
+#[derive(Debug, Deserialize)]
+pub struct PathBody {
+    pub path: String,
+}
+
+/// Begin a chunked upload: target workspace-relative file path plus how many
+/// chunks the client plans to send.
+#[derive(Debug, Deserialize)]
+pub struct UploadInitBody {
+    pub path: String,
+    pub total_chunks: usize,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// One chunk: `upload_id` ties it to the session, `chunk_index` is appended in
+/// order to a single temp file. The chunk bytes ride the raw request body.
+#[derive(Debug, Deserialize)]
+pub struct ChunkQuery {
+    pub upload_id: Option<String>,
+    pub chunk_index: Option<usize>,
+}
+
+/// Identify a chunked-upload session to complete or abort.
+#[derive(Debug, Deserialize)]
+pub struct UploadIdBody {
+    pub upload_id: String,
+}
+
 // ---------------------------------------------------------------------------
 // settings: rows of the global config.sqlite
 // ---------------------------------------------------------------------------
