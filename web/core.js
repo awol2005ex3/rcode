@@ -98,6 +98,50 @@ function fmtTime(ts) {
 }
 function glyph(name) { return (name || '?').charAt(0).toUpperCase(); }
 
+// ── theme (dark default / light) ───────────────────────────────────────────
+// Palettes live in style.css under :root and :root[data-theme="light"]. The
+// choice is per browser (localStorage), not a server-side setting.
+const THEME_KEY = 'rcode-theme';
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+}
+
+// Mermaid bakes its theme into the SVG, so markdown.js and applyTheme share
+// this config to keep diagrams in step with the page.
+function mermaidConfig(theme) {
+  return { startOnLoad: false, securityLevel: 'strict', theme: theme === 'light' ? 'default' : 'dark' };
+}
+
+function applyTheme(theme, persist = true) {
+  const next = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  if (persist) {
+    try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+  }
+  const btn = $('#btn-theme');
+  if (btn) {
+    btn.textContent = next === 'light' ? '☾' : '☀';
+    btn.title = next === 'light' ? '切换到暗色主题' : '切换到亮色主题';
+  }
+  // Re-render already-drawn diagrams with the new palette; their source stays
+  // in the hidden .mermaid-src sibling, so this is lossless.
+  if (window.mermaid) {
+    try { window.mermaid.initialize(mermaidConfig(next)); } catch (_) {}
+  }
+  if (typeof renderDiagrams === 'function') {
+    $$('.mermaid-render').forEach((node) => {
+      delete node.dataset.done;
+      node.innerHTML = '';
+    });
+    renderDiagrams(document);
+  }
+}
+
+function toggleTheme() {
+  applyTheme(currentTheme() === 'light' ? 'dark' : 'light');
+}
+
 function setState(state, text) {
   const el = $('#run-state');
   const cls = state === 'running' ? 'running' : state === 'retry' ? 'retry' : 'idle';

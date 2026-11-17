@@ -265,7 +265,7 @@ function ensureMermaid() {
     s.src = '/vendor/mermaid.min.js';
     s.onload = () => {
       try {
-        window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark' });
+        window.mermaid.initialize(mermaidConfig(currentTheme()));
         resolve(window.mermaid);
       } catch (e) { reject(e); }
     };

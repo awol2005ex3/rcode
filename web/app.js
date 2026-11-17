@@ -140,6 +140,9 @@ function bindUI() {
   bindImageAttach();
   $('#btn-export').onclick = exportSession;
   $('#btn-settings').onclick = openSettings;
+  $('#btn-theme').onclick = toggleTheme;
+  // Sync the toggle glyph/title with the theme the head script already applied.
+  applyTheme(currentTheme(), false);
   const logoutBtn = $('#btn-logout');
   if (logoutBtn) logoutBtn.onclick = adminLogout;
   $('#btn-close-settings').onclick = () => $('#settings').classList.add('hidden');

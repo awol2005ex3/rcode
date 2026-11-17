@@ -4,6 +4,16 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>rcode · Web Coding Agent</title>
+  <!-- Apply the persisted theme before first paint so a light-mode reload never
+       flashes the dark shell. core.js::applyTheme keeps it in sync afterwards. -->
+  <script>
+    try {
+      var storedTheme = localStorage.getItem('rcode-theme');
+      if (storedTheme === 'light' || storedTheme === 'dark') {
+        document.documentElement.dataset.theme = storedTheme;
+      }
+    } catch (e) {}
+  </script>
   <link rel="stylesheet" href="/style.css?v=__ASSET_V__" />
 </head>
 <body>
@@ -56,6 +66,7 @@
           <select id="role-select" class="role-select" title="切换角色（系统提示词预设）"></select>
           <span id="auth-badge" class="auth-badge hidden" title="当前登录身份"></span>
           <button id="btn-logout" class="btn ghost hidden" title="退出登录">退出</button>
+          <button id="btn-theme" class="btn ghost theme-btn" title="切换到亮色主题" aria-label="切换主题">☀</button>
           <button id="btn-settings" class="btn ghost" data-admin-only>设置</button>
           <button id="btn-cancel" class="btn danger" disabled>中断</button>
         </div>
