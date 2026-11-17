@@ -667,9 +667,40 @@ function builtinToolRows(tools) {
     </div>`).join('');
 }
 
+/// Status line for an MCP card. Two independent facts are deliberately kept
+/// apart: what the current session's cached Agent connected at build time
+/// (authoritative for tool calls) and what an on-demand probe found when the
+/// card was expanded. Before either exists, say so instead of guessing —
+/// the static report has no connection state of its own.
+function mcpStatusLine(s) {
+  if (s.disabled) return { text: '已禁用，不参与构建', err: false };
+  const build = S.buildServers.get(s.name);
+  let main = '尚未连接（展开会现场连一次）';
+  let err = false;
+  if (build) {
+    if (build.status === 'ok') {
+      main = `构建时联通 · ${build.tools || 0} 个工具`;
+    } else if (build.status === 'error') {
+      main = `构建时连接失败${build.error ? `：${build.error}` : ''}`;
+      err = true;
+    } else {
+      main = `构建状态：${build.status || '未知'}`;
+    }
+  }
+  const probe = S.mcpTools.get(s.name);
+  let note = '';
+  // Show when the probe ran: the result is cached in the browser, so a stale
+  // failure (server was down at that moment) must not look like a live one.
+  const at = probe && probe.at ? ` · ${fmtTime(probe.at)}` : '';
+  if (probe && probe.state === 'ok') note = `现场探测 · ${probe.tools.length} 个工具${at}`;
+  if (probe && probe.state === 'error') { note = `现场探测 · 连接失败${at}`; err = true; }
+  return { text: note ? `${main} · ${note}` : main, err };
+}
+
 function mcpServerCard(s) {
   const open = S.mcpExpanded.has(s.name);
   const cache = S.mcpTools.get(s.name);
+  const status = mcpStatusLine(s);
   let body = '';
   if (open) {
     if (!cache || cache.state === 'loading') {
@@ -695,7 +726,7 @@ function mcpServerCard(s) {
         <span class="cap-tag">${esc(s.transport)} · ${esc(s.source)}</span>
         ${s.disabled ? '<span class="cap-off">已禁用</span>' : ''}
       </div>
-      <div class="cap-desc">${esc(s.status || '待首次提问连接')}${s.error ? ` · ${esc(s.error)}` : ''}</div>
+      <div class="cap-desc${status.err ? ' err' : ''}">${esc(status.text)}</div>
       ${open ? `<div class="mcp-tools">${body}</div>` : ''}
     </div>`;
 }
@@ -727,6 +758,12 @@ function renderCapabilities() {
     : '<div class="pane-empty">未配置 MCP server</div>';
   const errorBlock = errors.length
     ? `<div class="cap-errors">${errors.map((e) => `<div>· ${esc(e)}</div>`).join('')}</div>` : '';
+  // Connection problems from this session's last Agent build. The transcript
+  // note points here, so they must actually be listed; a stale report (from
+  // before an mcp.json edit) is fine as long as it is labelled as such.
+  const buildBlock = (S.buildErrors || []).length
+    ? `<div class="cap-errors"><div>本会话上次构建${S.buildAt ? `（${esc(fmtTime(S.buildAt))}）` : ''}的连接提示：</div>${S.buildErrors.map((e) => `<div>· ${esc(e)}</div>`).join('')}</div>`
+    : '';
 
   const agentsMdLine = d.agents_md_bytes > 0
     ? `<div class="cap-root"><span class="cap-tag">project</span><code>AGENTS.md</code><span class="cap-flags">已注入系统提示词 · ${(d.agents_md_bytes / 1024).toFixed(1)} KiB</span></div>`
@@ -740,6 +777,7 @@ function renderCapabilities() {
     <div class="cap-roots">${roots}</div>
     ${agentsMdLine}
     ${errorBlock}
+    ${buildBlock}
     <div class="pane-title">内置工具 · ${builtin.length}</div>${builtinToolRows(builtin)}
     <div class="pane-title">技能 · ${skills.length}</div>${skillCards}
     <div class="pane-title">MCP 服务 · ${servers.length}</div>${serverCards}
@@ -767,9 +805,9 @@ async function toggleMcpServer(name) {
       method: 'POST',
       body: JSON.stringify({ name }),
     });
-    S.mcpTools.set(name, { state: 'ok', tools: data.tools || [] });
+    S.mcpTools.set(name, { state: 'ok', tools: data.tools || [], at: Date.now() });
   } catch (err) {
-    S.mcpTools.set(name, { state: 'error', error: err.message });
+    S.mcpTools.set(name, { state: 'error', error: err.message, at: Date.now() });
   }
   renderCapabilities();
 }

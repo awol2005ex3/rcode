@@ -11,7 +11,10 @@
 //!   * stdio — `command` / `args` / `env`, newline-delimited JSON-RPC on the
 //!     child's stdin/stdout; the child lives as long as the Agent that owns it;
 //!   * Streamable HTTP — `url` / `headers`, POST JSON-RPC with an optional
-//!     `Mcp-Session-Id` round-tripped from `initialize`.
+//!     `Mcp-Session-Id` round-tripped from `initialize`. If the server forgets
+//!     that session (404/410, typically after it restarted) the call is
+//!     re-initialized once and retried, so a cached Agent recovers without a
+//!     manual reload.
 //! Legacy HTTP+SSE (`"type": "sse"`, two endpoints) is intentionally not
 //! supported: it needs a separate long-lived GET channel.
 
@@ -36,6 +39,15 @@ use crate::skills::roots;
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// `initialize` params shared by the stdio path and the HTTP re-handshake.
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": { "name": "rcode", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
 
 // ---------------------------------------------------------------------------
 // configuration
@@ -218,6 +230,73 @@ struct HttpEndpoint {
     session: Mutex<Option<String>>,
 }
 
+/// reqwest's `Display` only says "error sending request for url (…)"; the real
+/// cause (DNS / refused / proxy / TLS) is buried in the `source()` chain, and
+/// that is precisely what tells the operator which layer failed.
+fn describe_transport(err: &reqwest::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(inner) = source {
+        text.push_str(" ← ");
+        text.push_str(&inner.to_string());
+        source = inner.source();
+    }
+    text
+}
+
+/// Plain-language pointer for the layers that actually break in practice.
+fn transport_hint(text: &str) -> &'static str {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("proxy") {
+        "请求走了代理，检查 HTTP_PROXY / ALL_PROXY 并用 NO_PROXY 放行该地址"
+    } else if lower.contains("refused") || lower.contains("10061") {
+        "目标端口拒绝连接：服务没启动、端口写错，或只监听在 127.0.0.1"
+    } else if lower.contains("dns") || lower.contains("lookup") {
+        "域名解析失败：检查地址拼写或 DNS"
+    } else if lower.contains("certificate") || lower.contains("tls") {
+        "TLS 握手失败：自签证书需要加入系统信任库"
+    } else if lower.contains("reset") || lower.contains("os error 104") {
+        "对端重置了连接：MCP 服务在重启、被中间设备拦截，或并发连接过多"
+    } else if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("unreachable")
+        || lower.contains("10060")
+    {
+        "连接超时/不可达：检查路由与防火墙，或该地址在 rcode 所在主机上不可达"
+    } else {
+        "传输层失败（连不上目标），不是 MCP 协议错误"
+    }
+}
+
+/// A failed HTTP exchange. `session_lost` marks the recoverable case: the
+/// server no longer knows our `Mcp-Session-Id`, so a fresh `initialize`
+/// followed by one retry is safe (the rejected attempt never reached the tool).
+struct HttpError {
+    message: String,
+    session_lost: bool,
+    /// Transport-level failure (connect/reset/read) rather than a JSON-RPC
+    /// error: the request may simply not have reached the server.
+    transport: bool,
+}
+
+impl HttpError {
+    fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            session_lost: false,
+            transport: false,
+        }
+    }
+
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            session_lost: false,
+            transport: true,
+        }
+    }
+}
+
 enum Endpoint {
     Stdio(StdioEndpoint),
     Http(HttpEndpoint),
@@ -267,9 +346,9 @@ impl Client {
                     .map_err(|_| "MCP server 进程已退出".to_string())?
             }
             Endpoint::Http(endpoint) => {
-                let reply = tokio::time::timeout(timeout, endpoint.send(&message))
-                    .await
-                    .map_err(|_| format!("MCP `{method}` 超时（{}s）", timeout.as_secs()))??;
+                let reply = self
+                    .http_call(endpoint, &message, method, expect, timeout)
+                    .await?;
                 if !expect {
                     return Ok(Value::Null);
                 }
@@ -281,10 +360,111 @@ impl Client {
             }
         }
     }
+
+    /// `initialize` + `notifications/initialized`, shared by the first
+    /// handshake and by the session-recovery retry below.
+    pub async fn initialize(&self, timeout: Duration) -> Result<Value, String> {
+        let result = self
+            .request("initialize", initialize_params(), true, timeout)
+            .await?;
+        // Some servers return 202/204 (or nothing) for notifications; a failure
+        // here must not discard an otherwise healthy connection.
+        let _ = self
+            .request("notifications/initialized", json!({}), false, timeout)
+            .await;
+        Ok(result)
+    }
+
+    /// Handshake a *fresh* HTTP session without routing through `request`, so
+    /// the recovery path in `http_call` has no recursive call back into itself.
+    async fn initialize_http(
+        &self,
+        endpoint: &HttpEndpoint,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": initialize_params(),
+        });
+        let reply = self
+            .http_send(endpoint, &message, "initialize", timeout)
+            .await
+            .map_err(|err| err.message)?;
+        let value = reply.ok_or_else(|| "MCP `initialize` 没有返回内容".to_string())?;
+        if let Some(err) = value.get("error") {
+            return Err(format!("MCP 错误：{err}"));
+        }
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} });
+        let _ = self
+            .http_send(endpoint, &note, "notifications/initialized", timeout)
+            .await;
+        Ok(())
+    }
+
+    /// One HTTP exchange, with a single re-initialize retry when the server has
+    /// dropped our session (it restarted, or expired us). Notifications are not
+    /// retried: they carry no reply, and recovering from inside `initialize`'s
+    /// own notification would recurse.
+    async fn http_call(
+        &self,
+        endpoint: &HttpEndpoint,
+        message: &Value,
+        method: &str,
+        expect: bool,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        match self.http_send(endpoint, message, method, timeout).await {
+            Ok(reply) => Ok(reply),
+            Err(err) if err.session_lost && expect && method != "initialize" => {
+                endpoint.forget_session().await;
+                self.initialize_http(endpoint, timeout).await?;
+                self.http_send(endpoint, message, method, timeout)
+                    .await
+                    .map_err(|err| err.message)
+            }
+            // A reset / dropped connect on the way to `initialize` or
+            // `tools/list` is worth one retry: both are idempotent, and losing
+            // either costs the whole Agent its toolset until a manual reload.
+            // `tools/call` is deliberately not retried here — a duplicate
+            // execution would be a side effect the model never asked for.
+            Err(err) if err.transport && matches!(method, "initialize" | "tools/list") => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                self.http_send(endpoint, message, method, timeout)
+                    .await
+                    .map_err(|err| err.message)
+            }
+            Err(err) => Err(err.message),
+        }
+    }
+
+    async fn http_send(
+        &self,
+        endpoint: &HttpEndpoint,
+        message: &Value,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<Option<Value>, HttpError> {
+        tokio::time::timeout(timeout, endpoint.send(message))
+            .await
+            .map_err(|_| {
+                HttpError::plain(format!(
+                    "MCP `{method}` 超时（{}s）",
+                    timeout.as_secs()
+                ))
+            })?
+    }
 }
 
 impl HttpEndpoint {
-    async fn send(&self, message: &Value) -> Result<Option<Value>, String> {
+    /// Drop the cached session id so the next `initialize` starts clean.
+    async fn forget_session(&self) {
+        *self.session.lock().await = None;
+    }
+
+    async fn send(&self, message: &Value) -> Result<Option<Value>, HttpError> {
         let mut request = self
             .client
             .post(&self.url)
@@ -301,10 +481,11 @@ impl HttpEndpoint {
                 request = request.header("Mcp-Session-Id", id.to_string());
             }
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| format!("MCP HTTP 请求失败：{e}"))?;
+        let response = request.send().await.map_err(|e| {
+            let detail = describe_transport(&e);
+            let hint = transport_hint(&detail);
+            HttpError::transport(format!("MCP HTTP 请求失败：{detail}（{hint}）"))
+        })?;
         let status = response.status();
         let is_sse = response
             .headers()
@@ -322,20 +503,33 @@ impl HttpEndpoint {
         let body = response
             .text()
             .await
-            .map_err(|e| format!("读取 MCP 响应失败：{e}"))?;
+            .map_err(|e| HttpError::plain(format!("读取 MCP 响应失败：{e}")))?;
         if !status.is_success() {
             let brief: String = body.chars().take(200).collect();
-            return Err(format!("MCP HTTP {status}: {brief}"));
+            // 404/410 (and 4xx payloads that talk about a session) mean the
+            // server forgot us rather than that the URL is wrong. Clear the
+            // stale id here so the recovery handshake starts from scratch.
+            let session_lost = matches!(status.as_u16(), 404 | 410)
+                || (status.is_client_error()
+                    && body.to_ascii_lowercase().contains("session"));
+            if session_lost {
+                self.forget_session().await;
+            }
+            return Err(HttpError {
+                message: format!("MCP HTTP {status}: {brief}"),
+                session_lost,
+                transport: false,
+            });
         }
         if body.trim().is_empty() {
             return Ok(None);
         }
         if is_sse {
-            parse_sse(&body)
+            parse_sse(&body).map_err(|e| HttpError::plain(e))
         } else {
             serde_json::from_str::<Value>(&body)
                 .map(Some)
-                .map_err(|e| format!("MCP 响应不是合法 JSON：{e}"))
+                .map_err(|e| HttpError::plain(format!("MCP 响应不是合法 JSON：{e}")))
         }
     }
 }
@@ -533,23 +727,7 @@ async fn handshake(
     timeout: Duration,
 ) -> Result<(Arc<Client>, Vec<ToolSpec>), String> {
     let client = build_client(config, cwd)?;
-    client
-        .request(
-            "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": { "name": "rcode", "version": env!("CARGO_PKG_VERSION") },
-            }),
-            true,
-            timeout,
-        )
-        .await?;
-    // Some servers return 202/204 (or nothing) for notifications; a failure
-    // here must not discard an otherwise healthy connection.
-    let _ = client
-        .request("notifications/initialized", json!({}), false, timeout)
-        .await;
+    client.initialize(timeout).await?;
     let listed = client.request("tools/list", json!({}), true, timeout).await?;
     let tools = listed
         .get("tools")

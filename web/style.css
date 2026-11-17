@@ -434,6 +434,7 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .cap-head strong { font: 11.5px var(--mono); color: var(--text); }
 .cap-off { font-size: 10px; color: var(--amber); background: var(--amber-soft); padding: 1px 5px; border-radius: 4px; }
 .cap-desc { font-size: 11.5px; color: var(--muted); margin: 5px 0; line-height: 1.55; word-break: break-word; }
+.cap-desc.err { color: var(--red); }
 .cap-errors { border: 1px solid rgba(227,179,65,.35); background: var(--amber-soft); color: var(--amber); border-radius: 7px; padding: 7px 10px; font-size: 11px; margin-bottom: 12px; word-break: break-word; }
 .cap-foot { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-soft); font-size: 11px; color: var(--dim); line-height: 1.7; }
 .cap-foot code { font: 10.5px var(--mono); color: var(--accent-contrast); }

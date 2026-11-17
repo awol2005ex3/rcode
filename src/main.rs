@@ -56,6 +56,10 @@ async fn async_main() -> Result<()> {
         )
         .init();
 
+    // Operators need to know whether shell commands are confined before they
+    // blame a tool for failing; the same line explains MCP/network surprises.
+    tracing::info!("{}", sandbox::status_line());
+
     let raw_workspace = std::env::var("RCODE_WORKSPACE")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
@@ -98,7 +102,10 @@ async fn async_main() -> Result<()> {
     }
 
     let auth_cfg = global.auth_config()?;
-    let addr = std::env::var("RCODE_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".into());
+    // Bind address resolution precedence:
+    //   1. CLI --host / --port    >   2. env RCODE_HOST / RCODE_PORT    >   3. legacy env RCODE_ADDR    >   4. built-in default (0.0.0.0:7878)
+    let (cli_host, cli_port) = parse_bind_args();
+    let addr = resolve_addr(cli_host, cli_port);
     // Frontend plugins are discovered once at startup. Adding / editing a
     // plugin requires a restart (the browser fetches assets from this snapshot).
     let plugins = Arc::new(plugins::discover());
@@ -129,4 +136,60 @@ async fn async_main() -> Result<()> {
     }
     axum::serve(listener, api::router(state)).await?;
     Ok(())
+}
+
+/// Minimal `--host` / `--port` CLI parser. clap 不是必须的依赖，手写一小段
+/// 循环保持依赖面扁平，未知标志忽略（便于未来扩展）。
+fn parse_bind_args() -> (Option<String>, Option<u16>) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut host = None;
+    let mut port = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => {
+                host = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => match args[i + 1].parse::<u16>() {
+                Ok(p) if p > 0 => port = Some(p),
+                Ok(_) => {
+                    eprintln!("rcode: --port 必须是 1-65535 的整数（0 无效）");
+                    std::process::exit(2);
+                }
+                Err(_) => {
+                    eprintln!(
+                        "rcode: --port 需要一个 1-65535 的整数，收到 {:?}",
+                        args[i + 1]
+                    );
+                    std::process::exit(2);
+                }
+            },
+            _ => i += 1,
+        }
+    }
+    (host, port)
+}
+
+/// 解析绑定地址。优先级：CLI > 环境变量 > 旧环境变量 `RCODE_ADDR` > 内建默认。
+fn resolve_addr(cli_host: Option<String>, cli_port: Option<u16>) -> String {
+    let env_host =
+        std::env::var("RCODE_HOST").ok().filter(|s| !s.is_empty());
+    let env_port = std::env::var("RCODE_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0);
+    let env_addr =
+        std::env::var("RCODE_ADDR").ok().filter(|s| !s.is_empty());
+
+    if let Some(addr) = env_addr {
+        // 旧版完整的 host:port 字符串，直接覆盖。
+        return addr;
+    }
+
+    let host = cli_host
+        .or(env_host)
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+    let port = cli_port.or(env_port).unwrap_or(7878);
+    format!("{host}:{port}")
 }

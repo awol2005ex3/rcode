@@ -44,6 +44,12 @@ const S = {
   treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),
   uploadDir: '', // target directory (workspace-relative, '' = root) for uploads / new folder
   mcpExpanded: new Set(), mcpTools: new Map(),
+  // What the current session's cached Agent actually connected, taken from its
+  // last `agents_loaded` event (status/tools/error per server). The capabilities
+  // pane shows this instead of guessing: the Agent and its MCP connections are
+  // cached per session, so this is the only authoritative signal. Reset on
+  // session switch (see sessions.js selectSession).
+  buildServers: new Map(), buildErrors: [], buildAt: 0,
   // Images staged for the next prompt (multimodal input). Each entry:
   // { dataUrl, mime, data } where data is raw base64 (no data: prefix).
   // Cleared after a successful send.

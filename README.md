@@ -5,6 +5,10 @@
 思路上对齐 DeepSeek Harness（dsh）的「可回放会话事件流 + Web 面板」，但**用 rpi 的 library-first 运行时直接组装内核，没有实现插件体系**。浏览器里可以看到 Agent 的每一步：消息、工具调用、审批、文件变更，刷新页面后从事件日志完整重建。
 
 ---
+![截图1](docs/截图1.png)
+![截图2](docs/截图2.png)
+![截图3](docs/截图3.png)
+---
 
 ## 功能
 
@@ -44,7 +48,7 @@ cargo run
 # 或：cargo build --release && ./target/release/rcode
 ```
 
-打开 **http://127.0.0.1:7878**，默认 `faux` 离线演示模式，不需要任何 API Key。点左侧「＋」新建会话，输入任意一句话即可看到完整流程。
+打开 **http://localhost:7878**，默认 `faux` 离线演示模式，不需要任何 API Key。点左侧「＋」新建会话，输入任意一句话即可看到完整流程。
 
 > 本机备注：全局 `~/.cargo/config.toml` 把 `target-dir` 指向 `D:/cargo-target`，所以产物实际是 `D:/cargo-target/debug/rcode.exe`，不在项目 `target/` 下。改过 `web/` 下任一文件后，必须重新 `cargo build` 并重启服务才会生效（静态资源是编译进二进制的）。服务端对所有响应（含 REST 与 SSE）返回 `Cache-Control: no-store`，并给所有 Web 资源 URL 加上按文件内容生成的版本参数（`asset_version()` 的 FNV hash，新增 JS 文件必须同步纳入），避免浏览器复用旧版页面；从更早版本升级时请 `Ctrl+F5` 强刷一次。
 
@@ -73,7 +77,8 @@ cargo run
 
 | 变量 | 作用 |
 | --- | --- |
-| `RCODE_ADDR` | 监听地址，默认 `127.0.0.1:7878` |
+| `RCODE_HOST` / `RCODE_PORT` | 监听主机/端口（优先级高于 `RCODE_ADDR`），默认 `0.0.0.0:7878` |
+| `RCODE_ADDR` | 兼容旧版：完整的 `host:port` 字符串，默认 `0.0.0.0:7878` |
 | `RCODE_WORKSPACE` | 首次建库时的默认工作区路径，默认进程当前目录 |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` | 首次建库时额外播种一个 `openai` 模型；之后配置以 SQLite 为准 |
 | `RUST_LOG` | tracing 过滤，默认 `rcode=info,axum=warn` |
@@ -212,13 +217,13 @@ description: >
 | 字段 | 说明 |
 | --- | --- |
 | `command` / `args` / `env` | stdio server：以工作区为 cwd 启动子进程，stdin/stdout 走换行分隔的 JSON-RPC；Windows 上对 `npx` 等 `.cmd` shim 自动改走 `cmd.exe /C` |
-| `url` / `headers` | Streamable HTTP：POST JSON-RPC，`Accept: application/json, text/event-stream`，自动回传 `Mcp-Session-Id` |
+| `url` / `headers` | Streamable HTTP：POST JSON-RPC，`Accept: application/json, text/event-stream`，自动回传 `Mcp-Session-Id`；server 忘记该会话（404/410，通常是它重启过）时自动重新 `initialize` 并重试一次，不需要手动重载 |
 | `disabled` | `true` 跳过连接 |
 | `type: "sse"` | **不支持**（旧版双通道 SSE），记入错误并跳过 |
 
 连接发生在**会话首次提问（或重载后的下一次提问）**：`initialize` → `notifications/initialized` → `tools/list`，各 server 并行、单独超时；某个 server 挂掉只记错误，不阻断 Agent 构建。每个 MCP tool 变成一个名为 `mcp_<server>_<tool>` 的 Agent 工具（只留 `[A-Za-z0-9_-]`、≤64 字符、去重），`tools/call` 的 `content` 转成文本返回；`isError` 也以文本返回而不是抛错，避免触发错误重试风暴。MCP 工具**一律经过审批门**（除非开启自动批准），因为可能操作外部系统。
 
-MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate()` / 会话删除 / 服务退出时结束。`GET /api/agents` 只做静态发现（不启动任何进程），右侧「能力」面板展示内置工具清单、来源、技能清单、server 状态与错误；点击某个 MCP server 行可**按需连接**列出其工具（`POST /api/agents/mcp-tools`，用完即断开）。改动 `.agents` 后点「重新加载」清除所有 Agent 缓存，下一次提问重新扫描，无需重启服务。`env` / `headers` 中的密钥不回显到浏览器或事件流。
+MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate()` / 会话删除 / 服务退出时结束。`GET /api/agents` 只做静态发现（不启动任何进程），右侧「能力」面板展示内置工具清单、来源、技能清单、server 状态与错误；卡片上的状态来自**当前会话上一次 Agent 构建**（`agents_loaded` 事件里的 `mcp_servers`），没有构建记录时显示「尚未连接」，展开卡片则**按需连接**列出工具（`POST /api/agents/mcp-tools`，用完即断开），两路结果分开显示、不互相顶替。改动 `.agents` 后点「重新加载」清除所有 Agent 缓存，下一次提问重新扫描，无需重启服务。`env` / `headers` 中的密钥不回显到浏览器或事件流。
 
 > MCP server 以宿主用户权限运行、没有沙箱，只连接可信来源。stdio 首轮握手最多等 `max(connect_timeout_secs, 60)` 秒，`tools/call` 单次 120 秒。每个会话各自建立连接。
 
@@ -317,7 +322,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 ## 已知边界
 
 - 只接了 OpenAI 兼容协议，未接 Anthropic 原生协议。
-- 单进程、会话状态在内存中，无鉴权、无多用户隔离，默认只监听 loopback。
+- 单进程、会话状态在内存中，无鉴权、无多用户隔离，默认监听 `0.0.0.0:7878`（可通过 `--host`/`--port` 或 `RCODE_HOST`/`RCODE_PORT`/`RCODE_ADDR` 调整）。
 - 工具以宿主用户权限执行，无沙箱；Web 文件 API 做了路径穿越防护，但 Agent 工具本身使用 rpi-tools 自己的 `cwd`。
 - `faux` 是确定性脚本，不是模型推理。
 - 重试只在「首个模型事件之前」生效；流式中途失败不会重试（避免重复输出）。间隔是固定值，不读取服务端的 `Retry-After`。

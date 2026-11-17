@@ -425,7 +425,8 @@ impl AgentTool for BashTool {
             .kill_on_drop(true);
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
+            // tokio's Command has an inherent `process_group`, so no CommandExt
+            // import is needed here.
             cmd.process_group(0);
         }
 

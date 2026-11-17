@@ -259,6 +259,11 @@ function applyEvent(event) {
       const skills = (p.skills || []).length;
       const mcpTools = (p.mcp_tools || []).length;
       const problems = (p.errors || []).length;
+      // Keep the real per-server build report: the capabilities pane renders it
+      // as connection status, which is the only place it is visible at all.
+      S.buildServers = new Map((p.mcp_servers || []).map((s) => [s.name, s]));
+      S.buildErrors = p.errors || [];
+      S.buildAt = event.ts || 0;
       let note = `已加载 ${skills} 个技能、${mcpTools} 个 MCP 工具`;
       if (p.agents_md_bytes > 0) {
         const kb = (p.agents_md_bytes / 1024).toFixed(1);
