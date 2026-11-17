@@ -194,7 +194,11 @@ function applyEvent(event) {
       break;
     case 'tool_update': {
       const item = S.toolIndex.get(p.id);
-      if (item) { item.text = resultText(p.partial); updateToolCard(item); }
+      if (item) {
+        item.result = p.partial;
+        item.text = resultText(p.partial);
+        updateToolCard(item);
+      }
       break;
     }
     case 'tool_end': {
@@ -202,6 +206,7 @@ function applyEvent(event) {
       if (!item) item = startTool({ id: p.id, name: p.name, args: {} });
       item.state = p.is_error ? 'err' : 'ok';
       item.duration = p.duration_ms || 0;
+      item.result = p.result;
       item.text = resultText(p.result);
       updateToolCard(item);
       renderTimeline();
@@ -302,6 +307,14 @@ function updateToolCard(item) {
   const stateCls = { run: 'run', ok: 'ok', err: 'err', wait: 'wait' }[item.state] || 'run';
   const args = JSON.stringify(item.args, null, 2);
   item.el.className = `tool-card ${cls}${open ? ' open' : ''}`;
+  // Frontend plugins may replace the "output" section with custom HTML.
+  // Fall back to the escaped <pre> when no plugin claims this tool or when
+  // rendering throws (renderToolOutput is null-safe).
+  item._pluginEntry = null;
+  const pluginHtml = typeof renderToolOutput === 'function' ? renderToolOutput(item) : null;
+  const outputHtml = pluginHtml !== null
+    ? pluginHtml
+    : `<pre>${esc(item.text || '（暂无输出）')}</pre>`;
   item.el.innerHTML = `
     <div class="tool-head">
       <span class="tool-glyph">${glyph(item.name)}</span>
@@ -314,9 +327,11 @@ function updateToolCard(item) {
       <div class="tool-label">参数</div>
       <pre>${esc(args)}</pre>
       <div class="tool-label">输出</div>
-      <pre>${esc(item.text || '（暂无输出）')}</pre>
+      ${outputHtml}
     </div>`;
-  item.el.querySelector('.tool-head').onclick = () => item.el.classList.toggle('open');
+  const head = item.el.querySelector('.tool-head');
+  if (head) head.onclick = () => item.el.classList.toggle('open');
+  if (typeof mountToolOutput === 'function') mountToolOutput(item);
 }
 
 // ── approvals ──────────────────────────────────────────────────────────────

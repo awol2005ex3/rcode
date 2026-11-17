@@ -243,6 +243,10 @@ async function init() {
   // password form — see login.js.
   await loadAuth();
   if (!authGate()) return;
+  // Load frontend plugins early so their renderers are registered before the
+  // SSE replay builds any tool cards. Any failure is isolated so the app still
+  // boots with default tool-card rendering.
+  try { await loadPlugins(); } catch (err) { console.warn('插件初始化失败：', err); }
   try {
     await loadConfig();
     await loadSessions();

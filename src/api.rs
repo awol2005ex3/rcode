@@ -62,6 +62,9 @@ pub struct AppState {
     pub auth: RwLock<AuthConfig>,
     pub auth_runtime: std::sync::Mutex<AuthRuntime>,
     pub addr: String,
+    /// Frontend-only plugin snapshot (manifest + JS/CSS assets), discovered at
+    /// startup from ~/.rcode/plugins and any --plugins-dir roots.
+    pub plugins: Arc<crate::plugins::Discovered>,
 }
 
 impl AppState {
@@ -210,6 +213,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/sessions.js", get(sessions_js))
         .route("/settings.js", get(settings_js))
         .route("/layout.js", get(layout_js))
+        .route("/plugins.js", get(plugins_js))
         .route("/style.css", get(app_css))
         .route("/vendor/mermaid.min.js", get(mermaid_js))
         .route("/api/config", get(get_config).put(put_config))
@@ -217,6 +221,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/roles/reset", axum::routing::post(reset_roles))
         .route("/api/agents", get(get_agents).post(reload_agents))
         .route("/api/agents/mcp-tools", axum::routing::post(list_mcp_tools))
+        .route("/api/plugins", get(get_plugins))
+        .route("/api/plugins/asset", get(get_plugin_asset))
         .route(
             "/api/workspaces/{id}/activate",
             axum::routing::post(activate_workspace),
@@ -669,7 +675,7 @@ fn redirect_with(location: &str, cookies: Vec<String>) -> Response {
 fn asset_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-    let assets: [&[u8]; 11] = [
+    let assets: [&[u8]; 12] = [
         include_str!("../web/index.html").as_bytes(),
         include_str!("../web/app.js").as_bytes(),
         include_str!("../web/core.js").as_bytes(),
@@ -680,6 +686,7 @@ fn asset_version() -> &'static str {
         include_str!("../web/sessions.js").as_bytes(),
         include_str!("../web/settings.js").as_bytes(),
         include_str!("../web/layout.js").as_bytes(),
+        include_str!("../web/plugins.js").as_bytes(),
         include_str!("../web/style.css").as_bytes(),
     ];
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -739,6 +746,10 @@ async fn settings_js() -> Response {
 
 async fn layout_js() -> Response {
     js_response(include_str!("../web/layout.js"))
+}
+
+async fn plugins_js() -> Response {
+    js_response(include_str!("../web/plugins.js"))
 }
 
 async fn app_css() -> Response {
@@ -1063,6 +1074,47 @@ async fn reset_roles(
 /// Read-only discovery report. Deliberately does NOT connect to MCP servers:
 /// the panel must stay fast and must never spawn user-configured processes
 /// just because someone opened a tab.
+// ---------------------------------------------------------------------------
+// frontend plugins (data-only JS/CSS bundles, no native code)
+// ---------------------------------------------------------------------------
+
+/// Manifest of every discovered plugin plus the roots that were scanned. The
+/// browser uses this to inject each plugin's CSS/JS and to know which tool
+/// names each `tool-call-render` plugin wants to render.
+async fn get_plugins(State(state): State<SharedState>) -> Json<Value> {
+    Json(state.plugins.view())
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginAssetQuery {
+    name: String,
+    path: String,
+}
+
+/// Serve one JS/CSS file declared by a plugin. The path is matched against the
+/// manifest's pre-validated asset list, so `..` / absolute paths can never be
+/// requested here. `no-store` (applied router-wide) plus the `v=` hash keep it
+/// fresh after a plugin edit + restart.
+async fn get_plugin_asset(
+    State(state): State<SharedState>,
+    Query(query): Query<PluginAssetQuery>,
+) -> Result<Response, ApiError> {
+    let plugin = state
+        .plugins
+        .find(&query.name)
+        .ok_or_else(|| ApiError::bad(anyhow!("未知插件 {}", query.name)))?;
+    let (bytes, content_type) = crate::plugins::asset_bytes(
+        plugin,
+        &query.path,
+        crate::plugins::max_asset_bytes(),
+    )?;
+    Ok((
+        [(CONTENT_TYPE, HeaderValue::from_static(content_type))],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn get_agents(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::capabilities::report(&workspace)))

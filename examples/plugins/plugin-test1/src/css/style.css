@@ -1,0 +1,39 @@
+/* plugin-test1 — styles scoped with a pt1- prefix to avoid clashing with rcode. */
+.pt1-term {
+  margin: 0 0 9px;
+  border: 1px solid #263544;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #0c1118;
+}
+.pt1-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px;
+  background: #131c27;
+  border-bottom: 1px solid #263544;
+  font: 10px/1.4 var(--mono, monospace);
+  color: #8fa3b8;
+}
+.pt1-dots { display: inline-flex; gap: 4px; }
+.pt1-dots i {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #e36b6b; display: inline-block;
+}
+.pt1-dots i:nth-child(2) { background: #e3b34a; }
+.pt1-dots i:nth-child(3) { background: #5fbf7f; }
+.pt1-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt1-exit { font-weight: 600; }
+.pt1-exit.ok { color: #5fbf7f; }
+.pt1-exit.err { color: #e36b6b; }
+.pt1-body {
+  margin: 0;
+  padding: 9px 10px;
+  max-height: 260px;
+  overflow: auto;
+  font: 11px/1.6 var(--mono, monospace);
+  color: #b9c7d6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

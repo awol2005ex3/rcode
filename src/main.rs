@@ -2,7 +2,9 @@
 //!
 //! Configuration lives in `~/.rcode/config.sqlite` (models / workspaces /
 //! misc config); each workspace owns `<workspace>/.rcode/workspace.sqlite`
-//! (session / events / messages). No plugin system is involved.
+//! (session / events / messages). The only plugin system is a frontend-only
+//! one: JS/CSS bundles under `<user dir>/.rcode/plugins/<name>/plugin.yaml`
+//! that re-render tool-call output in the browser; no native code is loaded.
 
 mod api;
 mod auth;
@@ -13,6 +15,7 @@ mod export;
 mod faux;
 mod git;
 mod mcp;
+mod plugins;
 mod protocol;
 mod sandbox;
 mod session;
@@ -96,6 +99,9 @@ async fn async_main() -> Result<()> {
 
     let auth_cfg = global.auth_config()?;
     let addr = std::env::var("RCODE_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".into());
+    // Frontend plugins are discovered once at startup. Adding / editing a
+    // plugin requires a restart (the browser fetches assets from this snapshot).
+    let plugins = Arc::new(plugins::discover());
     let state = Arc::new(AppState {
         global: global.clone(),
         workspaces: RwLock::new(workspace_dbs),
@@ -106,6 +112,7 @@ async fn async_main() -> Result<()> {
         auth: RwLock::new(auth_cfg),
         auth_runtime: std::sync::Mutex::new(crate::auth::AuthRuntime::default()),
         addr: addr.clone(),
+        plugins,
     });
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -116,6 +123,10 @@ async fn async_main() -> Result<()> {
         global.workspaces()?.len(),
         global.models()?.len()
     );
+    println!("plugins    ->  {} discovered", state.plugins.plugins.len());
+    for err in &state.plugins.errors {
+        tracing::warn!("plugin: {err}");
+    }
     axum::serve(listener, api::router(state)).await?;
     Ok(())
 }

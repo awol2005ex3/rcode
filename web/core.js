@@ -50,6 +50,8 @@ const S = {
   pendingImages: [],
   // Git panel read-only state (dsh-git status/diff/log port).
   gitStatus: null, gitLog: [],
+  // Frontend plugins are loaded at boot; renderers register on RcodePlugins.
+  plugins: [],
 };
 
 // ── helpers ────────────────────────────────────────────────────────────────

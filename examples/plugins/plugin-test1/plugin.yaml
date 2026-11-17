@@ -1,0 +1,14 @@
+name: plugin-test1        # 插件名，全局唯一
+type: tool-call-render    # 目前仅支持这一种：重新渲染 tool call 的返回内容
+
+# 指定该插件渲染哪些工具的输出。省略或写 ["*"] 表示渲染所有工具。
+# 工具名取 tool call 的 name，例如 bash / powershell / cmd / read_file …。
+tools:
+  - bash
+  - powershell
+  - cmd
+
+# 相对本目录的代码路径（一般就是 JS 和 CSS）。也接受 `- path` 写法。
+src:
+  -- src/js/plugin.js
+  -- src/css/style.css

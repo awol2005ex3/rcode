@@ -13,7 +13,7 @@
 
 ## 2. 产品边界
 
-- 目标：用 rpi 库替代 dsh 的插件内核，做 Web 形态编码 Agent。**明确不做插件体系**，不要引入插件注册、扩展点、动态加载。
+- 目标：用 rpi 库替代 dsh 的插件内核，做 Web 形态编码 Agent。支持**前端插件**（数据驱动的 JS/CSS 包，重新渲染 tool call 输出），但**没有原生插件体系**：不引入插件注册扩展点、动态加载库、在服务端执行插件代码。见 `src/plugins.rs` / `web/plugins.js`。
 - 已交付的四大能力（会话回放、工具时间线、文件树与 diff、审批与取消）是验收基线，改动不得让其中任何一个失效。
 - Agent 内核只用 `rpi-ai` / `rpi-agent` / `rpi-tools` 三个核心 crate：
   - 不要引入 `rpi-harness`（会话树/JSONL 面向 CLI，Web 场景过重）；
@@ -44,7 +44,7 @@
 
 `AppState` 持有：`global: Arc<GlobalDb>`、`workspaces: RwLock<HashMap<workspace_id, Arc<WorkspaceDb>>>`、
 `config: SharedConfig`（由 DB 解析出的**内存投影**）、`sessions`（所有工作区的会话，扁平 map）、
-`uploads: Mutex<HashMap<upload_id, UploadSession>>`（分片上传进行中会话，临时文件在 `<工作区>/.rcode/uploads/`，重启即丢，每次 init 清扫 24h 前残留）。
+`uploads: Mutex<HashMap<upload_id, UploadSession>>`（分片上传进行中会话，临时文件在 `<工作区>/.rcode/uploads/`，重启即丢，每次 init 清扫 24h 前残留）、`plugins: Arc<plugins::Discovered>`（启动时的前端插件快照，只读）。
 
 | 文件 | 唯一职责 | 不要往里塞 |
 | --- | --- | --- |
@@ -61,6 +61,7 @@
 | `skills.rs` | `.agents/skills` 发现、frontmatter 解析、`load_skill` 工具 | MCP、网络 |
 | `mcp.rs` | `.agents/mcp.json` 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配 | 会话状态、UI |
 | `capabilities.rs` | 装配提示词片段 + 额外工具、静态发现报告、事件 payload | IO 细节 |
+| `plugins.rs` | 前端插件发现：`plugin.yaml` 解析（name/type/tools/src）、路径校验、manifest 视图、资源读取 | 会话状态、原生代码加载 |
 | `faux.rs` | 离线演示脚本 | 真实 provider 逻辑 |
 
 ## 4. 不可破坏的不变量
@@ -216,5 +217,5 @@
 - [ ] 每个 Session 仍用自己的 `workspace_path` 构建 Agent，未被全局 active workspace 覆盖。
 - [ ] 平台命令工具策略未被破坏，POSIX 无 bash 的容器仍可降级。
 - [ ] `README.md` 的 API/事件/配置表与本文件的不变量描述同步更新。
-- [ ] 没有引入插件体系、`rpi-harness`、`rpi-runtime`、前端构建工具或无关依赖。
+- [ ] 没有引入原生插件体系（动态加载 / 扩展点 / 服务端执行插件代码）、`rpi-harness`、`rpi-runtime`、前端构建工具或无关依赖；前端插件仅走 `plugins.rs` 发现 + `plugins.js` 注册的 JS/CSS 包。
 - [ ] **没有运行端到端/回归测试**；如重启过服务，告知用户需要新建会话再测。
