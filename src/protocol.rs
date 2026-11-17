@@ -65,6 +65,9 @@ pub struct AppConfig {
     /// Seconds allowed from sending a request to the first model event.
     /// Exceeding it aborts the run and surfaces an `error` wire event.
     pub connect_timeout_secs: u64,
+    /// HTTP proxy for OpenAI-compatible endpoints, e.g. `http://proxy:8080`.
+    /// Empty means "use the environment default (no explicit proxy)".
+    pub proxy_url: String,
     /// Maximum silence (seconds) between streamed model events.
     pub stream_idle_timeout_secs: u64,
     /// Extra attempts after an overload-style failure (429 / 408 / 409 / 5xx).
@@ -81,6 +84,9 @@ pub struct AppConfig {
     /// Whether the active model accepts image inputs; when false attached images
     /// are dropped with a warning before the model is called.
     pub supports_vision: bool,
+    /// HTTPS proxy for OpenAI-compatible endpoints, e.g. `https://proxy:8443`.
+    /// Empty means fall back to `proxy_url` (or environment default).
+    pub https_proxy: String,
 }
 
 impl Default for AppConfig {
@@ -94,6 +100,7 @@ impl Default for AppConfig {
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             auto_approve: false,
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            proxy_url: String::new(),
             stream_idle_timeout_secs: DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
             retry_max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
             retry_interval_secs: DEFAULT_RETRY_INTERVAL_SECS,
@@ -101,6 +108,7 @@ impl Default for AppConfig {
             compaction_threshold_ratio: DEFAULT_COMPACTION_THRESHOLD_RATIO,
             compaction_retain_ratio: DEFAULT_COMPACTION_RETAIN_RATIO,
             supports_vision: false,
+            https_proxy: String::new(),
         }
     }
 }
@@ -435,6 +443,8 @@ pub struct ConfigPatch {
     pub active_model_id: Option<String>,
     pub auto_approve: Option<bool>,
     pub connect_timeout_secs: Option<u64>,
+    pub proxy_url: Option<String>,
+    pub https_proxy: Option<String>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub retry_max_attempts: Option<u32>,
     pub retry_interval_secs: Option<u64>,
@@ -623,6 +633,11 @@ pub struct SettingsView {
     pub system_prompt: String,
     pub auto_approve: bool,
     pub connect_timeout_secs: u64,
+    /// HTTP proxy for OpenAI-compatible endpoints, e.g. `http://proxy:8080`.
+    /// Empty means "use the environment default".
+    pub proxy_url: String,
+    /// HTTPS proxy, e.g. `https://proxy:8443`; empty falls back to `proxy_url`.
+    pub https_proxy: String,
     pub stream_idle_timeout_secs: u64,
     pub retry_max_attempts: u32,
     pub retry_interval_secs: u64,
@@ -653,6 +668,10 @@ pub struct SettingsPatch {
     pub system_prompt: Option<String>,
     pub auto_approve: Option<bool>,
     pub connect_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub https_proxy: Option<String>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub retry_max_attempts: Option<u32>,
     pub retry_interval_secs: Option<u64>,

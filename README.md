@@ -63,7 +63,7 @@ cargo run
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject` |
 | 同上 | `session_owner` | 会话归属：`session_id` → `owner`（用户名），用于「只看自己的会话」；会话删除时可能残留孤儿行，不生效 |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
@@ -107,6 +107,8 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 | `stream_idle_timeout_secs` | 90 | 1–1800 | 流式过程中两个事件之间的最大静默，防止网关接受连接后一直不吐数据 |
 | `retry_max_attempts` | 3 | 0–20 | 过载类错误的**额外尝试次数**；`0` 表示完全不重试 |
 | `retry_interval_secs` | 5 | 1–600 | 两次尝试之间的**固定**等待秒数 |
+| `proxy_url` | 空 | URL | HTTP 代理（访问 OpenAI 兼容接口用），同时覆盖 http 与 https 流量；空则沿用系统/环境默认 |
+| `https_proxy` | 空 | URL | HTTPS 代理，仅覆盖 https 流量；空则沿用 `proxy_url` |
 
 失败按类型分流，规则在 `session.rs::classify_model_error`：
 

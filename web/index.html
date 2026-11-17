@@ -267,6 +267,16 @@
                 <input id="cfg-retry-interval" type="number" min="1" max="600" step="1" />
               </label>
             </div>
+            <div class="field-row">
+              <label class="field">
+                <span>HTTP 代理<em>访问 OpenAI 兼容接口用，如 http://proxy:8080；留空则用系统/环境默认</em></span>
+                <input id="cfg-proxy-url" type="text" autocomplete="off" placeholder="http://127.0.0.1:7890" />
+              </label>
+              <label class="field">
+                <span>HTTPS 代理<em>可选，仅覆盖 https 流量；留空则沿用 HTTP 代理</em></span>
+                <input id="cfg-https-proxy" type="text" autocomplete="off" placeholder="https://127.0.0.1:7890" />
+              </label>
+            </div>
             <label class="switch-row">
               <input id="cfg-compaction" type="checkbox" />
               <span><strong>上下文自动压缩</strong><em>历史超过模型窗口比例时，先把早期对话摘要成一条检查点再继续，保留最近一段原文</em></span>

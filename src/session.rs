@@ -558,9 +558,28 @@ pub(crate) fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider
     // so it cannot be shortened without truncating long replies.
     // `connect_timeout` bounds the TCP/TLS handshake instead; the
     // session watchdog bounds the wait for the first model event.
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs))
-        .build()?;
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs));
+    // Route through a user-configured HTTP(S) proxy. `proxy_url` covers both
+    // http and https targets; `https_proxy` overrides the HTTPS leg only.
+    // reqwest's `no_proxy`/env handling stays default when both are empty.
+    let http_proxy = cfg
+        .proxy_url
+        .trim()
+        .to_string();
+    let https_proxy = if cfg.https_proxy.trim().is_empty() {
+        http_proxy.clone()
+    } else {
+        cfg.https_proxy.trim().to_string()
+    };
+    if !https_proxy.is_empty() {
+        let proxy = reqwest::Proxy::all(&https_proxy)?;
+        builder = builder.proxy(proxy);
+    } else if !http_proxy.is_empty() {
+        builder = builder.proxy(reqwest::Proxy::http(&http_proxy)?);
+        builder = builder.proxy(reqwest::Proxy::https(&http_proxy)?);
+    }
+    let client = builder.build()?;
     let provider = OpenAiCompletionsProvider::with_models(
         "openai-compatible",
         if cfg.api_key.is_empty() {

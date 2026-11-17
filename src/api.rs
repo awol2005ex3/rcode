@@ -856,6 +856,12 @@ async fn put_config(
             &clamp_timeout_secs(secs, DEFAULT_CONNECT_TIMEOUT_SECS).to_string(),
         )?;
     }
+    if let Some(url) = patch.proxy_url {
+        state.global.set_config("proxy_url", url.trim())?;
+    }
+    if let Some(url) = patch.https_proxy {
+        state.global.set_config("https_proxy", url.trim())?;
+    }
     if let Some(secs) = patch.stream_idle_timeout_secs {
         state.global.set_config(
             "stream_idle_timeout_secs",
@@ -975,6 +981,12 @@ async fn put_settings(
             "retry_interval_secs".to_string(),
             clamp_retry_interval_secs(secs).to_string(),
         );
+    }
+    if let Some(url) = patch.proxy_url {
+        kv.insert("proxy_url".to_string(), url.trim().to_string());
+    }
+    if let Some(url) = patch.https_proxy {
+        kv.insert("https_proxy".to_string(), url.trim().to_string());
     }
     if let Some(value) = patch.compaction_enabled {
         kv.insert("compaction_enabled".to_string(), value.to_string());

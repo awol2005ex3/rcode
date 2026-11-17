@@ -342,6 +342,14 @@ impl GlobalDb {
             params![DEFAULT_RETRY_INTERVAL_SECS.to_string()],
         )?;
         conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('proxy_url','')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('https_proxy','')",
+            [],
+        )?;
+        conn.execute(
             "INSERT OR IGNORE INTO config (key,value) VALUES ('compaction_enabled','true')",
             [],
         )?;
@@ -695,6 +703,8 @@ impl GlobalDb {
         );
         out.retry_max_attempts = retry_attempts_from_kv(&kv);
         out.retry_interval_secs = retry_interval_from_kv(&kv);
+        out.proxy_url = kv.get("proxy_url").cloned().unwrap_or_default();
+        out.https_proxy = kv.get("https_proxy").cloned().unwrap_or_default();
         out.compaction_enabled = compaction_enabled_from_kv(&kv);
         out.compaction_threshold_ratio = compaction_ratio_from_kv(
             &kv,
@@ -758,6 +768,8 @@ impl GlobalDb {
             ),
             retry_max_attempts: retry_attempts_from_kv(&kv),
             retry_interval_secs: retry_interval_from_kv(&kv),
+            proxy_url: kv.get("proxy_url").cloned().unwrap_or_default(),
+            https_proxy: kv.get("https_proxy").cloned().unwrap_or_default(),
             compaction_enabled: compaction_enabled_from_kv(&kv),
             compaction_threshold_ratio: compaction_ratio_from_kv(
                 &kv,
