@@ -128,6 +128,28 @@ function renderSettingsList() {
       renderSettingsList();
     };
   });
+  renderUserDefaults(st);
+}
+
+/// Login tab: the model/role forced on CAS users. Rebuilt on every settings
+/// render so newly added or deleted profiles are reflected immediately.
+function renderUserDefaults(st) {
+  const modelSel = $('#user-default-model');
+  if (modelSel) {
+    modelSel.innerHTML = (st.models || []).map((m) => {
+      const label = m.provider === 'faux'
+        ? 'faux · 离线演示'
+        : `${m.provider} · ${m.model_id || m.name || '—'}`;
+      return `<option value="${esc(m.id)}" title="${esc(m.name || '')}">${esc(label)}</option>`;
+    }).join('');
+    modelSel.value = st.user_default_model_id || st.active_model_id || '';
+  }
+  const roleSel = $('#user-default-role');
+  if (roleSel) {
+    roleSel.innerHTML = (st.roles || []).map((r) =>
+      `<option value="${esc(r.id)}" title="${esc(r.description || '')}">${esc(r.name)}</option>`).join('');
+    roleSel.value = st.user_default_role_id || st.active_role_id || '';
+  }
 }
 
 /// Load the auth view into the 登录 tab (admin only). Fields are masked by the
@@ -216,6 +238,8 @@ async function saveSettings() {
     active_model_id: S.settings.active_model_id,
     active_workspace_id: S.settings.active_workspace_id,
     active_role_id: S.settings.active_role_id,
+    user_default_model_id: $('#user-default-model')?.value || S.settings.active_model_id,
+    user_default_role_id: $('#user-default-role')?.value || S.settings.active_role_id,
     auto_approve: $('#cfg-auto').checked,
     connect_timeout_secs: Number($('#cfg-connect-timeout').value) || 30,
     stream_idle_timeout_secs: Number($('#cfg-idle-timeout').value) || 90,

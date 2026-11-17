@@ -57,13 +57,13 @@ cargo run
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject` |
 | 同上 | `session_owner` | 会话归属：`session_id` → `owner`（用户名），用于「只看自己的会话」；会话删除时可能残留孤儿行，不生效 |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
 
-设置面板可新增 / 编辑 / 删除模型、工作区和角色，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**模型**与**角色**都可以在顶栏下拉快速切换：模型下拉列出全部模型配置（显示 `provider · 模型 ID`，悬停可看名称），角色下拉切换当前角色（即系统提示词的预设人格：编码助手 / 架构设计 / 代码审查 / 测试工程师 / 调试排障 / 技术文档）；内置角色可在「恢复内置角色」按钮一键还原（自定义角色保留）。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型、工作区、角色或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
+设置面板可新增 / 编辑 / 删除模型、工作区和角色，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**模型**与**角色**都可以在顶栏下拉快速切换（仅管理员）：模型下拉列出全部模型配置（显示 `provider · 模型 ID`，悬停可看名称），角色下拉切换当前角色（即系统提示词的预设人格：编码助手 / 架构设计 / 代码审查 / 测试工程师 / 调试排障 / 技术文档）；内置角色可在「恢复内置角色」按钮一键还原（自定义角色保留）。**普通用户**的模型/角色由管理员在「设置 → 登录 → 普通用户默认配置」里指定，顶栏下拉对他们只读（不会报「仅管理员可执行此操作」），下一次提问起生效。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型、工作区、角色或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
 
 左侧会话列表按工作区分组展示所有已登记工作区的会话；点某个会话会自动把该工作区设为当前（文件树、新建会话随之切换），分组标题上的「切换」按钮可以只切工作区而不换会话。每个会话的 Agent 始终在**它创建时所属的工作区**里运行，与当前激活的工作区无关。
 
@@ -161,6 +161,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 权限不变量（开启登录后）：
 
 - `/api/settings`、`/api/auth/settings`、`/api/roles/reset`、模型/角色切换、工作区切换等仅 admin 可调用；普通用户界面隐藏「设置」按钮与登录徽标。
+- **普通用户的模型与角色锁定为管理员在「设置 → 登录 → 普通用户默认配置」中选定的项**（`user_default_model_id` / `user_default_role_id`），顶栏两个下拉只读；他们仍能看到全部模型/角色列表，但每次提问都按这套默认值构建 Agent。管理员切换全局 active model/role 不会影响普通用户。
 - **普通用户的工作区锁定在 `<系统临时目录>/<用户名>/workspace`**，忽略全局 active workspace，首次访问自动建目录并注册到工作区表；admin 仍用配置的活动工作区。
 - **会话按 owner 隔离，admin 也不例外**：`session_owner` 表记录每个会话的创建者，列表、重命名、删除、发消息、SSE、导出、diff、统计等全部校验归属；跨用户访问返回 `403`。开启登录前创建的无主会话在开启后对所有人都不可见。
 - 未登录访问受保护 API 返回 `401`，前端自动弹出登录遮罩。
@@ -247,10 +248,10 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | GET | `/api/auth/cas/login?redirect=` | 普通用户登录入口：302 到 CAS `/login?service=<回调>`；已登录则直接回跳 |
 | GET | `/api/auth/cas/callback?ticket=` | CAS 回调：校验 `ticket` 后建立普通用户 Cookie，302 回首页 |
 | POST | `/api/auth/cas/test` | 管理员测试 CAS `/validate` 可达性 |
-| GET | `/api/config` | 当前生效配置（脱敏投影，含 `models` 列表、`active_model_id`、`roles` 列表与 `active_role_id`，供顶栏下拉） |
-| PUT | `/api/config` | 兼容接口，写杂项 KV 与角色/模型切换：`active_role_id` / `active_model_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
+| GET | `/api/config` | 当前身份生效配置（脱敏投影，含 `models` 列表、`active_model_id`、`roles` 列表与 `active_role_id`，供顶栏下拉）；普通用户返回的是管理员配置的默认值 |
+| PUT | `/api/config` | 仅管理员：兼容接口，写杂项 KV 与角色/模型切换：`active_role_id` / `active_model_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
 | GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
-| PUT | `/api/settings` | 整体替换模型、工作区与角色列表 + 杂项配置；同步重建工作区连接与会话内存 |
+| PUT | `/api/settings` | 整体替换模型、工作区与角色列表 + 杂项配置（含 `user_default_model_id` / `user_default_role_id`）；同步重建工作区连接与会话内存 |
 | POST | `/api/roles/reset` | 恢复被删 / 被改的内置角色（自定义角色保留）；重置 active 与镜像提示词 |
 | GET | `/api/agents` | 静态发现：两个 `.agents` 根目录、内置工具清单（名称 / 描述 / 是否需审批）、技能清单、MCP server 配置（脱敏）与解析错误；**不启动** MCP 进程 |
 | POST | `/api/agents` | 使所有会话的缓存 Agent 失效，下一次提问重新扫描 `.agents` 并连接 MCP |

@@ -29,7 +29,11 @@ function renderModelSelect(c) {
       return `<option value="${esc(m.id)}" title="${esc(m.name || '')}" ${m.id === active ? 'selected' : ''}>${esc(label)}</option>`;
     })
     .join('');
-  sel.disabled = !models.length;
+  // Model switching is a global admin action. A CAS user runs on the default
+  // model configured in Settings → 登录, so keep the select visible but read-only.
+  const admin = isAdmin();
+  sel.disabled = !models.length || !admin;
+  sel.title = admin ? '切换模型（下一次提问生效）' : '模型由管理员设置，当前使用你的默认模型';
 }
 
 function renderRoleSelect(c) {
@@ -40,6 +44,10 @@ function renderRoleSelect(c) {
   sel.innerHTML = roles
     .map((r) => `<option value="${esc(r.id)}" title="${esc(r.description || '')}" ${r.id === active ? 'selected' : ''}>${esc(r.name)}</option>`)
     .join('');
+  // Same policy as the model switcher: regular users get the admin-assigned
+  // role prompt and cannot change it from the topbar.
+  sel.disabled = !roles.length || !isAdmin();
+  sel.title = isAdmin() ? '切换角色（系统提示词预设）' : '角色由管理员设置，当前使用你的默认角色';
 }
 
 async function loadSessions() {

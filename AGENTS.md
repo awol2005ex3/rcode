@@ -100,6 +100,7 @@
 33. **CAS 与 admin 是两个独立入口，admin 永不跳 CAS**：普通用户走 `/api/auth/cas/login` → CAS `/login?service=` → `/api/auth/cas/callback` 用 `/validate`（CAS 2.0 明文 `yes\nuser`）校验 → 建立 `role=user,source=cas` 票据；admin 走 `/api/auth/login` 账号密码 → `role=admin,source=local`。前端登录页 `?admin=1` 只显示密码表单、隐藏 CAS 按钮（`login.js::renderLogin`），两者不要合并或互相跳转。CAS 票据缓存 60 秒防重放，`service` 用请求 Host 拼、两端必须一致。
 34. **工作区按用户解析，不要用全局 active workspace 覆盖**：`auth_gate` 把 Principal 注入请求 extensions，`CurrentUser` 读取它。所有文件 / git / 能力 handler 一律用 `state.workspace_for(&user.0).await?`（admin 走配置的活动工作区，普通用户走 `<临时目录>/<用户名>/workspace` 并首次自动建库注册），**不要再调用 `workspace_path()` 处理这些请求**（仅 `AppState::workspace_for` 内部对 admin 分支用它）。`activate_workspace` 等改工作区的接口是 admin-only。
 35. **会话归属隔离，admin 也不例外**：全局 `session_owner` 表记录 owner；`list_sessions` 按 owner 过滤（`enforced=false` 时放行）、`create_session` 在 auth 开启时 `claim_session`、`delete_session` 校验后 `unclaim_session`、`find_session(state,id,user)` 用 `owns_session` 拦截（跨用户访问 `403`）。新增任何按会话 id 操作的接口都必须走 `find_session` 或显式 `owns_session`；开启登录前的无主会话开启后对所有人不可见。`session_ttl_secs` 之外的鉴权配置改动通过 `/api/auth/settings`（单独端点，不属于整份 `PUT /api/settings`）。
+36. **普通用户的模型/角色是管理员指定的默认值**：`user_default_model_id` / `user_default_role_id` 存 `config` 表，由 `PUT /api/settings` 写入并在保存后 `normalize_user_defaults()` 校验回写；`AppState::effective_config_for(user)` 只给「登录开启 + 非 admin」覆盖模型字段与系统提示词，超时/重试/压缩等仍用全局值。每次 `post_prompt` 重新解析并注入 `Session::run_prompt(..., cfg)`（存在 `config_override` 里供 `build_agent()` 读取），**不要**把普通用户默认值写进全局 `SharedConfig`（那会改掉 admin 的 active 选择）。`GET /api/config` 按身份返回对应的 active ids；前端顶栏下拉对普通用户 disabled，两个 onchange 还要判空 `isAdmin()` 兜底。
 
 ### 4.1 SQLite 表结构速查
 
@@ -108,7 +109,7 @@
 | 全局 `~/.rcode/config.sqlite` | `models` | `id, name, provider, model_id, base_url, api_key, enabled, sort_order, created_at` |
 | | `workspaces` | `id, name, path, created_at, last_used_at` |
 | | `roles` | `id, name, prompt, description, builtin, sort_order, created_at` |
-| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `active_role_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` / `compaction_enabled` / `compaction_threshold_ratio` / `compaction_retain_ratio`；登录 `auth_enabled` / `auth_admin_user` / `auth_admin_salt` / `auth_admin_hash` / `auth_secret` / `auth_user_mode` / `auth_session_ttl_secs` / `cas_server_url` / `cas_login_path` / `cas_validate_path` / `cas_logout_path` / `cas_service_path` / `cas_srcsys` / `cas_tls_reject`） |
+| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `active_role_id` / `user_default_model_id` / `user_default_role_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` / `compaction_enabled` / `compaction_threshold_ratio` / `compaction_retain_ratio`；登录 `auth_enabled` / `auth_admin_user` / `auth_admin_salt` / `auth_admin_hash` / `auth_secret` / `auth_user_mode` / `auth_session_ttl_secs` / `cas_server_url` / `cas_login_path` / `cas_validate_path` / `cas_logout_path` / `cas_service_path` / `cas_srcsys` / `cas_tls_reject`） |
 | | `session_owner` | `session_id PRIMARY KEY, owner, created_at`（会话归属，全局库；开启登录后每会话必有 owner） |
 | 工作区 `<path>/.rcode/workspace.sqlite` | `session` | `id, title, created_at, updated_at, provider, model, workspace_id, workspace, status` |
 | | `events` | `session_id, seq, ts, type, payload`，主键 `(session_id, seq)` |
@@ -211,7 +212,7 @@
 - [ ] 取消路径仍然 `abort` + `reject_all` + 抑制尾部事件 + 复位标志；连接超时路径同样能复位 idle 且推送 `error`（见不变量 20）。
 - [ ] 失败分流仍为「网络停 / 过载按配置重试 / 其他原样报错」，`max_retries = 0` 未被改动，重试不在有输出后进行（不变量 21）；watchdog 在重试等待期间会顺延且不清零（不变量 22）。
 - [ ] 会话删除仍是「先中断 → `mark_deleted` → 三表事务删除」；重命名仍 `UPDATE session.title` 且不改 `events`。
-- [ ] 设置保存走 `replace_settings` 单事务，`active_*_id` 已校验回写，工作区连接与内存 Session 已补齐；新字段未泄漏 `api_key`。
+- [ ] 设置保存走 `replace_settings` 单事务，`active_*_id` 与 `user_default_*_id` 已校验回写，工作区连接与内存 Session 已补齐；新字段未泄漏 `api_key`。
 - [ ] 每个 Session 仍用自己的 `workspace_path` 构建 Agent，未被全局 active workspace 覆盖。
 - [ ] 平台命令工具策略未被破坏，POSIX 无 bash 的容器仍可降级。
 - [ ] `README.md` 的 API/事件/配置表与本文件的不变量描述同步更新。

@@ -56,6 +56,10 @@ pub struct Session {
     /// configured retry is never mistaken for a hung endpoint.
     first_event_deadline_ms: Arc<AtomicU64>,
     config: SharedConfig,
+    /// Profile resolved for the identity that submitted the current run.
+    /// Kept here because `build_agent()` reads it after the API handler has
+    /// returned; `None` means "use the global shared config" (legacy).
+    config_override: AsyncMutex<Option<AppConfig>>,
     auto_approve: SharedFlag,
     /// Per-session faux script. `FauxScript` shares its step queue across
     /// clones, so resetting it here also resets the provider's view.
@@ -84,6 +88,7 @@ impl Session {
             cancel_requested: AtomicBool::new(false),
             first_event_deadline_ms: Arc::new(AtomicU64::new(0)),
             config,
+            config_override: AsyncMutex::new(None),
             auto_approve,
             script: FauxScript::new(),
         })
@@ -125,18 +130,35 @@ impl Session {
         self.bus.emit("cancelled", json!({ "text": "用户中断了本次运行" }));
     }
 
-    pub async fn run_prompt(self: &Arc<Self>, text: String, images: Vec<PromptImage>) -> Result<()> {
+    pub async fn run_prompt(
+        self: &Arc<Self>,
+        text: String,
+        images: Vec<PromptImage>,
+        cfg: AppConfig,
+    ) -> Result<()> {
         if self.running.swap(true, Ordering::SeqCst) {
             bail!("该会话正在运行中，请先等待或点击中断");
         }
         self.cancel_requested.store(false, Ordering::SeqCst);
+        *self.config_override.lock().await = Some(cfg);
         let result = self.do_run(text, images).await;
         self.running.store(false, Ordering::SeqCst);
         result
     }
 
+    /// Config for the current run: the identity-specific snapshot when one was
+    /// supplied, otherwise the shared global projection.
+    async fn effective_cfg(&self) -> AppConfig {
+        let guard = self.config_override.lock().await;
+        if let Some(cfg) = guard.as_ref() {
+            return cfg.clone();
+        }
+        drop(guard);
+        self.config.read().await.clone()
+    }
+
     async fn do_run(self: &Arc<Self>, text: String, images: Vec<PromptImage>) -> Result<()> {
-        let cfg = self.config.read().await.clone();
+        let cfg = self.effective_cfg().await;
         self.first_event_deadline_ms.store(0, Ordering::SeqCst);
         if cfg.provider == "faux" {
             self.script.set_responses(demo_steps(&text));
@@ -360,7 +382,7 @@ impl Session {
     }
 
     async fn build_agent(&self) -> Result<Arc<Agent>> {
-        let cfg = self.config.read().await.clone();
+        let cfg = self.effective_cfg().await;
         // Tools always run in the workspace this session belongs to, even when
         // the globally active workspace points somewhere else.
         let workspace = self.workspace_path.clone();

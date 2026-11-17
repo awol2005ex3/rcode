@@ -28,7 +28,7 @@ use crate::auth::{self, AuthConfig, AuthRuntime, AuthView, Principal};
 use crate::context_stats;
 use crate::events::EventBus;
 use crate::protocol::{
-    ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
+    AppConfig, ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery, PathBody, PathQuery,
     PromptRequest, PromptImage, RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView,
@@ -71,6 +71,17 @@ impl AppState {
 
     pub async fn workspace_db(&self, id: &str) -> Option<Arc<WorkspaceDb>> {
         self.workspaces.read().await.get(id).cloned()
+    }
+
+    /// Admin runs on the globally active model/role; a CAS user runs on the
+    /// defaults configured by the admin. Timeouts and other KV settings stay
+    /// global for everyone.
+    pub async fn effective_config_for(&self, user: &Principal) -> anyhow::Result<AppConfig> {
+        let enforced = self.auth.read().await.enabled;
+        if enforced && !user.is_admin() {
+            return self.global.effective_config_for_user();
+        }
+        self.global.effective_config()
     }
 
     /// Workspace root for a given identity. Only regular users are locked to
@@ -768,10 +779,23 @@ async fn refresh_config(state: &SharedState) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn config_view(state: &SharedState) -> Result<ConfigView, ApiError> {
-    let cfg = state.global.effective_config()?;
-    let (active_model_id, _) = state.global.active_ids()?;
-    Ok(ConfigView::from_config(
+async fn config_view(state: &SharedState, user: &Principal) -> Result<ConfigView, ApiError> {
+    let cfg = state.effective_config_for(user).await?;
+    let (admin_model_id, _) = state.global.active_ids()?;
+    let (user_model_id, user_role_id) = state.global.user_default_ids()?;
+    let regular = state.auth.read().await.enabled && !user.is_admin();
+    let (active_model_id, active_role_id) = if regular {
+        (user_model_id, user_role_id)
+    } else {
+        (admin_model_id, state.global.active_role_id()?)
+    };
+    let workspace = if regular {
+        // Never leak the admin's active workspace path to a CAS user.
+        state.workspace_for(user).await?.to_string_lossy().into_owned()
+    } else {
+        cfg.workspace.clone()
+    };
+    let mut view = ConfigView::from_config(
         &cfg,
         &state.addr,
         state
@@ -782,18 +806,24 @@ async fn config_view(state: &SharedState) -> Result<ConfigView, ApiError> {
             .collect(),
         active_model_id,
         state.global.roles()?,
-        state.global.active_role_id()?,
-    ))
+        active_role_id,
+    );
+    view.workspace = workspace;
+    Ok(view)
 }
 
-async fn get_config(State(state): State<SharedState>) -> Result<Json<ConfigView>, ApiError> {
-    Ok(Json(config_view(&state).await?))
+async fn get_config(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+) -> Result<Json<ConfigView>, ApiError> {
+    Ok(Json(config_view(&state, &user.0).await?))
 }
 
 /// Legacy compatibility endpoint: only the misc KV settings are writable
 /// here. Model / workspace profiles are managed via `/api/settings`.
 async fn put_config(
     State(state): State<SharedState>,
+    user: CurrentUser,
     Json(patch): Json<ConfigPatch>,
 ) -> Result<Json<ConfigView>, ApiError> {
     if let Some(id) = patch.active_role_id {
@@ -849,7 +879,7 @@ async fn put_config(
         )?;
     }
     refresh_config(&state).await?;
-    Ok(Json(config_view(&state).await?))
+    Ok(Json(config_view(&state, &user.0).await?))
 }
 
 async fn get_settings(
@@ -867,6 +897,7 @@ async fn put_settings(
 ) -> Result<Json<SettingsView>, ApiError> {
     let (current_model, current_workspace) = state.global.active_ids()?;
     let current_role = state.global.active_role_id()?;
+    let (current_user_model, current_user_role) = state.global.user_default_ids()?;
     // A legacy client edits one prompt; when the role list is present it is
     // authoritative and the single-prompt field is ignored.
     let legacy_prompt = patch.system_prompt.take().filter(|_| patch.roles.is_none());
@@ -891,6 +922,20 @@ async fn put_settings(
             .active_role_id
             .filter(|s| !s.is_empty())
             .unwrap_or(current_role),
+    );
+    kv.insert(
+        "user_default_model_id".to_string(),
+        patch
+            .user_default_model_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_user_model),
+    );
+    kv.insert(
+        "user_default_role_id".to_string(),
+        patch
+            .user_default_role_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_user_role),
     );
     if let Some(value) = patch.auto_approve {
         kv.insert("auto_approve".to_string(), value.to_string());
@@ -946,6 +991,8 @@ async fn put_settings(
         .set_config("active_workspace_id", &workspace_id)?;
     // Same for the active role; also refreshes the `system_prompt` mirror.
     state.global.normalize_active_role()?;
+    // User defaults may point at a model/role removed in this same submit.
+    state.global.normalize_user_defaults()?;
     if let Some(prompt) = legacy_prompt {
         state.global.set_active_role_prompt(&prompt)?;
     }
@@ -999,10 +1046,14 @@ async fn put_settings(
 
 /// Re-add deleted built-in roles and reset edited built-in prompts. Custom
 /// roles survive; the active id and the mirrored prompt are re-normalised.
-async fn reset_roles(State(state): State<SharedState>) -> Result<Json<ConfigView>, ApiError> {
+async fn reset_roles(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+) -> Result<Json<ConfigView>, ApiError> {
     state.global.restore_builtin_roles()?;
+    state.global.normalize_user_defaults()?;
     refresh_config(&state).await?;
-    Ok(Json(config_view(&state).await?))
+    Ok(Json(config_view(&state, &user.0).await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,7 +1211,7 @@ async fn create_session(
         .workspace_db(&ws_id)
         .await
         .ok_or_else(|| ApiError::bad(anyhow!("工作区数据库未就绪：{}", ws.path)))?;
-    let cfg = state.global.effective_config()?;
+    let cfg = state.effective_config_for(&user.0).await?;
     let meta = SessionMeta {
         id: format!("s-{}", Uuid::new_v4().simple()),
         title: req.title.unwrap_or_else(|| "新会话".into()),
@@ -1312,9 +1363,12 @@ async fn post_prompt(
     if session.current_title() == "新会话" {
         session.rename(short_title(&text));
     }
+    // Resolve the profile for THIS identity on every prompt: admin switches
+    // are global, CAS users stay on the defaults configured for them.
+    let cfg = state.effective_config_for(&user.0).await?;
     let runner = session.clone();
     tokio::spawn(async move {
-        if let Err(err) = runner.run_prompt(text, images).await {
+        if let Err(err) = runner.run_prompt(text, images, cfg).await {
             runner
                 .bus
                 .emit("error", json!({ "message": format!("{err:#}") }));

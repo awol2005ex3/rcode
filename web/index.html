@@ -196,6 +196,17 @@
                 <input id="auth-ttl" type="number" min="300" max="2592000" step="300" value="43200" />
               </label>
             </div>
+            <div class="settings-head" style="margin-top:14px;"><div><strong>普通用户默认配置</strong><em>CAS 用户登录后固定使用这里选的模型与角色；顶栏下拉对他们只读，管理员不受影响</em></div></div>
+            <div class="field-row">
+              <label class="field">
+                <span>默认模型<em>普通用户每次提问使用的模型配置</em></span>
+                <select id="user-default-model"></select>
+              </label>
+              <label class="field">
+                <span>默认角色<em>普通用户每次提问使用的系统提示词角色</em></span>
+                <select id="user-default-role"></select>
+              </label>
+            </div>
             <div class="settings-head" style="margin-top:14px;"><div><strong>CAS 服务器</strong><em>CAS 2.0 /validate（明文 yes\\user）；普通用户登录会跳转到下方 /login 地址</em></div></div>
             <div class="field-row">
               <label class="field wide">

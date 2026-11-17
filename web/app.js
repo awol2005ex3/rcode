@@ -115,6 +115,7 @@ function bindUI() {
     }
   };
   $('#model-select').onchange = async (e) => {
+    if (!isAdmin()) return; // CAS users keep the admin-assigned default
     const id = e.target.value;
     try {
       await api('/api/config', { method: 'PUT', body: JSON.stringify({ active_model_id: id }) });
@@ -125,6 +126,7 @@ function bindUI() {
     }
   };
   $('#role-select').onchange = async (e) => {
+    if (!isAdmin()) return; // CAS users keep the admin-assigned default
     const id = e.target.value;
     try {
       await api('/api/config', { method: 'PUT', body: JSON.stringify({ active_role_id: id }) });

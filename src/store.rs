@@ -305,6 +305,18 @@ impl GlobalDb {
                 .unwrap_or_else(|_| DEFAULT_ROLE_ID.to_string());
             upsert_kv(&conn, "active_role_id", &first)?;
         }
+        // Regular users inherit the active profile on first boot; afterwards
+        // only the admin can change these two keys via the settings panel.
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value)
+             SELECT 'user_default_model_id', value FROM config WHERE key='active_model_id'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value)
+             SELECT 'user_default_role_id', value FROM config WHERE key='active_role_id'",
+            [],
+        )?;
         conn.execute(
             "INSERT OR IGNORE INTO config (key,value) VALUES ('system_prompt',?1)",
             params![DEFAULT_SYSTEM_PROMPT],
@@ -567,16 +579,83 @@ impl GlobalDb {
         Ok(())
     }
 
+    /// Validated model/role forced on regular CAS users. Deleted ids fall back
+    /// to the admin's active ids so a settings edit can never leave a user
+    /// with an unresolvable profile.
+    pub fn user_default_ids(&self) -> Result<(String, String)> {
+        let kv = self.config_map()?;
+        let models = self.models()?;
+        let roles = self.roles()?;
+        let (admin_model, _) = self.active_ids()?;
+        let model_id = kv
+            .get("user_default_model_id")
+            .filter(|id| models.iter().any(|m| &m.id == *id))
+            .cloned()
+            .unwrap_or(admin_model);
+        let admin_role = self.active_role_id()?;
+        let role_id = kv
+            .get("user_default_role_id")
+            .filter(|id| roles.iter().any(|r| &r.id == *id))
+            .cloned()
+            .unwrap_or(admin_role);
+        Ok((model_id, role_id))
+    }
+
+    /// Persist validated user defaults (called after a whole-settings replace
+    /// or a built-in role restore).
+    pub fn normalize_user_defaults(&self) -> Result<()> {
+        let (model_id, role_id) = self.user_default_ids()?;
+        self.set_config("user_default_model_id", &model_id)?;
+        self.set_config("user_default_role_id", &role_id)?;
+        Ok(())
+    }
+
+    /// Prompt assigned to regular users, from the `roles` table like the
+    /// admin's prompt — the mirrored KV value is never the source of truth.
+    pub fn effective_prompt_for_user(&self) -> Result<String> {
+        let roles = self.roles()?;
+        let (_, role_id) = self.user_default_ids()?;
+        if roles.is_empty() {
+            let kv = self.config_map()?;
+            return Ok(kv
+                .get("system_prompt")
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.into()));
+        }
+        Ok(roles
+            .iter()
+            .find(|r| r.id == role_id)
+            .map(|r| r.prompt.clone())
+            .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.into()))
+    }
+
     /// Resolve the currently selected model + workspace + misc settings into
     /// the runtime-facing `AppConfig` (kept so `Session` does not depend on DB).
     pub fn effective_config(&self) -> Result<AppConfig> {
+        self.effective_config_resolved(false)
+    }
+
+    /// Same projection, but model and role come from the admin-configured
+    /// defaults for regular users. All other settings (timeouts, retries,
+    /// compaction, approval) stay global.
+    pub fn effective_config_for_user(&self) -> Result<AppConfig> {
+        self.effective_config_resolved(true)
+    }
+
+    fn effective_config_resolved(&self, for_regular_user: bool) -> Result<AppConfig> {
         let mut out = AppConfig::default();
         let kv = self.config_map()?;
         let models = self.models()?;
         let workspaces = self.workspaces()?;
 
-        let active_model = kv.get("active_model_id");
+        let active_model: Option<String> = if for_regular_user {
+            let (model_id, _) = self.user_default_ids()?;
+            Some(model_id)
+        } else {
+            kv.get("active_model_id").cloned()
+        };
         let model = active_model
+            .as_ref()
             .and_then(|id| models.iter().find(|m| &m.id == id))
             .or_else(|| models.first());
         if let Some(m) = model {
@@ -595,7 +674,11 @@ impl GlobalDb {
         }
         // Roles + active id own the prompt; the KV row is only a mirror for
         // legacy clients, so resolve from the role table instead.
-        out.system_prompt = self.effective_prompt()?;
+        out.system_prompt = if for_regular_user {
+            self.effective_prompt_for_user()?
+        } else {
+            self.effective_prompt()?
+        };
         out.auto_approve = kv
             .get("auto_approve")
             .map(|v| v == "true" || v == "1")
@@ -648,6 +731,7 @@ impl GlobalDb {
     pub fn settings_view(&self) -> Result<crate::protocol::SettingsView> {
         let kv = self.config_map()?;
         let (active_model_id, active_workspace_id) = self.active_ids()?;
+        let (user_model_id, user_role_id) = self.user_default_ids()?;
         Ok(crate::protocol::SettingsView {
             models: self.models()?.iter().map(ModelView::from_config).collect(),
             workspaces: self.workspaces()?,
@@ -655,6 +739,8 @@ impl GlobalDb {
             active_model_id,
             active_workspace_id,
             active_role_id: self.active_role_id()?,
+            user_default_model_id: user_model_id,
+            user_default_role_id: user_role_id,
             system_prompt: self.effective_prompt()?,
             auto_approve: kv
                 .get("auto_approve")

@@ -606,6 +606,10 @@ pub struct SettingsView {
     pub active_model_id: String,
     pub active_workspace_id: String,
     pub active_role_id: String,
+    /// Model forced on CAS users (admins keep the active model above).
+    pub user_default_model_id: String,
+    /// Role forced on CAS users (admins keep the active role above).
+    pub user_default_role_id: String,
     pub system_prompt: String,
     pub auto_approve: bool,
     pub connect_timeout_secs: u64,
@@ -630,6 +634,11 @@ pub struct SettingsPatch {
     pub active_model_id: Option<String>,
     pub active_workspace_id: Option<String>,
     pub active_role_id: Option<String>,
+    /// Empty/absent keeps the current value; ids are validated on save.
+    #[serde(default)]
+    pub user_default_model_id: Option<String>,
+    #[serde(default)]
+    pub user_default_role_id: Option<String>,
     /// Ignored when `roles` is present: role rows are then authoritative.
     pub system_prompt: Option<String>,
     pub auto_approve: Option<bool>,
