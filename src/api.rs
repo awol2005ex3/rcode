@@ -28,7 +28,7 @@ use crate::auth::{self, AuthConfig, AuthRuntime, AuthView, Principal};
 use crate::context_stats;
 use crate::events::EventBus;
 use crate::protocol::{
-    AppConfig, ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
+    AnswerRequest, AppConfig, ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery, PathBody, PathQuery,
     PromptRequest, PromptImage, RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView,
@@ -243,6 +243,7 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/sessions/{id}/cancel", axum::routing::post(post_cancel))
         .route("/api/sessions/{id}/approve", axum::routing::post(post_approve))
+        .route("/api/sessions/{id}/answer", axum::routing::post(post_answer))
         .route("/api/sessions/{id}/export", get(export_session))
         .route("/api/sessions/{id}/diffs", get(get_diffs))
         .route("/api/sessions/{id}/context-stats", get(get_context_stats))
@@ -1448,6 +1449,18 @@ async fn post_approve(
 ) -> Result<Json<Value>, ApiError> {
     let session = find_session(&state, &id, &user.0).await?;
     let resolved = session.approvals.resolve(&req.request_id, req.allow);
+    Ok(Json(json!({ "ok": resolved })))
+}
+
+async fn post_answer(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<AnswerRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let session = find_session(&state, &id, &user.0).await?;
+    // Deliver the answers to the waiting tool. The tool itself emits
+    // `question_resolved` over SSE (mirroring the approval flow).
+    let resolved = session.questions.resolve(&req.request_id, req.answers);
     Ok(Json(json!({ "ok": resolved })))
 }
 

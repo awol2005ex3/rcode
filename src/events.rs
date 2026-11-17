@@ -117,6 +117,55 @@ impl ApprovalBroker {
     }
 }
 
+/// Pending "answer this user question" requests, keyed by request id. The
+/// `ask_user_question` tool awaits a oneshot; the Web UI resolves it through
+/// POST /answer with a JSON answers array. `Value::Null` means cancelled /
+/// interrupted (mirrors a dropped approval), which the tool turns into a
+/// graceful tool result instead of an error.
+#[derive(Default)]
+pub struct QuestionBroker {
+    pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+}
+
+impl QuestionBroker {
+    pub fn register(&self, id: &str) -> oneshot::Receiver<Value> {
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), tx);
+        rx
+    }
+
+    /// Deliver the answers array. Returns false when no such pending question
+    /// (already answered, timed out, or a stale replay card).
+    pub fn resolve(&self, id: &str, answers: Value) -> bool {
+        let sender = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        match sender {
+            Some(tx) => tx.send(answers).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Cancel/reject every pending question (task interrupted or session
+    /// deleted). Sending Null wakes each tool so it can settle its card.
+    pub fn reject_all(&self) {
+        let pending: Vec<_> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect();
+        for (_, tx) in pending {
+            let _ = tx.send(Value::Null);
+        }
+    }
+}
+
 /// Tool call start timestamps, used to show per-call duration in the timeline.
 #[derive(Default)]
 pub struct ToolTimings {
@@ -145,3 +194,4 @@ impl ToolTimings {
 
 pub type SharedBus = Arc<EventBus>;
 pub type SharedApprovals = Arc<ApprovalBroker>;
+pub type SharedQuestions = Arc<QuestionBroker>;

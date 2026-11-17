@@ -12,6 +12,7 @@ const EVENT_KINDS = [
   'tool_start', 'tool_update', 'tool_end',
   'approval_request', 'approval_resolved', 'diff', 'agent_end', 'error', 'cancelled',
   'agents_loaded', 'replay_end', 'compaction',
+  'todo_update', 'question_request', 'question_resolved',
 ];
 
 const EMPTY_HTML = `
@@ -32,6 +33,9 @@ const S = {
   busy: false, tab: 'timeline', streaming: null, replaying: true,
   settingsTab: 'models',
   tools: [], toolIndex: new Map(), approvals: new Map(), diffs: [],
+  // Structured interaction state, driven by the event stream so replay works.
+  // `todos` is the latest checklist; `questions` maps request_id -> card node.
+  todos: [], todoCard: null, questions: new Map(),
   // Trajectory trace: every transcript-worthy event (user / assistant / thinking
   // / tool / context) in order, plus a seq -> trace-index map for in-place updates.
   // Kept separate from S.tools (which stays tool-only, feeding the badge).

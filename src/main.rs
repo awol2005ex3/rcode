@@ -14,6 +14,7 @@ mod events;
 mod export;
 mod faux;
 mod git;
+mod interaction;
 mod mcp;
 mod plugins;
 mod protocol;

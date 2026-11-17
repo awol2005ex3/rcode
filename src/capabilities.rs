@@ -127,11 +127,13 @@ pub fn report(workspace: &Path) -> Value {
         .collect();
     let (servers, errors) = mcp::configs_view(workspace);
     let agents_md_bytes = read_workspace_agents_md(workspace).len() as u64;
+    let mut builtin_tools = crate::tools::builtin_tool_views(workspace);
+    builtin_tools.extend(crate::interaction::tool_views());
     json!({
         "workspace": workspace.to_string_lossy(),
         "roots": roots,
         "agents_md_bytes": agents_md_bytes,
-        "builtin_tools": crate::tools::builtin_tool_views(workspace),
+        "builtin_tools": builtin_tools,
         "skills": skills.iter().map(|s| s.view()).collect::<Vec<_>>(),
         "mcp_servers": servers,
         "errors": errors,

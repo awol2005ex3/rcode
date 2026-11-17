@@ -18,6 +18,8 @@
 | 工具调用时间线 | 右侧「时间线」标签渲染**轨迹**（trajectory trace）：用户 / 助手 / 思考 / 工具 / 上下文五类事件按序成行，顶部密度条 + 图例一览本轮全过程，行可展开看时间与内容；`S.tools` 仍单独保留喂工具计数徽标 |
 | 文件树与 diff | 工作区文件树、内容预览；`write` / `edit` 成功前后自动快照（相对 / 绝对路径均可，工作区外文件以绝对路径标注），生成结构化 unified diff |
 | 权限确认与取消 | 敏感工具执行前在 Web 上询问批准；随时中断，中断会 `abort()` 并拒绝所有待审批调用 |
+| 任务清单 | 模型用内置 `todo_write` 维护三态（pending / in_progress / completed）任务清单，消息流里实时渲染进度卡片；整表替换、每轮用户消息重置，回放时按事件还原到最新状态 |
+| 向用户提问 | 模型用内置 `ask_user_question` 在半途提出结构化问题（单选 / 多选 / 自由文本），Web 上以选项卡片作答，答案作为 tool result 回灌给模型继续；中断 / 超时 / 回放均有兜底 |
 | 工作区文件管理 | 「文件」标签与文件树行内操作：上传（大文件自动 2 MiB 分片，先落临时文件、完成后原子改名入位）、下载（≤512 KiB，文件名 RFC 5987 编码）、新建文件夹（含缺失父目录）、删除（目录递归，前端二次确认）；全部经 `safe_join` 路径安全检查 |
 | 上下文统计 | 右侧「统计」标签展示当前会话的上下文窗口占用（真实 provider 用量 + 估算）、消息构成环图、逐请求用量趋势柱状图、工具结果 token 排行与压缩历史；数据按需从 `messages` + `events` 计算，无额外存储 |
 | 真实模型 / 离线演示 | `faux` 脚本化 provider 无需密钥即可跑通全流程；`openai` 兼容协议可接任意 OpenAI 兼容服务 |
@@ -269,6 +271,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | GET | `/api/sessions/{id}/events?since=N` | SSE：先回放 seq > N 的历史，再推实时事件 |
 | POST | `/api/sessions/{id}/prompt` | 发送任务 `{"text":"..."}`，异步执行 |
 | POST | `/api/sessions/{id}/approve` | 审批 `{"request_id":"...","allow":true}`，返回 `{"ok":<是否命中待审批>}` |
+| POST | `/api/sessions/{id}/answer` | 回答 `ask_user_question`：`{"request_id":"...","answers":[{"id":"...","selected":["..."],"custom":"..."}]}`，返回 `{"ok":<是否命中待回答问题>}` |
 | POST | `/api/sessions/{id}/cancel` | 中断当前运行 |
 | GET | `/api/sessions/{id}/diffs` | 该会话的全部 diff 事件 |
 | GET | `/api/sessions/{id}/export` | 导出会话转录为 Markdown 附件下载（`Content-Disposition: attachment`，文件名 `rcode-<标题>.md`） |
@@ -302,6 +305,9 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | `tool_end` | AgentEvent | `id`, `name`, `result`, `is_error`, `duration_ms` |
 | `approval_request` | GuardedTool | `request_id`, `tool_call_id`, `tool_name`, `reason`, `args` |
 | `approval_resolved` | GuardedTool | `request_id`, `tool_call_id`, `tool_name`, `allow`, `reason` |
+| `todo_update` | interaction（todo_write） | `todos`（`[{content, status}]`，status ∈ pending / in_progress / completed；整表替换） |
+| `question_request` | interaction（ask_user_question） | `request_id`, `tool_call_id`, `questions`（`[{id, question, header, options, multi_select}]`） |
+| `question_resolved` | interaction（ask_user_question） | `request_id`, `tool_call_id`, `answers`（`[{id, selected, custom}]`）, `reason` |
 | `diff` | GuardedTool | `tool_call_id`, `diff`（`path`/`before`/`after`/`lines`/`added`/`removed`） |
 | `agent_end` | AgentEvent | `message_count` |
 | `error` | session / AgentEvent | `message` |
@@ -340,10 +346,11 @@ src/
   api.rs        REST + SSE 路由，静态资源
   protocol.rs   WireEvent / 配置 / 请求响应结构体
   store.rs      两个 SQLite 库：全局配置（models/workspaces/roles/config）与工作区数据（session/events/messages）
-  events.rs     EventBus、ApprovalBroker、ToolTimings
+  events.rs     EventBus、ApprovalBroker、QuestionBroker、ToolTimings
   session.rs    Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复、自动压缩
   context_stats.rs  上下文统计：messages 的 provider 用量 + 估算、events 的 compaction 历史 → 统计面板 payload
   tools.rs      GuardedTool、平台命令工具、审批门、diff 快照
+  interaction.rs  内置 todo_write / ask_user_question 工具（事件广播 + 提问等待）
   workspace.rs  路径安全、文件树、文件预览、diff 生成、下载/新建/删除、分片上传
   export.rs     会话导出：AgentMessage 流 → Markdown 转录、文件名与 Content-Disposition
   skills.rs     .agents/skills 发现、frontmatter 解析、load_skill 工具

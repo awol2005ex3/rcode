@@ -208,6 +208,7 @@ async function selectSession(id) {
   S.currentId = id;
   S.lastSeq = 0;
   S.tools = []; S.toolIndex = new Map(); S.approvals = new Map(); S.diffs = [];
+  S.todos = []; S.todoCard = null; S.questions = new Map();
   S.trace = []; S.traceIndex = new Map(); S.thinkingEntry = null;
   S.buildServers = new Map(); S.buildErrors = []; S.buildAt = 0;
   S.contextStats = null;

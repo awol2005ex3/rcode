@@ -87,6 +87,15 @@ function applyEvent(event) {
         card.dataset.resolved = '1';
         S.approvals.delete(rid);
       }
+      // Same for unanswered questions replayed from a previous process.
+      for (const [rid, card] of S.questions) {
+        const actions = card.querySelector('.question-actions');
+        if (actions) actions.innerHTML = '<span class="hint">提问已失效，请重新发起任务</span>';
+        card.style.opacity = '.72';
+        card.dataset.resolved = '1';
+        card.querySelectorAll('.qopt').forEach((el) => { el.disabled = true; });
+      }
+      S.questions.clear();
     }
     S.replaying = false;
     setState(event.payload && event.payload.running ? 'running' : 'idle',
@@ -117,6 +126,9 @@ function applyEvent(event) {
         entry.dom = `trace-${entry.order}`;
         node.id = entry.dom;
         S.streaming = null;
+        // A new user turn starts a fresh checklist (dsh todo semantics).
+        S.todos = [];
+        renderTodos();
       }
       break;
     case 'status':
@@ -226,6 +238,15 @@ function applyEvent(event) {
       break;
     case 'approval_resolved':
       resolveApprovalCard(p);
+      break;
+    case 'todo_update':
+      showTodos(p);
+      break;
+    case 'question_request':
+      showQuestion(p);
+      break;
+    case 'question_resolved':
+      resolveQuestionCard(p);
       break;
     case 'diff':
       addDiff(event.seq, p.diff || {});
@@ -412,6 +433,190 @@ function resolveApprovalCard(p) {
       actions.innerHTML = `<span class="hint">${p.allow ? '工具已开始执行' : '已拒绝，工具未执行'}</span>`;
     }
     S.approvals.delete(p.request_id);
+  }
+  const item = S.toolIndex.get(p.tool_call_id);
+  if (item && item.state === 'wait') {
+    item.state = 'run'; updateToolCard(item); renderTimeline();
+    if (item.traceEntry) tracePush('tool', { name: item.name, args: item.args, state: 'run' }, `tool-${item.id}`);
+  }
+}
+
+// ── task checklist (todo_write) ───────────────────────────────────────────
+// A single persistent card in the transcript, updated in place on every
+// todo_update so replay (which emits many updates) ends at the latest state.
+function renderTodos() {
+  const list = Array.isArray(S.todos) ? S.todos : [];
+  if (!list.length) {
+    if (S.todoCard && S.todoCard.isConnected) S.todoCard.remove();
+    S.todoCard = null;
+    return;
+  }
+  const done = list.filter((t) => t && t.status === 'completed').length;
+  let card = S.todoCard;
+  if (!card || !card.isConnected) {
+    card = document.createElement('div');
+    card.className = 'todo-card';
+    card.innerHTML = `
+      <div class="todo-head">
+        <span class="todo-title">任务清单</span>
+        <span class="todo-progress"></span>
+      </div>
+      <ul class="todo-list"></ul>`;
+    S.todoCard = appendNode(card);
+  }
+  const progress = card.querySelector('.todo-progress');
+  if (progress) progress.textContent = `${done}/${list.length}`;
+  const ul = card.querySelector('.todo-list');
+  if (!ul) return;
+  ul.innerHTML = '';
+  const dot = { pending: '○', in_progress: '◐', completed: '✓' };
+  for (const t of list) {
+    if (!t || typeof t.content !== 'string') continue;
+    const status = ['pending', 'in_progress', 'completed'].includes(t.status) ? t.status : 'pending';
+    const li = document.createElement('li');
+    li.className = `todo-item todo-${status}`;
+    li.innerHTML = `<span class="todo-dot">${dot[status]}</span><span class="todo-text">${esc(t.content)}</span>`;
+    ul.appendChild(li);
+  }
+}
+
+function showTodos(p) {
+  S.todos = Array.isArray(p.todos) ? p.todos : [];
+  renderTodos();
+}
+
+// ── user questions (ask_user_question) ─────────────────────────────────────
+function showQuestion(p) {
+  const rid = p.request_id;
+  if (!rid || S.questions.has(rid)) return; // idempotent on replay/dup
+  const item = S.toolIndex.get(p.tool_call_id);
+  if (item && item.state === 'run') {
+    item.state = 'wait'; updateToolCard(item); renderTimeline();
+    if (item.traceEntry) tracePush('tool', { name: item.name, args: item.args, state: 'wait' }, `tool-${item.id}`);
+  }
+
+  const card = document.createElement('div');
+  card.className = 'question-card';
+  card.dataset.requestId = rid;
+
+  const questions = Array.isArray(p.questions) ? p.questions : [];
+  const blocks = questions.map((q, qi) => {
+    const id = esc(q.id || `q${qi + 1}`);
+    const header = q.header ? `<span class="pill">${esc(q.header)}</span>` : '';
+    const multi = !!q.multi_select;
+    const options = Array.isArray(q.options) ? q.options : [];
+    let optsHtml = '';
+    if (options.length) {
+      optsHtml = `<div class="qopts" role="${multi ? 'group' : 'radiogroup'}" data-multi="${multi ? '1' : '0'}">` +
+        options.map((o, oi) => {
+          const label = esc(o.label ?? '');
+          const desc = o.description ? `<span class="qopt-desc">${esc(o.description)}</span>` : '';
+          return `<button type="button" class="qopt" data-label="${label}" data-index="${oi}" role="${multi ? 'checkbox' : 'radio'}" aria-checked="false">` +
+            `<span class="qopt-mark">${multi ? '☐' : '○'}</span>` +
+            `<span class="qopt-label">${label}</span>${desc}</button>`;
+        }).join('') + `</div>`;
+    } else {
+      // No options: free-text answer.
+      optsHtml = `<input class="qcustom" type="text" placeholder="输入你的回答…" />`;
+    }
+    const custom = options.length
+      ? `<input class="qcustom" type="text" placeholder="其他 / 补充说明（可选）" />`
+      : '';
+    return `<div class="question-block" data-qid="${id}" data-multi="${multi ? '1' : '0'}">
+      <div class="question-head">${multi ? '☑' : '❓'} ${esc(q.question || '')}${header}</div>
+      ${optsHtml}
+      ${custom}
+    </div>`;
+  }).join('');
+
+  card.innerHTML = `
+    <div class="question-title">&#10067; Agent 想向你确认
+      <span class="pill">${questions.length} 个问题</span></div>
+    <div class="question-body">${blocks}</div>
+    <div class="question-actions">
+      <button class="btn small primary" data-qsubmit="1">提交答案</button>
+      <span class="hint">可多选后一次提交 · 也可只填写补充说明</span>
+    </div>`;
+
+  if (S.replaying) {
+    const actions = card.querySelector('.question-actions');
+    if (actions) actions.innerHTML = '<span class="hint">历史提问 · 仅回放</span>';
+    card.querySelectorAll('.qopt, .qcustom').forEach((el) => { el.disabled = true; });
+  } else {
+    // Option toggle: radio toggles within its group, checkbox toggles freely.
+    card.querySelectorAll('.qopts').forEach((group) => {
+      const multi = group.dataset.multi === '1';
+      group.querySelectorAll('.qopt').forEach((opt) => {
+        opt.onclick = () => {
+          if (opt.disabled || card.dataset.resolved === '1') return;
+          if (!multi) {
+            group.querySelectorAll('.qopt').forEach((o) => {
+              o.classList.remove('selected');
+              o.setAttribute('aria-checked', 'false');
+              o.querySelector('.qopt-mark').textContent = '○';
+            });
+          }
+          const on = !opt.classList.contains('selected');
+          opt.classList.toggle('selected', on);
+          opt.setAttribute('aria-checked', on ? 'true' : 'false');
+          opt.querySelector('.qopt-mark').textContent = multi ? (on ? '☑' : '☐') : (on ? '●' : '○');
+        };
+      });
+    });
+    const submit = card.querySelector('button[data-qsubmit]');
+    if (submit) submit.onclick = async () => {
+      submit.disabled = true;
+      const answers = [];
+      card.querySelectorAll('.question-block').forEach((block) => {
+        const qid = block.dataset.qid;
+        const selected = Array.from(block.querySelectorAll('.qopt.selected')).map((o) => o.dataset.label);
+        const customEl = block.querySelector('.qcustom');
+        const custom = customEl ? customEl.value.trim() : '';
+        const ans = { id: qid, selected };
+        if (custom) ans.custom = custom;
+        answers.push(ans);
+      });
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(S.currentId)}/answer`, {
+          method: 'POST', body: JSON.stringify({ request_id: rid, answers }),
+        });
+        if (card.dataset.resolved !== '1') {
+          const actions = card.querySelector('.question-actions');
+          if (actions) actions.innerHTML = `<span class="hint">${
+            res && res.ok === false ? '该提问已处理' : '已提交，等待 Agent 继续…'
+          }</span>`;
+        }
+      } catch (err) {
+        appendNote(`提交回答失败：${err.message}`, 'error');
+        submit.disabled = false;
+      }
+    };
+  }
+
+  S.questions.set(rid, card);
+  appendNode(card);
+}
+
+function resolveQuestionCard(p) {
+  const card = S.questions.get(p.request_id);
+  if (card) {
+    card.dataset.resolved = '1';
+    card.style.opacity = '.72';
+    card.querySelectorAll('.qopt, .qcustom').forEach((el) => { el.disabled = true; });
+    const title = card.querySelector('.question-title');
+    if (title) {
+      const answers = Array.isArray(p.answers) ? p.answers : [];
+      const summary = answers.map((a) => {
+        const chosen = Array.isArray(a.selected) && a.selected.length ? a.selected.join('、') : (a.custom || '未选择');
+        return `${a.id || '?'}: ${chosen}`;
+      }).join('；');
+      title.innerHTML = `✓ 已回答 <span class="pill">${esc(p.reason || '')}</span>`;
+      const body = card.querySelector('.question-body');
+      if (body && summary) body.innerHTML = `<div class="question-answer">${esc(summary)}</div>`;
+    }
+    const actions = card.querySelector('.question-actions');
+    if (actions) actions.innerHTML = '';
+    S.questions.delete(p.request_id);
   }
   const item = S.toolIndex.get(p.tool_call_id);
   if (item && item.state === 'wait') {

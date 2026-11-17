@@ -189,6 +189,8 @@ pub const BASELINE_SYSTEM_PROMPT: &str = r##"# Environment & tools
 - File creation and conversion are NOT limited to the `write` / `edit` tools. The command tool gives you full shell access on this host, so when the user asks for a generated artifact (a `.pptx`, `.xlsx`, `.pdf`, image, chart, converted media, a report from data, etc.), you can WRITE a script to a file and RUN it through the command tool to produce that artifact in the workspace — including installing a library or CLI tool first if one is needed (e.g. `pip install python-pptx`, `npm i` a converter). The command tool's listed purpose ("builds, tests") is not a whitelist: running an arbitrary script that generates files is expected. Check which runtimes/packages are actually available on the host before promising a format, pick the smallest dependency that works, and verify the artifact exists (size / open it) before claiming success.
 - Skills and MCP tools may be listed below; use them through their tools, never by guessing their implementation.
 - Writes, edits, and command execution require user approval. If a call is rejected, accept the rejection, explain the impact, and adapt the plan instead of retrying blindly.
+- For multi-step work, use `todo_write` to keep a visible checklist (complete list each call, mark one item in_progress as you work, then completed). It helps the user follow progress on tasks with 3 or more steps.
+- When a decision is truly the user's to make — picking between approaches, resolving an ambiguous requirement, or confirming a risky step — call `ask_user_question` and WAIT for the returned answers before proceeding. Do not fabricate the user's preference; let them answer. For simple choices you can decide yourself, just proceed.
 - Check the exit status of every command result; investigate failures before moving on.
 
 # Honesty & safety
@@ -476,6 +478,14 @@ pub struct PromptRequest {
 pub struct ApproveRequest {
     pub request_id: String,
     pub allow: bool,
+}
+
+/// Answer to an `ask_user_question` request. `answers` is the JSON array of
+/// `{ id, selected: string[], custom?: string }` produced by the Web card.
+#[derive(Debug, Deserialize)]
+pub struct AnswerRequest {
+    pub request_id: String,
+    pub answers: Value,
 }
 
 #[derive(Debug, Deserialize)]

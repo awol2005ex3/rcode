@@ -22,7 +22,10 @@ use rpi_ai::{
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
-use crate::events::{ApprovalBroker, EventBus, SharedApprovals, SharedBus, ToolTimings};
+use crate::events::{
+    ApprovalBroker, EventBus, QuestionBroker, SharedApprovals, SharedBus, SharedQuestions,
+    ToolTimings,
+};
 use crate::faux::demo_steps;
 use crate::protocol::{AppConfig, BASELINE_SYSTEM_PROMPT, PromptImage, SessionMeta, now_ms};
 use crate::store::WorkspaceDb;
@@ -40,6 +43,8 @@ pub struct Session {
     pub title: RwLock<String>,
     pub bus: SharedBus,
     pub approvals: SharedApprovals,
+    /// Waiters for `ask_user_question`, resolved through POST /answer.
+    pub questions: SharedQuestions,
     pub timings: Arc<ToolTimings>,
     /// Per-workspace SQLite handle; also tells the API where to delete/rename.
     pub store: Arc<WorkspaceDb>,
@@ -80,6 +85,7 @@ impl Session {
             meta,
             bus,
             approvals: Arc::new(ApprovalBroker::default()),
+            questions: Arc::new(QuestionBroker::default()),
             timings: Arc::new(ToolTimings::default()),
             store,
             workspace_path,
@@ -127,6 +133,7 @@ impl Session {
         }
         self.cancel_requested.store(true, Ordering::SeqCst);
         self.approvals.reject_all();
+        self.questions.reject_all();
         self.bus.emit("cancelled", json!({ "text": "用户中断了本次运行" }));
     }
 
@@ -298,6 +305,7 @@ impl Session {
                     self.cancel_requested.store(true, Ordering::SeqCst);
                     agent.abort();
                     self.approvals.reject_all();
+                    self.questions.reject_all();
                     self.bus.emit("error", json!({
                         "message": format!(
                             "连接模型超时（{connect_secs}s 内无任何响应），已停止本次运行。请检查 Base URL / 模型 ID / API Key / 网络，或在设置中调大「首次连接超时」。"
@@ -410,6 +418,14 @@ impl Session {
         )
         .await;
         let mut tools = build_tools(&runtime);
+        // Built-in interaction tools (task list + ask user) are always present,
+        // independent of `.agents` discovery. They are local/data-only and need
+        // no approval gate, so they are not wrapped.
+        tools.push(Arc::new(crate::interaction::TodoTool::new(self.bus.clone())));
+        tools.push(Arc::new(crate::interaction::AskUserTool::new(
+            self.bus.clone(),
+            self.questions.clone(),
+        )));
         tools.extend(caps.extra_tools);
         self.bus.emit("agents_loaded", caps.event);
         let messages = self

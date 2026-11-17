@@ -32,7 +32,8 @@
          session.rs              workspace.rs                 store.rs
        (Agent 生命周期)         (文件树/diff/上传/下载)   GlobalDb ~/.rcode/config.sqlite
              |                                    WorkspaceDb <ws>/.rcode/workspace.sqlite
-     capabilities.rs (装配)          events.rs (EventBus / ApprovalBroker / ToolTimings)
+     capabilities.rs (装配)          events.rs (EventBus / ApprovalBroker / QuestionBroker / ToolTimings)
+     interaction.rs (内置交互工具: todo_write / ask_user_question)
         |          |                      ^
   skills.rs     mcp.rs                   |
  (.agents/skills)(.agents/mcp.json)      |
@@ -52,10 +53,11 @@
 | `api.rs` | HTTP 路由、参数校验、`ApiError`、SSE 流编排、静态资源 | Agent 事件映射 |
 | `protocol.rs` | WireEvent、Model/Workspace/Settings 结构、默认提示词、脱敏 | IO |
 | `store.rs` | 两个 SQLite 库的表结构与全部 CRUD、effective config 解析 | 事件编号、广播 |
-| `events.rs` | 事件编号与广播、审批 broker、工具计时 | 业务语义 |
+| `events.rs` | 事件编号与广播、审批 broker、提问 broker、工具计时 | 业务语义 |
 | `session.rs` | Agent 构建与缓存、`AgentEvent` → `WireEvent`、取消、上下文恢复、自动压缩（maybe_compact）、连接超时 watchdog 与可配重试 | 文件 IO 细节 |
 | `context_stats.rs` | 上下文统计：从 `messages` 汇总 provider 上报的 `Usage` + 无 usage 消息估算（UTF-8 字节/3，与压缩触发同一启发式），从 `events` 读 `compaction` 事件 → 统计面板 payload；只读，不缓存 | 写库、UI |
 | `tools.rs` | 工具组装、审批门、快照 diff、平台命令工具 | HTTP |
+| `interaction.rs` | 内置 `todo_write` / `ask_user_question`：事件广播 + 提问等待（经 QuestionBroker） | 会话状态、UI |
 | `workspace.rs` | 路径安全、树、预览、diff 计算、下载/新建/删除、分片上传（临时文件 + 原子改名） | 会话状态 |
 | `export.rs` | 会话导出：`AgentMessage` 流 → Markdown 转录、文件名与 Content-Disposition | 事件流、HTTP |
 | `skills.rs` | `.agents/skills` 发现、frontmatter 解析、`load_skill` 工具 | MCP、网络 |
@@ -135,7 +137,7 @@
 `WireEvent = { seq: u64, ts: i64, type: string, payload: object }`。新增/修改事件类型时按清单逐项改，漏一项通常表现为「后端发了但界面没反应」：
 
 1. `src/protocol.rs` — 若新增了数据结构或请求体，加类型；
-2. 发射方（`session.rs::map_agent_event` / `tools.rs` / `api.rs`）— `bus.emit("kind", json!({...}))`；
+2. 发射方（`session.rs::map_agent_event` / `tools.rs` / `interaction.rs` / `api.rs`）— `bus.emit("kind", json!({...}))`；
 3. `web/core.js` 的 `EVENT_KINDS` 数组 — SSE 是按 `addEventListener(kind)` 逐个注册的，**没列进来的事件浏览器收不到**；
 4. `web/transcript.js` 的 `applyEvent` `switch` — 加渲染分支；若该事件属于轨迹（用户 / 助手 / 思考 / 工具 / 上下文五类之一），同步调 `core.js` 的 `tracePush` / `traceEnd` 维护 `S.trace`，时间线面板才会显示这一步；
 5. `web/style.css` — 新卡片/状态的样式；
@@ -146,7 +148,7 @@
 
 ## 7. 扩展指南
 
-- **加工具**：在 `tools.rs::build_tools` 里 `create_*_tool(&ctx, ...)` 加入 `raw`，`GuardedTool` 会自动包装；判断是否需要进 `needs_approval`；若会改文件，扩展 `GuardedTool::snapshot`（当前只识别 `write` / `edit` 且依赖 `params["path"]`，相对路径与绝对路径均可，工作区外文件以绝对路径标注 diff）才能生成 diff；同步 `README.md` 与 `DEFAULT_SYSTEM_PROMPT` 的工具列表。
+- **加工具**：在 `tools.rs::build_tools` 里 `create_*_tool(&ctx, ...)` 加入 `raw`，`GuardedTool` 会自动包装；判断是否需要进 `needs_approval`；若会改文件，扩展 `GuardedTool::snapshot`（当前只识别 `write` / `edit` 且依赖 `params["path"]`，相对路径与绝对路径均可，工作区外文件以绝对路径标注 diff）才能生成 diff；同步 `README.md` 与 `DEFAULT_SYSTEM_PROMPT` 的工具列表。纯事件型的内置交互工具（如 `interaction.rs` 的 `todo_write` / `ask_user_question`）不走 `build_tools`：在 `session.rs::build_agent` 里直接 push，不经 `GuardedTool`（无审批、不改文件）；需要等待用户输入的工具用 `events.rs::QuestionBroker`（oneshot + `reject_all`，取消 / watchdog 超时都要 reject），前端答案经 `POST /answer` → `questions.resolve()` 回灌，工具把答案作为普通 tool result 返回（不抛错，避免重试风暴）；`tool_views()` 要并入 `capabilities::report` 的 `builtin_tools`。
 - **加 provider**：在 `session.rs::build_agent` 的 `(provider, model)` 分支里加；`provider` 必须能转成 `Arc<dyn Provider>`，模型用 `Model::new(...)` 并配好 `Api`；同时把新值加进设置页 `renderSettingsList` 的 provider 下拉（`models.provider` 是自由文本，DB 不校验枚举）。注意 `make_stream_fn` 负责把 async `stream_simple` 桥接到同步 `StreamFn`（返回 consumer 立刻交回、spawn 任务推事件），换 provider 不要破坏这个桥。
 - **加 REST 接口**：`api.rs::router` 注册路由，返回 `Result<Json<Value>, ApiError>`（错误统一 400 + `{"error":...}`）；文件相关一律走 `workspace_for(&user).await?` + `safe_join`，并按需要加 `user: CurrentUser` 参数。登录态接口经 `auth_gate` 注入 Principal，公开接口挂 `/api/auth/` 前缀。
 - **改会话管理**：重命名/删除涉及 `protocol.rs`（请求结构体）、`api.rs`（路由 + `rename_session` / `delete_session`）、`store.rs`（`WorkspaceDb::rename` / `delete_session` 三表事务）、`events.rs`（deleted 标志）、`session.rs`（收尾抑制写库）、`web/sessions.js`（`renderSessions` / `startRename` / `deleteSession`）、`style.css`（`.s-actions` / `.s-act` / `.s-edit`）。删除是破坏性操作，前端必须保留二次确认；行内重命名必须保持幂等（`settled` 标志）并阻止事件冒泡到选中会话。当前不做多标签页间的会话列表实时同步，其他标签需刷新。
