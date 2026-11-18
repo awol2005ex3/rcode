@@ -286,10 +286,15 @@ function applyEvent(event) {
     case 'diff':
       addDiff(event.seq, p.diff || {});
       break;
-    case 'compaction':
-      appendNote(`上下文已压缩：${p.compacted ?? '?'} 条历史 → 1 条摘要（${fmtNum(p.before_tokens)} → ${fmtNum(p.after_tokens)} tokens）`, 'warn');
+    case 'compaction': {
+      const text = `上下文已压缩：${p.compacted ?? '?'} 条历史 → 1 条摘要（${fmtNum(p.before_tokens)} → ${fmtNum(p.after_tokens)} tokens）`;
+      appendNote(text, 'warn');
+      // Compaction is a context operation: mirror it onto the trajectory so the
+      // timeline pane shows where context was summarized, not just the chat note.
+      traceEnd(tracePush('context', { text }));
       if (S.tab === 'context') loadContextStats();
       break;
+    }
     case 'agent_end':
       endThinking();
       if (S.streaming) {
