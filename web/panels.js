@@ -1200,6 +1200,7 @@ function renderGit() {
       <span class="git-sep">·</span>
       <span class="git-dirty">${st.dirty ? `${st.dirty} 个文件变更` : '工作区干净'}</span>
       ${st.stashes && st.stashes.length ? `<span class="git-sep">·</span><span class="git-stash">${st.stashes.length} 个储藏</span>` : ''}
+      <button class="git-btn git-refresh" id="git-refresh" title="刷新文件状态（重新读取 status / log）">⟳ 刷新</button>
     </div>`;
 
   const changesHtml = !st.changes.length
@@ -1338,6 +1339,14 @@ async function gitAct(label, path, body, { confirmText, btn } = {}) {
 
 function bindGitActions(pane) {
   const $id = (id) => pane.querySelector(`#${id}`);
+
+  // Manual refresh: re-read status + log. loadGit() re-renders the pane, so
+  // the busy state disappears with the old DOM — no explicit reset needed.
+  const refreshBtn = $id('git-refresh');
+  if (refreshBtn) refreshBtn.onclick = async (e) => {
+    gitBusy(e.target, true);
+    await loadGit();
+  };
 
   $id('git-stage').onclick = (e) => gitAct('暂存', '/api/git/stage', {}, { btn: e.target });
 
