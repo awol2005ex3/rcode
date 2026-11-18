@@ -23,9 +23,11 @@ function traceTimes(item) {
   return { start, end, dur };
 }
 
-/// The expandable body: start/end wall-clock, duration, then the full content
-/// (full text for user / assistant / thinking / context, args + output for tools).
-function traceDetail(item) {
+/// Inner HTML of the expandable body: start/end wall-clock, duration, then the
+/// full content (full text for user / assistant / thinking / context, args +
+/// output for tools). Split out so a streaming row can patch just its detail
+/// without rebuilding the whole pane.
+function traceDetailInner(item) {
   const t = traceTimes(item);
   let content = '';
   if (item.kind === 'tool') {
@@ -36,12 +38,35 @@ function traceDetail(item) {
   } else {
     content = `<div class="tl-label">${item.endedAt ? '（无内容）' : '（进行中…）'}</div>`;
   }
-  return `<div class="tl-body-detail">
-    <div class="tl-meta">
-      ${t.start ? `<span>开始 ${t.start}</span>` : ''}
-      ${t.end ? `<span>结束 ${t.end}</span>` : ''}
-      ${t.dur ? `<span>${t.dur}</span>` : ''}
-    </div>${content}</div>`;
+  return `<div class="tl-meta">
+    ${t.start ? `<span>开始 ${t.start}</span>` : ''}
+    ${t.end ? `<span>结束 ${t.end}</span>` : ''}
+    ${t.dur ? `<span>${t.dur}</span>` : ''}
+  </div>${content}`;
+}
+
+function traceDetail(item) {
+  return `<div class="tl-body-detail">${traceDetailInner(item)}</div>`;
+}
+
+/// Patch one streaming trace row in place. Re-rendering the whole pane on every
+/// delta replaces the row node between mousedown and mouseup, which swallows the
+/// click (so the row "can't be expanded") and resets scroll. Only message_delta
+/// and thinking_delta use this; structural changes still go through
+/// scheduleTimeline() -> renderTimeline().
+function refreshTraceRow(entry) {
+  if (!entry) return;
+  const pane = $('#pane-timeline');
+  if (!pane) return;
+  const row = pane.querySelector(`.tl-item[data-i="${entry.order - 1}"]`);
+  if (!row) return;
+  const meta = TRACE_KIND[entry.kind] || TRACE_KIND.context;
+  const sub = row.querySelector('.tl-sub');
+  if (sub) sub.textContent = traceSub(entry);
+  const kind = row.querySelector('.tl-kind');
+  if (kind) kind.textContent = meta.label;
+  const detail = row.querySelector('.tl-body-detail');
+  if (detail) detail.innerHTML = traceDetailInner(entry);
 }
 
 function traceGlyph(item) {

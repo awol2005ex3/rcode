@@ -337,6 +337,18 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .mermaid-error { background: var(--red-soft); border: 1px solid rgba(255,107,107,.3); color: var(--red); border-radius: 8px; padding: 10px 12px; font: 11.5px/1.6 var(--mono); white-space: pre-wrap; }
 .caret { display: inline-block; width: 2px; height: 13px; background: var(--accent); vertical-align: -2px; margin-left: 3px; animation: pulse 1s infinite; }
 
+/* Live reasoning block: grows in place during thinking, collapses when done.
+   Kept separate from the assistant prose so thinking never renders as Markdown. */
+.think-card { border: 1px solid var(--border-soft); border-left: 3px solid var(--trace-thinking); border-radius: 8px; background: var(--panel-2); margin: 0 0 16px 2px; overflow: hidden; }
+.think-card > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; padding: 7px 11px; font-size: 10.5px; letter-spacing: .6px; text-transform: uppercase; color: var(--muted); user-select: none; list-style: none; }
+.think-card > summary::-webkit-details-marker { display: none; }
+.think-card > summary::before { content: "▸"; font-size: 9px; color: var(--dim); }
+.think-card[open] > summary::before { content: "▾"; }
+.think-who { flex: 1; font-weight: 600; }
+.think-state { color: var(--dim); text-transform: none; letter-spacing: 0; }
+.think-body { border-top: 1px solid var(--border-soft); padding: 8px 11px; max-height: 300px; overflow: auto; }
+.think-body pre { margin: 0; font: 11.5px/1.6 var(--mono); color: var(--muted); white-space: pre-wrap; word-break: break-word; }
+
 .system-note { text-align: center; font-size: 11px; color: var(--dim); margin: 14px 0; }
 .system-note span { border: 1px solid var(--border-soft); background: var(--panel); border-radius: 20px; padding: 4px 12px; }
 .system-note.error span { color: var(--red); border-color: rgba(255,107,107,.25); background: var(--red-soft); }

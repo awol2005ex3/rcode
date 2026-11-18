@@ -49,6 +49,40 @@ function streamingMd() {
   return S.streaming.el.querySelector('.md');
 }
 
+/// Live reasoning block in the chat stream. <details> keeps long thinking
+/// collapsible once it finishes; while streaming it stays open and grows in
+/// place (textContent only, so reasoning text is never parsed as HTML).
+function showThinking(delta) {
+  if (!S.thinkingCard || !S.thinkingCard.isConnected) {
+    const node = appendHtml(
+      `<details class="think-card" open>
+        <summary><span class="think-who">RCODE · 思考过程</span><span class="think-state">进行中…</span></summary>
+        <div class="think-body"><pre></pre></div>
+      </details>`, 'msg msg-thinking');
+    S.thinkingCard = node;
+  }
+  const pre = S.thinkingCard.querySelector('pre');
+  if (pre) pre.textContent = (pre.textContent || '') + delta;
+  scrollToBottom();
+}
+
+/// Finalize the open reasoning block together with its trajectory row. Called
+/// at every turn boundary so neither is left showing "进行中" after the run
+/// moves on. Null-safe: replay may switch sessions between any two events.
+function endThinking() {
+  if (S.thinkingEntry) {
+    traceEnd(S.thinkingEntry);
+    S.thinkingEntry = null;
+  }
+  if (S.thinkingCard) {
+    const state = S.thinkingCard.querySelector('.think-state');
+    if (state) state.textContent = '已完成';
+    // Leave it expanded: the reasoning is capped by CSS and stays readable;
+    // the user can still collapse it from the summary if they want it out of the way.
+    S.thinkingCard = null;
+  }
+}
+
 function resetTranscript() {
   $('#transcript').innerHTML = EMPTY_HTML;
   bindSuggestions();
@@ -117,6 +151,7 @@ function applyEvent(event) {
       break;
     case 'user_message':
       {
+        endThinking();
         const imgs = Number(p.image_count) || 0;
         const thumb = imgs > 0
           ? `<span class="img-attached" title="${imgs} 张图片附件">🖼 ${imgs}</span>`
@@ -135,19 +170,17 @@ function applyEvent(event) {
       setState(p.state, p.text);
       // status fires often (running / retry / idle); the trajectory only marks
       // turn boundaries, handled by turn_start / agent_end below.
-      if (p.state === 'idle' && S.thinkingEntry) {
-        traceEnd(S.thinkingEntry); S.thinkingEntry = null;
-      }
+      if (p.state === 'idle') endThinking();
       if (p.state === 'idle') traceClose();
       break;
     case 'turn_start':
-      if (S.thinkingEntry) { traceEnd(S.thinkingEntry); S.thinkingEntry = null; }
+      endThinking();
       tracePush('context', { text: '新的推理轮次' });
       break;
     case 'message_start':
       if (p.kind === 'assistant') {
         // A reasoning block, if any, is complete once prose starts.
-        if (S.thinkingEntry) { traceEnd(S.thinkingEntry); S.thinkingEntry = null; }
+        endThinking();
         const node = appendHtml(
           `<div class="who">rcode</div><div class="md"><span class="caret"></span></div>`,
           'msg msg-assistant');
@@ -167,7 +200,7 @@ function applyEvent(event) {
         scrollToBottom();
         if (S.streaming.traceEntry) {
           S.streaming.traceEntry.text = S.streaming.text;
-          scheduleTimeline();
+          refreshTraceRow(S.streaming.traceEntry);
         }
       }
       break;
@@ -192,13 +225,15 @@ function applyEvent(event) {
       }
       break;
     case 'thinking_delta': {
-      // Reasoning stream — one trajectory row that grows in place.
+      // Reasoning stream — one trajectory row that grows in place, plus a live
+      // block in the chat so the thinking is readable where the user is looking.
       if (!S.thinkingEntry) {
         const entry = tracePush('thinking', { text: '' });
         S.thinkingEntry = entry;
       }
       S.thinkingEntry.text = (S.thinkingEntry.text || '') + (p.delta || '');
-      scheduleTimeline();
+      refreshTraceRow(S.thinkingEntry);
+      showThinking(p.delta || '');
       break;
     }
     case 'tool_start':
@@ -256,7 +291,7 @@ function applyEvent(event) {
       if (S.tab === 'context') loadContextStats();
       break;
     case 'agent_end':
-      if (S.thinkingEntry) { traceEnd(S.thinkingEntry); S.thinkingEntry = null; }
+      endThinking();
       if (S.streaming) {
         const target = streamingMd();
         if (target) { target.innerHTML = md(S.streaming.text); renderDiagrams(target).catch(() => {}); }
@@ -270,9 +305,11 @@ function applyEvent(event) {
       if (S.tab === 'context') loadContextStats();
       break;
     case 'error':
+      endThinking();
       appendNote(p.message || '发生错误', 'error');
       break;
     case 'cancelled':
+      endThinking();
       appendNote(p.text || '任务已中断', 'warn');
       setState('idle', '已中断');
       break;

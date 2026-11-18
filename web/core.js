@@ -39,7 +39,7 @@ const S = {
   // Trajectory trace: every transcript-worthy event (user / assistant / thinking
   // / tool / context) in order, plus a seq -> trace-index map for in-place updates.
   // Kept separate from S.tools (which stays tool-only, feeding the badge).
-  trace: [], traceIndex: new Map(), thinkingEntry: null,
+  trace: [], traceIndex: new Map(), thinkingEntry: null, thinkingCard: null,
   domCounter: 0, tree: [], selectedFile: null,
   // Workspace-relative path of the file currently shown in the preview pane.
   // Lets the selection toolbar build an `@path:line` reference for the composer.
