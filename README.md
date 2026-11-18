@@ -242,7 +242,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。
 
-`events` 表是界面回放的唯一数据源，仍是 append-only、seq 单调递增（复合主键 `(session_id, seq)`，seq 由 `EventBus` 分配）；`messages` 表只用于给 `AgentBuilder::messages` 恢复对话上下文。删除会话会用一个事务删掉三张表里的对应行，不可恢复；想整体清空某工作区的历史，停掉服务后删除该工作区的 `workspace.sqlite`。
+`events` 表是界面回放的唯一数据源，仍是 append-only、seq 单调递增（复合主键 `(session_id, seq)`，seq 由 `EventBus` 分配）；`messages` 表只用于给 `AgentBuilder::messages` 恢复对话上下文。消息在 `MessageEnd` / `ToolExecutionEnd` / `TurnEnd` / `AgentEnd` 落地时增量写库（复用 `save_messages` 的事务全量替换），运行中被强杀最多丢最后一个工具回合，不再等收尾才整批写；删会话/取消/压缩路径仍各自写库。删除会话会用一个事务删掉三张表里的对应行，不可恢复；想整体清空某工作区的历史，停掉服务后删除该工作区的 `workspace.sqlite`。
 
 > 修改已有工作区的路径后，旧会话仍按其创建时记录的路径运行；新建会话使用新路径。
 

@@ -318,6 +318,9 @@ impl Session {
                     match received {
                         Ok(ev) => {
                             let terminal = ev.is_terminal();
+                            let persist_now = transcript_landed(&ev)
+                                && !self.cancel_requested.load(Ordering::SeqCst)
+                                && !self.bus.is_deleted();
                             if matches!(&ev, AgentEvent::RetryScheduled { .. }) {
                                 // A retry is a fresh request: give it a full window.
                                 deadline = tokio::time::Instant::now() + connect_timeout;
@@ -330,6 +333,19 @@ impl Session {
                                     self.bus.emit("status", json!({ "state": "running", "text": "Agent 运行中" }));
                                 }
                                 map_agent_event(&self.bus, &self.timings, ev);
+                            }
+                            if persist_now {
+                                // Flush as soon as a message settles. The agent
+                                // loop can be killed mid-tool (Stop-Process /
+                                // service restart); the old tail-only save
+                                // lost the entire transcript in that case.
+                                let messages = agent.state().messages;
+                                if let Err(err) = self.store.save_messages(&self.meta.id, &messages) {
+                                    tracing::warn!(
+                                        "incremental transcript save failed for {}: {err:#}",
+                                        self.meta.id
+                                    );
+                                }
                             }
                             if terminal { break; }
                         }
@@ -838,6 +854,20 @@ fn counts_as_model_response(event: &AgentEvent) -> bool {
         | AgentEvent::AgentEnd { .. } => true,
         _ => false,
     }
+}
+
+/// Events that mean the transcript has grown (or settled) and should be
+/// flushed to SQLite immediately. Streaming deltas are deliberately excluded:
+/// they don't change `AgentState::messages`, and re-saving on each one would
+/// just rewrite an unchanged snapshot.
+fn transcript_landed(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::MessageEnd { .. }
+            | AgentEvent::ToolExecutionEnd { .. }
+            | AgentEvent::TurnEnd { .. }
+            | AgentEvent::AgentEnd { .. }
+    )
 }
 
 /// Build the user `AgentMessage` sent to the model. Plain text stays a simple
