@@ -108,6 +108,23 @@ function fmtTime(ts) {
 }
 function glyph(name) { return (name || '?').charAt(0).toUpperCase(); }
 
+// ── task checklist row rendering (shared) ──────────────────────────────────
+// Both the transcript card (transcript.js) and the inspector "任务" pane
+// (panels.js) render the same three-state checklist rows. This builds them
+// from S.todos so any state update lands in both views.
+function todoListHtml(list) {
+  const dot = { pending: '○', in_progress: '◐', completed: '✓' };
+  return (Array.isArray(list) ? list : []).map((t) => {
+    if (!t || typeof t.content !== 'string') return '';
+    const status = ['pending', 'in_progress', 'completed'].includes(t.status) ? t.status : 'pending';
+    return `<li class="todo-item todo-${status}">`
+      + `<span class="todo-dot">${dot[status]}</span><span class="todo-text">${esc(t.content)}</span></li>`;
+  }).join('');
+}
+function todoDoneCount(list) {
+  return (Array.isArray(list) ? list : []).filter((t) => t && t.status === 'completed').length;
+}
+
 // ── theme (dark default / light) ───────────────────────────────────────────
 // Palettes live in style.css under :root and :root[data-theme="light"]. The
 // choice is per browser (localStorage), not a server-side setting.

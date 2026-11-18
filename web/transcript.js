@@ -166,6 +166,7 @@ function applyEvent(event) {
         // A new user turn starts a fresh checklist (dsh todo semantics).
         S.todos = [];
         renderTodos();
+        renderTodosPane();
       }
       break;
     case 'status':
@@ -490,6 +491,8 @@ function resolveApprovalCard(p) {
 // ── task checklist (todo_write) ───────────────────────────────────────────
 // A single persistent card in the transcript, updated in place on every
 // todo_update so replay (which emits many updates) ends at the latest state.
+// Row markup lives in core.js::todoListHtml so the inspector "任务" pane
+// (panels.js) can render the identical checklist from the same S.todos.
 function renderTodos() {
   const list = Array.isArray(S.todos) ? S.todos : [];
   if (!list.length) {
@@ -497,7 +500,7 @@ function renderTodos() {
     S.todoCard = null;
     return;
   }
-  const done = list.filter((t) => t && t.status === 'completed').length;
+  const done = todoDoneCount(list);
   let card = S.todoCard;
   if (!card || !card.isConnected) {
     card = document.createElement('div');
@@ -514,21 +517,13 @@ function renderTodos() {
   if (progress) progress.textContent = `${done}/${list.length}`;
   const ul = card.querySelector('.todo-list');
   if (!ul) return;
-  ul.innerHTML = '';
-  const dot = { pending: '○', in_progress: '◐', completed: '✓' };
-  for (const t of list) {
-    if (!t || typeof t.content !== 'string') continue;
-    const status = ['pending', 'in_progress', 'completed'].includes(t.status) ? t.status : 'pending';
-    const li = document.createElement('li');
-    li.className = `todo-item todo-${status}`;
-    li.innerHTML = `<span class="todo-dot">${dot[status]}</span><span class="todo-text">${esc(t.content)}</span>`;
-    ul.appendChild(li);
-  }
+  ul.innerHTML = todoListHtml(list);
 }
 
 function showTodos(p) {
   S.todos = Array.isArray(p.todos) ? p.todos : [];
   renderTodos();
+  renderTodosPane();
 }
 
 // ── user questions (ask_user_question) ─────────────────────────────────────

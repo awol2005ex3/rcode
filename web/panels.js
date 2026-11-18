@@ -174,6 +174,36 @@ function followTimeline(pane) {
   if (nearBottom) pane.scrollTop = pane.scrollHeight;
 }
 
+// ── task checklist pane ─────────────────────────────────────────
+// A persistent inspector view of S.todos — the same state that feeds the
+// in-transcript card, rendered with the shared core.js row markup so the
+// two views always agree. Live-updates on every todo_update; no extra data.
+function renderTodosPane() {
+  const pane = $('#pane-todos');
+  if (!pane) return;
+  const list = Array.isArray(S.todos) ? S.todos : [];
+  const badge = $('#badge-todos');
+  if (badge) {
+    const done = todoDoneCount(list);
+    badge.textContent = list.length ? `${done}/${list.length}` : '0';
+    // Highlight while work is still underway so the tab is easy to spot.
+    badge.classList.toggle('badge-live', list.length > 0 && done < list.length);
+  }
+  if (!list.length) {
+    pane.innerHTML = '<div class="pane-empty">还没有任务清单<br>Agent 规划多步任务时会出现在这里</div>';
+    return;
+  }
+  const done = todoDoneCount(list);
+  pane.innerHTML = `
+    <div class="todo-card">
+      <div class="todo-head">
+        <span class="todo-title">任务清单</span>
+        <span class="todo-progress">${done}/${list.length}</span>
+      </div>
+      <ul class="todo-list">${todoListHtml(list)}</ul>
+    </div>`;
+}
+
 function renderChanges() {
   $('#badge-diffs').textContent = S.diffs.length;
   const pane = $('#pane-changes');
@@ -864,6 +894,7 @@ function switchTab(tab) {
   S.tab = tab;
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $$('.pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${tab}`));
+  if (tab === 'todos') renderTodosPane();
   if (tab === 'agents') loadCapabilities();
   if (tab === 'context') loadContextStats();
   if (tab === 'git') loadGit();

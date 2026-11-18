@@ -113,6 +113,7 @@
       <div class="tabs">
         <button class="tab active" data-tab="timeline">时间线 <span id="badge-tools" class="badge">0</span></button>
         <button class="tab" data-tab="changes">变更 <span id="badge-diffs" class="badge">0</span></button>
+        <button class="tab" data-tab="todos">任务 <span id="badge-todos" class="badge">0</span></button>
         <button class="tab" data-tab="files">文件</button>
         <button class="tab" data-tab="git">Git <span id="badge-git" class="badge">0</span></button>
         <button class="tab" data-tab="context">统计</button>
@@ -120,6 +121,7 @@
       </div>
       <div id="pane-timeline" class="pane active"></div>
       <div id="pane-changes" class="pane"></div>
+      <div id="pane-todos" class="pane"></div>
       <div id="pane-files" class="pane"></div>
       <!-- Shared file-upload input: the files pane toolbar opens it; change is
            handled in panels.js. Lives outside the pane so a tree re-render

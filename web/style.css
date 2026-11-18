@@ -468,6 +468,9 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .tab.active { color: var(--text); }
 .tab.active::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 2px; background: var(--accent); border-radius: 2px; }
 .badge { display: inline-block; font: 10px var(--mono); color: var(--dim); background: var(--panel-3); border-radius: 8px; padding: 0 5px; margin-left: 3px; }
+/* Live-work highlight for the 任务 tab badge: checklist present but not all
+   completed. Scoped to the inspector tab bar (class only added there). */
+.tab .badge.badge-live { color: var(--amber); background: var(--amber-soft); }
 .pane { display: none; flex: 1; overflow-y: auto; padding: 12px; }
 .pane.active { display: block; }
 .pane-title { font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: 1px; padding: 2px 4px 10px; }

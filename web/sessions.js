@@ -239,6 +239,7 @@ async function selectSession(id) {
   S.lastSeq = 0;
   S.tools = []; S.toolIndex = new Map(); S.approvals = new Map(); S.diffs = [];
   S.todos = []; S.todoCard = null; S.questions = new Map();
+  renderTodosPane();
   S.trace = []; S.traceIndex = new Map(); S.thinkingEntry = null; S.thinkingCard = null;
   S.buildServers = new Map(); S.buildErrors = []; S.buildAt = 0;
   S.contextStats = null;
