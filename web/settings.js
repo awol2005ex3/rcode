@@ -197,6 +197,59 @@ async function saveAuthSettings() {
   await loadAuth();
 }
 
+/// Show the uploaded icon preview; hide the element when only a glyph is set.
+function renderIconPreview(value) {
+  const img = $('#cfg-icon-preview');
+  if (!img) return;
+  if (value && value.startsWith('data:')) {
+    img.src = value;
+    img.style.display = 'inline-block';
+  } else {
+    img.removeAttribute('src');
+    img.style.display = 'none';
+  }
+}
+
+/// Wire the icon upload / clear buttons. The picked file is read as a data
+/// URL and written straight into S.settings.site_icon (survives re-render and
+/// is submitted on 保存配置).
+function bindIconUpload() {
+  const btn = $('#btn-upload-icon');
+  const file = $('#cfg-site-icon-file');
+  const clear = $('#btn-clear-icon');
+  if (btn && file && !file.dataset.bound) {
+    file.dataset.bound = '1';
+    btn.onclick = () => file.click();
+    file.onchange = () => {
+      const f = file.files && file.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        S.settings.site_icon = reader.result; // data URL
+        renderIconPreview(S.settings.site_icon);
+      };
+      reader.readAsDataURL(f);
+      file.value = '';
+    };
+  }
+  if (clear) {
+    clear.onclick = () => {
+      S.settings.site_icon = $('#cfg-site-icon').value.trim() || 'r';
+      renderIconPreview(S.settings.site_icon);
+    };
+  }
+  const glyph = $('#cfg-site-icon');
+  if (glyph && !glyph.dataset.bound) {
+    glyph.dataset.bound = '1';
+    // Typing in the glyph field replaces any uploaded image (the two are
+    // mutually exclusive: an image wins over a glyph until cleared).
+    glyph.oninput = () => {
+      S.settings.site_icon = glyph.value.trim() || 'r';
+      renderIconPreview(S.settings.site_icon);
+    };
+  }
+}
+
 async function openSettings() {
   if (!isAdmin()) return; // settings are admin-only; regular users never see them
   try {
@@ -213,7 +266,9 @@ async function openSettings() {
     $('#cfg-compaction-threshold').value = S.settings.compaction_threshold_ratio ?? 0.8;
     $('#cfg-compaction-retain').value = S.settings.compaction_retain_ratio ?? 0.16;
     $('#cfg-site-title').value = S.settings.site_title || 'rcode';
-    $('#cfg-site-icon').value = S.settings.site_icon || 'r';
+    $('#cfg-site-icon').value = S.settings.site_icon && S.settings.site_icon.startsWith('data:') ? '' : (S.settings.site_icon || 'r');
+    renderIconPreview(S.settings.site_icon);
+    bindIconUpload();
     renderSettingsList();
     $('#cfg-status').textContent =
       `${S.settings.models.length} 个模型 · ${S.settings.workspaces.length} 个工作区`;
@@ -255,7 +310,7 @@ async function saveSettings() {
     compaction_threshold_ratio: Number($('#cfg-compaction-threshold').value) || 0.8,
     compaction_retain_ratio: Number($('#cfg-compaction-retain').value) || 0.16,
     site_title: $('#cfg-site-title').value.trim() || 'rcode',
-    site_icon: $('#cfg-site-icon').value.trim() || 'r',
+    site_icon: S.settings.site_icon || 'r',
   };
   try {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(patch) });

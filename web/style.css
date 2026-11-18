@@ -644,6 +644,12 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .settings-head em { display: block; font-style: normal; font-size: 10.5px; line-height: 1.55; color: var(--dim); margin-top: 3px; }
 .settings-head-actions { display: flex; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
 .btn.small { padding: 4px 9px; font-size: 11px; }
+.icon-upload-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.icon-preview {
+  width: 24px; height: 24px; border-radius: 6px; object-fit: cover;
+  border: 1px solid var(--border); background: var(--panel-3); flex: 0 0 auto;
+}
+.icon-preview[hidden] { display: none; }
 .settings-list { display: flex; flex-direction: column; gap: 8px; }
 .settings-card { border: 1px solid var(--border); border-radius: 9px; background: var(--panel-2); padding: 9px 11px 11px; }
 .settings-card.active { border-color: rgba(122,162,255,.45); background: var(--accent-soft); }

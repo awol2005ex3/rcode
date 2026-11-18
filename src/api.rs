@@ -204,6 +204,7 @@ impl IntoResponse for ApiError {
 pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/favicon.ico", get(favicon_icon))
         .route("/app.js", get(app_js))
         .route("/core.js", get(core_js))
         .route("/login.js", get(login_js))
@@ -705,6 +706,36 @@ async fn index() -> Html<String> {
     Html(include_str!("../web/index.html").replace("__ASSET_V__", asset_version()))
 }
 
+/// Serve the user-configured favicon from the `site_icon` KV value. The value
+/// is a data URL (`data:image/png;base64,...`) when an image is uploaded, or a
+/// short glyph (e.g. `r`) when none is set. We only serve the image form; a
+/// plain glyph falls back to the default missing-icon 204.
+async fn favicon_icon(State(state): State<SharedState>) -> Response {
+    let kv = match state.global.config_map() {
+        Ok(kv) => kv,
+        Err(_) => return StatusCode::NO_CONTENT.into_response(),
+    };
+    let Some(raw) = kv.get("site_icon") else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let Some(meta) = raw.strip_prefix("data:") else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let Some((header, b64)) = meta.split_once(";base64,") else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let mime = header.to_string();
+    ([
+        (axum::http::header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or(HeaderValue::from_static("image/x-icon"))),
+        // No-store so a favicon change is picked up without a hard refresh.
+        (CACHE_CONTROL, HeaderValue::from_static("no-store, max-age=0")),
+    ], bytes)
+        .into_response()
+}
+
 fn js_response(source: &'static str) -> Response {
     (
         [("content-type", "application/javascript; charset=utf-8")],
@@ -821,6 +852,18 @@ async fn config_view(state: &SharedState, user: &Principal) -> Result<ConfigView
         active_role_id,
     );
     view.workspace = workspace;
+    // Site branding lives in the global config KV, exposed to the topbar.
+    let kv = state.global.config_map()?;
+    view.site_title = kv
+        .get("site_title")
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "rcode".to_string());
+    view.site_icon = kv
+        .get("site_icon")
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "r".to_string());
     Ok(view)
 }
 

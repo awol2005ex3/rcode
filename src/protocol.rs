@@ -401,6 +401,10 @@ pub struct ConfigView {
     pub active_role_id: String,
     pub auto_approve: bool,
     pub env_addr: String,
+    /// Brand title shown in the topbar + browser tab ("rcode" by default).
+    pub site_title: String,
+    /// Brand logo as a data URL (image), or a short glyph if no image is set.
+    pub site_icon: String,
 }
 
 impl ConfigView {
@@ -427,6 +431,8 @@ impl ConfigView {
             active_role_id,
             auto_approve: c.auto_approve,
             env_addr: addr.to_string(),
+            site_title: String::new(),
+            site_icon: String::new(),
         }
     }
 }
@@ -650,7 +656,8 @@ pub struct SettingsView {
     pub compaction_retain_ratio: f64,
     /// Brand title shown in the topbar + browser tab ("rcode" by default).
     pub site_title: String,
-    /// Brand glyph shown in the sidebar/login marks ("r" by default).
+    /// Brand favicon: an uploaded image as a data URL, or a short glyph if none
+    /// is uploaded ("r" by default).
     pub site_icon: String,
 }
 

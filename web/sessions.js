@@ -5,20 +5,27 @@
    stream and replays the event log; cross-workspace selection activates that
    workspace. */
 
-    async function loadConfig() {
+async function loadConfig() {
   S.config = await api('/api/config');
   const c = S.config;
   $('#mode-label').textContent = c.provider === 'faux' ? 'faux · 离线演示' : 'openai · 真实模型';
   $('#mode-dot').className = `dot ${c.provider === 'faux' ? '' : 'live'}`;
-  // Apply site title/icon from config to UI immediately (consistent with settings panel)
-  if (c.site_title) {
-    const titleEl = $('#session-title');
-    if (titleEl) titleEl.textContent = c.site_title;
-    document.title = c.site_title;
-  }
-  if (c.site_icon) {
-    const markEl = $('.brand-mark');
-    if (markEl) markEl.textContent = c.site_icon;
+  // Apply site title from config to the browser tab. (The in-app topbar
+  // heading #session-title shows the current session's title, managed by
+  // sessions.js, so it is not touched here.)
+  const title = (c.site_title || 'rcode').trim() || 'rcode';
+  document.title = title;
+  // Apply site icon to the sidebar brand mark: an image (data URL) or a glyph.
+  const markEl = $('.brand-mark');
+  if (markEl && c.site_icon) {
+    if (c.site_icon.startsWith('data:')) {
+      markEl.textContent = '';
+      markEl.style.backgroundImage = `url(${c.site_icon})`;
+      markEl.style.backgroundSize = 'cover';
+    } else {
+      markEl.textContent = c.site_icon;
+      markEl.style.backgroundImage = '';
+    }
   }
   renderModelSelect(c);
   renderRoleSelect(c);

@@ -15,6 +15,7 @@
     } catch (e) {}
   </script>
   <link rel="stylesheet" href="/style.css?v=__ASSET_V__" />
+  <link rel="icon" href="/favicon.ico" />
 </head>
 <body>
   <div id="app">
@@ -253,8 +254,14 @@
                 <input id="cfg-site-title" type="text" autocomplete="off" placeholder="rcode" />
               </label>
               <label class="field">
-                <span>品牌图标<em>左上角/登录页图标显示的字符或字母</em></span>
-                <input id="cfg-site-icon" type="text" autocomplete="off" placeholder="r" />
+                <span>品牌图标<em>上传图片作为浏览器标签页图标（favicon）；不传则用文字字母</em></span>
+                <div class="icon-upload-row">
+                  <input id="cfg-site-icon" type="text" autocomplete="off" placeholder="r" style="flex:1" />
+                  <input id="cfg-site-icon-file" type="file" accept="image/*" class="hidden" />
+                  <button type="button" class="btn ghost small" id="btn-upload-icon">上传图片</button>
+                  <button type="button" class="btn ghost small" id="btn-clear-icon" title="清除已上传图片">清除</button>
+                  <img id="cfg-icon-preview" class="icon-preview" alt="" />
+                </div>
               </label>
             </div>
             <div class="field-row">
