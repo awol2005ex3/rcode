@@ -78,7 +78,7 @@ async function loadSessions() {
 function sessionItemHtml(s) {
   return `
     <div class="session-item ${s.id === S.currentId ? 'active' : ''}" data-id="${esc(s.id)}">
-      <span class="s-icon">&#9671;</span>
+      <span class="s-icon">${s.running ? '<i class="s-run"></i>' : '&#9671;'}</span>
       <span class="s-title">${esc(s.title)}</span>
       <span class="s-time">${fmtTime(s.created_at)}</span>
       <span class="s-actions">
@@ -86,6 +86,19 @@ function sessionItemHtml(s) {
         <button class="s-act delete" data-act="delete" title="删除会话">&#10005;</button>
       </span>
     </div>`;
+}
+
+// Single source of truth for the sidebar runner dots. Called on every status
+// flip (send / status events / replay_end) and by loadSessions(); cheap no-op
+// when nothing changed, so frequent status events don't re-render the list.
+function syncSessionRunning(id, running) {
+  const meta = S.sessions.find((s) => s.id === id);
+  if (!meta || !!meta.running === !!running) return;
+  meta.running = !!running;
+  const el = $$('.session-item').find((node) => node.dataset.id === id);
+  if (!el) { renderSessions(); return; }
+  const icon = el.querySelector('.s-icon');
+  if (icon) icon.innerHTML = running ? '<i class="s-run"></i>' : '&#9671;';
 }
 
 function renderSessions() {
@@ -304,6 +317,9 @@ async function sendPrompt() {
       method: 'POST',
       body: JSON.stringify({ text, images: images.map((im) => ({ data: im.data, mime_type: im.mime })) }),
     });
+    // Mark this session as running immediately so the sidebar dot shows before
+    // the first status event lands.
+    syncSessionRunning(S.currentId, true);
     // Title may have been renamed server-side; refresh the sidebar.
     setTimeout(async () => { try { await loadSessions(); } catch (_) {} }, 400);
   } catch (err) {

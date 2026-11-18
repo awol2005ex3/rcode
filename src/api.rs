@@ -1266,6 +1266,16 @@ async fn list_sessions(
     } else {
         String::new()
     };
+    // Each Session carries its live running flag in memory only (nothing is
+    // written to the session row), so enrich the persisted metas here.
+    let running_ids: std::collections::HashSet<String> = state
+        .sessions
+        .read()
+        .await
+        .iter()
+        .filter(|(_, s)| s.is_running())
+        .map(|(id, _)| id.clone())
+        .collect();
     let dbs = state.workspaces.read().await;
     let mut groups = Vec::new();
     for w in &workspaces {
@@ -1299,7 +1309,19 @@ async fn list_sessions(
             "name": w.name,
             "path": w.path,
             "active": w.id == active_id || w.id == locked_id,
-            "sessions": sessions,
+            "sessions": sessions
+                .into_iter()
+                .map(|m| json!({
+                    "id": m.id,
+                    "title": m.title,
+                    "created_at": m.created_at,
+                    "provider": m.provider,
+                    "model": m.model,
+                    "workspace_id": m.workspace_id,
+                    "workspace": m.workspace,
+                    "running": running_ids.contains(&m.id),
+                }))
+                .collect::<Vec<_>>(),
         }));
     }
     let effective_active = if locked_id.is_empty() { active_id } else { locked_id };

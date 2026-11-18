@@ -267,7 +267,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/agents` | 使所有会话的缓存 Agent 失效，下一次提问重新扫描 `.agents` 并连接 MCP |
 | POST | `/api/agents/mcp-tools` | 按需列出单个 MCP server 的工具 `{"name":"..."}`；**会实际连接**（stdio 起子进程 / HTTP 建会话），列出后立即断开。能力面板展开 MCP 行时调用 |
 | POST | `/api/workspaces/{id}/activate` | 切换当前工作区 |
-| GET | `/api/sessions` | 按工作区分组的会话列表 `{ groups, active_workspace_id }` |
+| GET | `/api/sessions` | 按工作区分组的会话列表 `{ groups, active_workspace_id }`；每个会话额外带 `running` 标志（当前 Agent 是否正在运行，来自内存状态） |
 | POST | `/api/sessions` | 在**当前工作区**新建会话，body 可选 `{"title":"..."}` |
 | PUT | `/api/sessions/{id}` | 重命名 `{"title":"..."}`（trim 后 1–80 字），返回更新后的 SessionMeta |
 | DELETE | `/api/sessions/{id}` | 删除会话（session / events / messages 三张表的对应行）；运行中会先中断并等待收尾 |

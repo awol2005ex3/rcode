@@ -134,6 +134,8 @@ function applyEvent(event) {
     S.replaying = false;
     setState(event.payload && event.payload.running ? 'running' : 'idle',
       event.payload && event.payload.running ? '运行中（已恢复）' : '空闲');
+    // Keep the sidebar dot in step with the recovered run state.
+    syncSessionRunning(S.currentId, !!(event.payload && event.payload.running));
     $('#composer-hint').textContent = 'rpi-agent · 事件流已连接';
     // The replay covers the persisted transcript, so the stats pane (which reads
     // the same rows) is now valid — refresh it only when that tab is showing.
@@ -168,6 +170,8 @@ function applyEvent(event) {
       break;
     case 'status':
       setState(p.state, p.text);
+      // Mirror the run state onto the sidebar session list.
+      syncSessionRunning(S.currentId, p.state === 'running' || p.state === 'retry');
       // status fires often (running / retry / idle); the trajectory only marks
       // turn boundaries, handled by turn_start / agent_end below.
       if (p.state === 'idle') endThinking();
