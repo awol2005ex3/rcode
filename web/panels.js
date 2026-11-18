@@ -1383,6 +1383,10 @@ function bindGitActions(pane) {
   });
   $id('git-push').onclick = (e) => {
     const st = S.gitStatus || {};
+    const remotes = st.remotes || [];
+    // Multiple remotes: let the user pick which ones to push to. A single
+    // remote (or none) keeps the old one-click flow.
+    if (remotes.length > 1) { openRemotePushPicker(); return; }
     const noUpstream = !st.upstream;
     gitAct('推送', '/api/git/push', {}, {
       confirmText: noUpstream
@@ -1447,6 +1451,82 @@ function bindGitActions(pane) {
   // Branch switcher: prompt-driven, keeps the panel lightweight.
   const switchBtn = $id('git-switch');
   if (switchBtn) switchBtn.onclick = () => openBranchSwitcher();
+}
+
+// Push to multiple remotes: checkbox picker over `git remote` names, reusing
+// the modal styles. Branch without upstream → --set-upstream per selected
+// remote (server-side). Per-remote results are shown in the notes toast.
+function openRemotePushPicker() {
+  const st = S.gitStatus || {};
+  const remotes = st.remotes || [];
+  if (!remotes.length) { appendNote('没有可用的 remote', 'error'); return; }
+  const upstream = st.upstream;
+  const options = remotes.map((r) => `
+    <label class="git-remote-row" title="推送到 ${esc(r)}">
+      <input type="checkbox" class="git-remote-check" value="${esc(r)}" checked />
+      <span class="git-remote-name">${esc(r)}</span>
+      ${r === (upstream || '').split('/')[0] ? '<span class="git-remote-up">上游</span>' : ''}
+    </label>`).join('');
+  const overlay = document.createElement('div');
+  overlay.className = 'modal';
+  overlay.innerHTML = `
+    <div class="modal-card" style="width:min(420px,92vw);">
+      <div class="modal-head">
+        <div>
+          <h2>推送到远程</h2>
+          <p>分支 ${esc(st.branch || '')}${upstream ? `（当前上游 ${esc(upstream)}）` : '（无上游，将设置跟踪）'} · 选择要推送的 remote，可多选</p>
+        </div>
+        <button class="icon-btn" title="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="git-remote-list">${options}</div>
+        <div class="git-remote-hint">将逐个推送所选 remote，其中一个失败不影响其他。</div>
+      </div>
+      <div class="modal-foot">
+        <span class="git-remote-count"></span>
+        <div style="display:flex;gap:8px;">
+          <button class="git-btn" id="git-remote-cancel">取消</button>
+          <button class="git-btn primary" id="git-remote-go">推送</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.querySelector('.icon-btn').onclick = close;
+  overlay.onclick = (e) => { if (e.target === overlay) close(); };
+  const checks = Array.from(overlay.querySelectorAll('.git-remote-check'));
+  const countEl = overlay.querySelector('.git-remote-count');
+  const syncCount = () => {
+    const n = checks.filter((c) => c.checked).length;
+    countEl.textContent = `已选 ${n}/${remotes.length} 个 remote`;
+    overlay.querySelector('#git-remote-go').disabled = !n;
+  };
+  checks.forEach((c) => { c.onchange = syncCount; });
+  syncCount();
+  overlay.querySelector('#git-remote-cancel').onclick = close;
+  overlay.querySelector('#git-remote-go').onclick = async () => {
+    const picked = checks.filter((c) => c.checked).map((c) => c.value);
+    const goBtn = overlay.querySelector('#git-remote-go');
+    goBtn.disabled = true;
+    goBtn.textContent = '推送中…';
+    try {
+      const res = await api('/api/git/push', { method: 'POST', body: JSON.stringify({ remotes: picked }) });
+      const results = res.results || [];
+      const failed = results.filter((r) => !r.ok);
+      if (failed.length) {
+        appendNote(`推送部分失败：${failed.map((r) => `${r.remote}（${r.message}）`).join('；')}`, 'error');
+      } else {
+        appendNote(`已推送到 ${picked.join('、')}`);
+      }
+      close();
+    } catch (err) {
+      appendNote(`推送失败：${err.message}`, 'error');
+      goBtn.disabled = false;
+      goBtn.textContent = '推送';
+    } finally {
+      await loadGit();
+    }
+  };
 }
 
 async function openBranchSwitcher() {

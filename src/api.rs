@@ -1829,6 +1829,14 @@ pub struct GitGenerateBody {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct GitPushBody {
+    /// Multi-remote push: the checked remotes from the panel. Empty / absent
+    /// keeps the old single-remote behavior (upstream or default remote).
+    #[serde(default)]
+    pub remotes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct GitStashBody {
     pub message: Option<String>,
     #[serde(default)]
@@ -1918,9 +1926,12 @@ async fn git_amend_check(State(state): State<SharedState>, user: CurrentUser) ->
     Ok(Json(crate::git::amend_check(&workspace).await?))
 }
 
-async fn git_push(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+async fn git_push(
+    State(state): State<SharedState>, user: CurrentUser,
+    Json(body): Json<GitPushBody>,
+) -> Result<Json<Value>, ApiError> {
     let workspace = state.workspace_for(&user.0).await?;
-    Ok(Json(crate::git::push(&workspace).await?))
+    Ok(Json(crate::git::push(&workspace, &body.remotes).await?))
 }
 
 async fn git_stash(

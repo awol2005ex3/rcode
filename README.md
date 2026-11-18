@@ -30,6 +30,7 @@
 | 会话导出 | 顶栏「导出」按钮把当前会话下载为 Markdown 文件：用户消息引用块、最终回复正文，中间的助手说明与工具调用/结果折叠进 `<details>`；数据来自 `messages` 表（Agent 的真实上下文），运行中会话导出已提交的部分 |
 | 文件拖拽引用 | 把操作系统里的文件拖进输入框（或从文件树拖文件行）会插入 `@路径` 引用：工作区内的文件用工作区相对路径，工作区外的用本地绝对路径 |
 | 登录与权限（可选） | 开关式登录：关闭时与旧版完全一致（所有人即管理员）；开启后**必须设置 admin 账号密码**。普通用户走 CAS 单点登录，管理员用**单独的密码入口**（登录页 `?admin=1` 只显示密码表单，不跳 CAS）。管理员才可看设置界面；普通用户工作区锁定在 `<临时目录>/<用户名>/workspace`。**每个用户（含 admin）只能看到自己创建的会话**，按 `session_owner` 过滤 |
+| Git 面板 | 「变更」标签内直接做日常 git 操作：暂存 / 提交（含 AI 起草提交信息）/ push / pull（`--ff-only`）/ fetch / 切分支 / stash，丢弃文件改动需二次确认；**多 remote 仓库 push 时弹层多选要推送的 remote**（逐个推送、单个失败不影响其他，无上游则逐 remote `--set-upstream`）；不提供 force push、不改写已推送历史、不写 git config |
 
 界面是 IDE 风格单页应用，提供**深色 / 浅色两套主题**（顶栏 ☀/☾ 按钮切换，选择存浏览器 localStorage，首屏由 index.html 内联脚本提前应用避免闪烁）：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件 / 统计 / 能力」五个标签页，另有设置面板（按「模型 / 工作区 / 角色 / 其他」四个标签页分组）。
 
@@ -287,6 +288,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/workspace/upload/abort` | `{"upload_id"}`；丢弃会话并删临时文件 |
 | POST | `/api/workspace/mkdir` | `{"path"}`；建目录（含缺失父目录），已存在则报错 |
 | POST | `/api/workspace/delete` | `{"path"}`；删文件或**递归**删目录，前端已二次确认；路径不存在时静默成功（幂等），禁止删工作区根 |
+| POST | `/api/git/*` | Git 面板后端：`status` / `diff` / `log` / `branches` / `amend-check` 为只读；`stage` / `commit` / `push` / `fetch` / `pull` / `stash` / `stash-pop` / `checkout` / `create-branch` / `discard` / `generate-message` / `head-message` 为变更操作。push 可选 `{"remotes":["origin","gh"]}` 多选：逐个推送并返回 `{ok, results:[{remote, ok, message}]}`，缺省时沿用上游 / 默认 remote |
 
 错误返回 `400 {"error":"..."}`；开启登录后未登录访问受保护 API 返回 `401`（前端弹登录遮罩），已登录但越权（普通用户访问 admin 接口 / 跨用户访问会话）返回 `403`。SSE 回放结束后会推一个**不写入 `events` 表**的控制事件 `replay_end`，其 `payload.running` 告诉前端当前是否仍在运行；心跳 15 秒一次。
 

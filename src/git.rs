@@ -160,6 +160,15 @@ pub async fn status(cwd: &Path) -> Result<Value> {
     let changes = parse_porcelain_v2(&porcelain);
     let dirty = changes.len();
 
+    // Remote names (order as configured) — the push picker lists these.
+    let remotes: Vec<String> = git(cwd, &["remote"])
+        .await
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+
     // Recent stashes (up to 50)
     let stash_list = git(cwd, &["stash", "list", "--format=%gd %s", "-n", "50"])
         .await.unwrap_or_default();
@@ -183,6 +192,7 @@ pub async fn status(cwd: &Path) -> Result<Value> {
         "dirty": dirty,
         "changes": changes,
         "stashes": stashes,
+        "remotes": remotes,
     }))
 }
 
@@ -492,7 +502,13 @@ pub async fn amend_check(cwd: &Path) -> Result<Value> {
 /// `git push`. A branch without an upstream (the state every just-created branch
 /// is in) is pushed with `--set-upstream <remote> <branch>`, which git itself
 /// suggests. Never force-pushes. Detached HEAD is refused.
-pub async fn push(cwd: &Path) -> Result<Value> {
+///
+/// `remotes` (the Web git panel's multi-select) overrides remote selection:
+/// each listed remote is pushed to in turn — branches with an upstream get a
+/// plain `git push <remote>`, ones without get `--set-upstream` against it.
+/// One failing remote does not abort the others; per-remote outcomes are
+/// returned so the UI can show what landed where.
+pub async fn push(cwd: &Path, remotes: &[String]) -> Result<Value> {
     let head = git(cwd, &["symbolic-ref", "-q", "HEAD"]).await;
     if head.is_err() {
         bail!("detached-head");
@@ -504,28 +520,65 @@ pub async fn push(cwd: &Path) -> Result<Value> {
         .await
         .is_ok();
 
+    // Multi-remote push: the panel hands us the checked remotes, we run one
+    // git push per remote and aggregate the results.
+    if !remotes.is_empty() {
+        let mut results: Vec<Value> = Vec::new();
+        for remote in remotes {
+            let name = remote.trim();
+            if name.is_empty() || name.contains(char::is_whitespace) || name.starts_with('-') {
+                results.push(json!({ "remote": remote, "ok": false, "message": "无效的 remote 名称" }));
+                continue;
+            }
+            let exists = git(cwd, &["remote", "get-url", name]).await.is_ok();
+            if !exists {
+                results.push(json!({ "remote": name, "ok": false, "message": "remote 不存在" }));
+                continue;
+            }
+            let args: Vec<&str> = if has_upstream {
+                vec!["push", name]
+            } else {
+                vec!["push", "--set-upstream", name, &branch]
+            };
+            match git_with_timeout(cwd, &args, GIT_NET_TIMEOUT).await {
+                Ok(out) => results.push(json!({ "remote": name, "ok": true, "message": out.trim() })),
+                Err(e) => results.push(json!({ "remote": name, "ok": false, "message": e.to_string() })),
+            }
+        }
+        let ok = results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
+        return Ok(json!({ "ok": ok, "results": results }));
+    }
+
     let out = if has_upstream {
         git_with_timeout(cwd, &["push"], GIT_NET_TIMEOUT).await?
     } else {
         // Pick the remote: remote.pushDefault -> origin -> the sole remote.
+        // Several remotes without a pushDefault bail out — the UI asks the
+        // user to pick (the multi-remote flow above).
+        let candidates = git(cwd, &["remote"]).await.unwrap_or_default();
+        let all: Vec<&str> = candidates.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
         let remote = git(cwd, &["config", "--get", "remote.pushDefault"])
             .await
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "origin".to_string());
-        let remote_exists = git(cwd, &["remote", "get-url", &remote]).await.is_ok();
-        let remote = if remote_exists {
-            remote
-        } else {
-            let list = git(cwd, &["remote"]).await.unwrap_or_default();
-            let remotes: Vec<&str> = list.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
-            if remotes.len() == 1 {
-                remotes[0].to_string()
-            } else {
-                bail!("no-remote");
-            }
-        };
+            .or_else(|| {
+                if all.iter().any(|r| *r == "origin") {
+                    Some("origin".to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                if all.len() == 1 {
+                    all[0].to_string()
+                } else {
+                    String::new()
+                }
+            });
+        if remote.is_empty() {
+            bail!("no-remote");
+        }
         git_with_timeout(cwd, &["push", "--set-upstream", &remote, &branch], GIT_NET_TIMEOUT).await?
     };
     Ok(json!({ "message": out.trim() }))
