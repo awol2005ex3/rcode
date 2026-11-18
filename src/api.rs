@@ -1003,6 +1003,12 @@ async fn put_settings(
             clamp_compaction_ratio(ratio, DEFAULT_COMPACTION_RETAIN_RATIO).to_string(),
         );
     }
+    if let Some(title) = patch.site_title {
+        kv.insert("site_title".to_string(), title.trim().to_string());
+    }
+    if let Some(icon) = patch.site_icon {
+        kv.insert("site_icon".to_string(), icon.trim().to_string());
+    }
     state
         .global
         .replace_settings(patch.models, patch.workspaces, patch.roles, kv)?;

@@ -451,6 +451,10 @@ pub struct ConfigPatch {
     pub compaction_enabled: Option<bool>,
     pub compaction_threshold_ratio: Option<f64>,
     pub compaction_retain_ratio: Option<f64>,
+    #[serde(default)]
+    pub site_title: Option<String>,
+    #[serde(default)]
+    pub site_icon: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -644,6 +648,10 @@ pub struct SettingsView {
     pub compaction_enabled: bool,
     pub compaction_threshold_ratio: f64,
     pub compaction_retain_ratio: f64,
+    /// Brand title shown in the topbar + browser tab ("rcode" by default).
+    pub site_title: String,
+    /// Brand glyph shown in the sidebar/login marks ("r" by default).
+    pub site_icon: String,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -678,4 +686,8 @@ pub struct SettingsPatch {
     pub compaction_enabled: Option<bool>,
     pub compaction_threshold_ratio: Option<f64>,
     pub compaction_retain_ratio: Option<f64>,
+    #[serde(default)]
+    pub site_title: Option<String>,
+    #[serde(default)]
+    pub site_icon: Option<String>,
 }

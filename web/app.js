@@ -147,7 +147,8 @@ function bindUI() {
   if (logoutBtn) logoutBtn.onclick = adminLogout;
   $('#btn-close-settings').onclick = () => $('#settings').classList.add('hidden');
   $('#btn-save-settings').onclick = saveSettings;
-  $('#settings').onclick = (e) => { if (e.target.id === 'settings') $('#settings').classList.add('hidden'); };
+  // No click-outside-to-close: accidental clicks on the backdrop would discard
+  // an unsaved settings form. Close only via ✕ / Escape / successful save.
   $('#prompt').onkeydown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
   };

@@ -227,7 +227,9 @@ impl GlobalDb {
                 )?;
             }
             conn.execute(
-                "INSERT OR IGNORE INTO config (key,value) VALUES ('active_model_id','m-faux')",
+                "INSERT OR IGNORE INTO config (key,value) VALUES ('active_model_id','m-faux'),
+    ('site_title','rcode'),
+    ('site_icon','r')",
                 [],
             )?;
         }
@@ -252,7 +254,9 @@ impl GlobalDb {
                 |r| r.get(0),
             )?;
             conn.execute(
-                "INSERT OR IGNORE INTO config (key,value) VALUES ('active_workspace_id',?1)",
+                "INSERT OR IGNORE INTO config (key,value) VALUES ('active_workspace_id',?1),
+    ('site_title','rcode'),
+    ('site_icon','r')",
                 params![wid],
             )?;
         }
@@ -288,6 +292,8 @@ impl GlobalDb {
                 _ => (DEFAULT_ROLE_ID.to_string(), DEFAULT_SYSTEM_PROMPT.to_string()),
             };
             upsert_kv(&conn, "active_role_id", &active_id)?;
+            upsert_kv(&conn, "site_title", &"rcode".to_string())?;
+            upsert_kv(&conn, "site_icon", &"r".to_string())?;
             upsert_kv(&conn, "system_prompt", &prompt)?;
         }
         let has_active_role: bool = conn.query_row(
@@ -781,6 +787,16 @@ impl GlobalDb {
                 "compaction_retain_ratio",
                 DEFAULT_COMPACTION_RETAIN_RATIO,
             ),
+            site_title: kv
+                .get("site_title")
+                .filter(|v| !v.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| "rcode".to_string()),
+            site_icon: kv
+                .get("site_icon")
+                .filter(|v| !v.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| "r".to_string()),
         })
     }
 

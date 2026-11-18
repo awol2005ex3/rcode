@@ -5,11 +5,21 @@
    stream and replays the event log; cross-workspace selection activates that
    workspace. */
 
-async function loadConfig() {
+    async function loadConfig() {
   S.config = await api('/api/config');
   const c = S.config;
   $('#mode-label').textContent = c.provider === 'faux' ? 'faux · 离线演示' : 'openai · 真实模型';
   $('#mode-dot').className = `dot ${c.provider === 'faux' ? '' : 'live'}`;
+  // Apply site title/icon from config to UI immediately (consistent with settings panel)
+  if (c.site_title) {
+    const titleEl = $('#session-title');
+    if (titleEl) titleEl.textContent = c.site_title;
+    document.title = c.site_title;
+  }
+  if (c.site_icon) {
+    const markEl = $('.brand-mark');
+    if (markEl) markEl.textContent = c.site_icon;
+  }
   renderModelSelect(c);
   renderRoleSelect(c);
 }
