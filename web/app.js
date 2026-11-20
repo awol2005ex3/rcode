@@ -13,7 +13,6 @@ function bindUI() {
     const el = $$('.session-item').find((node) => node.dataset.id === S.currentId);
     if (meta && el) startRename(el, meta);
   };
-  $('#refresh-tree').onclick = loadTree;
   // Upload input: hidden in index.html, opened by the files-pane toolbar button.
   // change fires once per selection; reassigning value lets the same file be
   // picked again after a successful upload.
@@ -233,6 +232,9 @@ function bindUI() {
   // `@path` reference (workspace-relative when possible) so the agent knows
   // which files the task is about.
   bindPromptDrop();
+  // Drag files/directories from the OS file explorer into the files pane
+  // to upload them to the workspace, preserving directory structure.
+  bindFileDrop();
   // File-preview selection → "@path:line" reference toolbar (see panels.js).
   bindPreviewSelectionGlobal();
   $$('.tab').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
@@ -249,7 +251,7 @@ function bindUI() {
 
 // ── drag-and-drop files into the prompt box ───────────────────────────────
 // Turn a dropped OS file into an `@path` reference. Prefers the file's full
-// local path (available in Electron/Chromium via `file.path`); when it falls
+// path (available in Electron/Chromium via `file.path`); when it falls
 // inside the active workspace we emit the workspace-relative path so it works
 // with the read tool (absolute paths are rejected server-side). Otherwise the
 // absolute path is kept, and as a last resort just the file name.
@@ -288,7 +290,9 @@ function bindPromptDrop() {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
   });
-  box.addEventListener('dragleave', () => {
+  box.addEventListener('dragleave', (e) => {
+    // Only decrement if leaving the box itself
+    if (!e.target.closest('.composer-box')) return;
     if (--depth <= 0) { depth = 0; box.classList.remove('drop-target'); }
   });
   box.addEventListener('drop', (e) => {
@@ -316,6 +320,121 @@ function bindPromptDrop() {
   });
 }
 
+
+// ── drag-and-drop files into the files pane (upload to workspace) ──────────
+// Drops onto the files pane upload files/directories into the workspace
+// at the current upload target directory, preserving the directory structure.
+function bindFileDrop() {
+  const zone = document.querySelector('#pane-files');
+  if (!zone) return;
+  let depth = 0;
+  const hasDrop = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  zone.addEventListener('dragenter', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    depth++;
+    zone.classList.add('drag-over');
+  });
+  zone.addEventListener('dragover', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  zone.addEventListener('dragleave', (e) => {
+    // Only decrement if leaving the zone itself
+    if (!e.target.closest('#pane-files')) return;
+    if (--depth <= 0) { depth = 0; zone.classList.remove('drag-over'); }
+  });
+  zone.addEventListener('drop', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    depth = 0;
+    zone.classList.remove('drag-over');
+    const items = Array.from(e.dataTransfer.items || []).filter((it) => it.kind === 'file');
+    if (!items.length) return;
+    if (typeof flattenDroppedItems === 'function' && typeof handleDropUpload === 'function') {
+      flattenDroppedItems(items).then((flattened) => handleDropUpload(flattened));
+    }
+  });
+}
+
+// ── global drag-and-drop overlay ───────────────────────────────────────────
+// Shows a full-screen overlay when files are dragged over the app, so drops
+// work regardless of which tab is active.
+function bindGlobalDropOverlay() {
+  let depth = 0;
+  let isActive = false;
+  const overlay = document.createElement('div');
+  overlay.id = 'global-drop-overlay';
+  overlay.innerHTML = '<div class="drop-hint">释放以上传到工作区</div>';
+  overlay.style.display = 'none';
+  document.body.appendChild(overlay);
+
+  // Ensure overlay is hidden on page load (in case of any race conditions)
+  overlay.style.display = 'none';
+
+  const hasDrop = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+
+  const showOverlay = () => {
+    if (depth > 0) {
+      isActive = true;
+      overlay.style.display = 'flex';
+    }
+  };
+  const hideOverlay = () => {
+    depth = 0;
+    isActive = false;
+    overlay.style.display = 'none';
+  };
+
+  // Only respond to actual file drags, not other drag types
+  document.addEventListener('dragenter', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    depth++;
+    showOverlay();
+  });
+  document.addEventListener('dragover', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  document.addEventListener('dragleave', (e) => {
+    if (!hasDrop(e)) return;
+    depth--;
+    if (depth <= 0) {
+      depth = 0;
+      isActive = false;
+      overlay.style.display = 'none';
+    }
+  });
+  // dragend fires when the drag operation completes (regardless of drop target)
+  document.addEventListener('dragend', () => {
+    depth = 0;
+    isActive = false;
+    overlay.style.display = 'none';
+  });
+  document.addEventListener('drop', (e) => {
+    if (!hasDrop(e)) return;
+    e.preventDefault();
+    depth = 0;
+    isActive = false;
+    overlay.style.display = 'none';
+    const items = Array.from(e.dataTransfer.items || []).filter((it) => it.kind === 'file');
+    if (!items.length) return;
+    if (typeof flattenDroppedItems === 'function' && typeof handleDropUpload === 'function') {
+      flattenDroppedItems(items).then((flattened) => handleDropUpload(flattened));
+    }
+  });
+
+  // Click on overlay cancels the drop and hides it
+  overlay.addEventListener('click', () => {
+    depth = 0;
+    isActive = false;
+    overlay.style.display = 'none';
+  });
+}
+
 async function init() {
   console.log('[AUTH-DBG] init start, url=', window.location.href);
   // CAS may append a one-shot ?ticket= to the root URL (service="/"). Hand it
@@ -324,6 +443,8 @@ async function init() {
   bindUI();
   bindSuggestions();
   bindLayout();
+  bindFileDrop();
+  bindGlobalDropOverlay();
   // Identity first: when login is enabled, nothing else is fetched until the
   // user signs in. Regular users get a CAS entry point, admin a separate
   // password form — see login.js.

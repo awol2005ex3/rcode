@@ -30,7 +30,7 @@ const EMPTY_HTML = `
 const S = {
   sessions: [], groups: [], activeWorkspaceId: '', currentId: null,
   es: null, lastSeq: 0, config: null, settings: null,
-  busy: false, tab: 'timeline', streaming: null, replaying: true,
+  busy: false, tab: 'files', streaming: null, replaying: true,
   settingsTab: 'models',
   tools: [], toolIndex: new Map(), approvals: new Map(), diffs: [],
   // Structured interaction state, driven by the event stream so replay works.

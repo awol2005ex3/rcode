@@ -266,9 +266,7 @@ function treeRows(items, depth) {
 
 function renderTree() {
   const html = treeRows(S.tree, 0) || '<div class="pane-empty">工作区为空</div>';
-  const side = $('#side-tree');
   const pane = $('#pane-tree');
-  if (side) side.innerHTML = html;
   if (pane) pane.innerHTML = html;
 }
 
@@ -317,6 +315,7 @@ async function loadTree() {
       </div>
       <div class="upload-target" id="upload-target"></div>
       <div id="upload-progress" class="upload-progress hidden"></div>
+      <div class="drop-hint">释放以上传到工作区</div>
       <div id="pane-tree"></div>
       <div class="file-preview" id="file-preview"><div class="fp-path">点击任意文件预览内容</div></div>`;
     const up = $('#btn-upload-file');
@@ -329,9 +328,7 @@ async function loadTree() {
     renderTree();
   } catch (err) {
     const msg = `<div class="pane-empty">${esc(err.message)}</div>`;
-    const side = $('#side-tree');
     const pane = $('#pane-tree');
-    if (side) side.innerHTML = msg;
     if (pane) pane.innerHTML = msg;
   }
 }
@@ -670,6 +667,42 @@ async function chunkedUpload(file, dir, overwrite = false) {
   }
 }
 
+/// Recursively read a FileSystemDirectoryEntry into a flat list of {file, rel}
+/// objects where `rel` is the path relative to the dropped directory root.
+async function readDirectoryEntry(entry, rel = '') {
+  const out = [];
+  if (entry.isFile) {
+    const file = await new Promise((resolve) => entry.file((f) => resolve(f)));
+    out.push({ file, rel });
+  } else if (entry.isDirectory) {
+    const reader = entry.createReader();
+    const entries = await new Promise((resolve) => reader.readEntries(resolve));
+    for (const child of entries) {
+      const childRel = rel ? `${rel}/${child.name}` : child.name;
+      out.push(...(await readDirectoryEntry(child, childRel)));
+    }
+  }
+  return out;
+}
+
+/// Flatten a DataTransferItemList into a flat list of {file, rel} objects,
+/// preserving directory structure via webkitRelativePath or FileSystemEntry API.
+async function flattenDroppedItems(items) {
+  const out = [];
+  for (const item of items) {
+    if (item.kind === 'file') {
+      const entry = item.webkitGetAsEntry();
+      if (entry) {
+        out.push(...(await readDirectoryEntry(entry, '')));
+      } else {
+        const file = item.getAsFile();
+        if (file) out.push({ file, rel: file.name });
+      }
+    }
+  }
+  return out;
+}
+
 /// Handle the file-upload-input change event: upload each selected file into
 /// the target directory sequentially, then refresh the tree.
 async function handleFileUpload(files) {
@@ -692,6 +725,39 @@ async function handleFileUpload(files) {
   }
   await loadTree();
   // Re-select the upload target dir after refresh so it stays where the user aimed.
+  if (dir) {
+    S.uploadDir = dir;
+    renderUploadTarget();
+  }
+}
+
+/// Handle a drag-and-drop upload: each dropped file lands at
+/// `dir/rel` where `rel` preserves the directory structure from the drop.
+/// If nothing is selected on the files pane, the drop goes to the workspace root.
+async function handleDropUpload(items) {
+  const list = Array.from(items || []).filter((i) => i);
+  if (!list.length) return;
+  const dir = currentUploadDir();
+  let uploaded = 0;
+  let skipped = 0;
+  for (const { file, rel } of list) {
+    const targetPath = dir ? `${dir}/${rel}` : rel;
+    const exists = await fileExists(targetPath);
+    let overwrite = false;
+    if (exists) {
+      const choice = confirm(`目标已存在「${targetPath}」，是否覆盖？\n点击取消则跳过此文件。`);
+      if (!choice) { skipped++; continue; }
+      overwrite = true;
+    }
+    try {
+      await chunkedUpload(file, dir, overwrite);
+      uploaded++;
+    } catch (_) { /* error already shown by chunkedUpload */ }
+  }
+  if (uploaded || skipped) {
+    appendNote(`已上传 ${uploaded} 个文件${skipped ? `，跳过 ${skipped} 个` : ''}`);
+  }
+  await loadTree();
   if (dir) {
     S.uploadDir = dir;
     renderUploadTarget();
