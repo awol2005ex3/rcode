@@ -550,6 +550,128 @@ pub struct UploadIdBody {
 }
 
 // ---------------------------------------------------------------------------
+// managed MCP / Skills (config.sqlite `mcp` / `skills` + version tables)
+// ---------------------------------------------------------------------------
+
+/// One managed MCP server entry (`mcp` table). `config` is the per-server JSON
+/// object (`command`/`args`/`env`/`disabled` or `url`/`headers`), identical in
+/// shape to one entry of `.agents/mcp.json` — reusing the external config shape
+/// means an admin can copy a block straight out of an existing `mcp.json`.
+/// `env` / `headers` may carry secrets and are never echoed to the browser.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpEntry {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub config: Value,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub active_version: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// One managed Skill entry (`skills` table). `path` points at the skill folder
+/// on disk and is the import source + bundled-file root; the authoritative
+/// `SKILL.md` body lives in the `skill_versions` snapshot so rolling back never
+/// rewrites (or depends on) the file on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillEntry {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub active_version: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// A point-in-time snapshot: one row of `mcp_versions` / `skill_versions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityVersion {
+    pub version: i64,
+    pub note: String,
+    pub created_at: i64,
+    pub created_by: String,
+}
+
+/// Browser-facing view of a managed MCP server. Secrets in `config` are
+/// redacted with the same `"-keep"/clear` contract as the model API key: a
+/// returned object never contains the plaintext, and an incoming `config`
+/// where `env`/`headers` values are `"-keep"` keeps the stored secret.
+#[derive(Debug, Clone, Serialize)]
+pub struct McpView {
+    pub id: String,
+    pub name: String,
+    pub config: Value,
+    pub enabled: bool,
+    pub active_version: i64,
+    pub updated_at: i64,
+}
+
+/// Browser-facing view of a managed Skill.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillView {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub enabled: bool,
+    pub active_version: i64,
+    pub updated_at: i64,
+}
+
+/// Import/create/update payload for a managed MCP server.
+#[derive(Debug, Deserialize)]
+pub struct McpUpsertBody {
+    pub id: Option<String>,
+    pub name: String,
+    pub config: Value,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Import/create/update payload for a managed Skill.
+#[derive(Debug, Deserialize)]
+pub struct SkillUpsertBody {
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: String,
+    /// Explicit body override (import without a reachable `path`). When absent
+    /// the `SKILL.md` at `path` is read.
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RollbackBody {
+    pub version: i64,
+}
+
+/// Toggle one user's grant on one managed capability.
+#[derive(Debug, Deserialize)]
+pub struct GrantBody {
+    pub kind: String, // "mcp" | "skill"
+    pub cap_id: String,
+    pub username: String,
+    pub allowed: bool,
+}
+
+// ---------------------------------------------------------------------------
 // settings: rows of the global config.sqlite
 // ---------------------------------------------------------------------------
 

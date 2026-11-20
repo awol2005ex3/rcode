@@ -121,6 +121,102 @@ fn string_vec(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Parse both `.agents/mcp.json` roots and merge in the SQLite-managed servers.
+/// Missing files are normal; malformed entries are reported instead of aborting
+/// the whole Agent build.
+///
+/// The `managed` slice carries servers stored in `config.sqlite` (added through
+/// the Web admin panel). Precedence is workspace `.agents` > user `.agents` >
+/// managed: hand-edited `.agents` files stay authoritative over the panel, and
+/// managed rows never write back to disk. A managed server whose name collides
+/// with a `.agents` server of the same name is shadowed by that file entry.
+pub fn load_configs_with_managed(
+    workspace: &Path,
+    managed: &[crate::protocol::McpEntry],
+) -> (BTreeMap<String, ServerConfig>, Vec<String>) {
+    let (mut by_name, mut errors) = {
+        let (configs, errs) = load_configs(workspace);
+        let map: BTreeMap<String, ServerConfig> =
+            configs.into_iter().map(|c| (c.name.clone(), c)).collect();
+        (map, errs)
+    };
+    for entry in managed {
+        if !entry.enabled {
+            continue;
+        }
+        // Managed rows are only reachable when the same name isn't already
+        // provided by a `.agents` file (those win, matching invariant 23).
+        if by_name.contains_key(&entry.name) {
+            continue;
+        }
+        let mut entry_errors = Vec::new();
+        match parse_server_object(&entry.name, "managed", &entry.config, &mut entry_errors) {
+            Some(transport) => {
+                by_name.insert(
+                    entry.name.clone(),
+                    ServerConfig {
+                        name: entry.name.clone(),
+                        source: "managed",
+                        disabled: entry
+                            .config
+                            .get("disabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        transport,
+                    },
+                );
+            }
+            None => {
+                if entry.config.get("type").and_then(Value::as_str) == Some("sse") {
+                    errors.push(format!(
+                        "MCP `{}` 使用旧版 SSE transport（需要独立事件通道），暂不支持，已跳过",
+                        entry.name
+                    ));
+                } else {
+                    errors.push(format!("MCP `{}` 配置缺少 command 或 url，已跳过", entry.name));
+                }
+            }
+        }
+    }
+    (by_name, errors)
+}
+
+/// Parse one server object into a `Transport`, or `None` when it is not
+/// connectable. Used by both the `.agents` file path and the managed rows so
+/// the two accept the identical config shape.
+fn parse_server_object(
+    name: &str,
+    _source: &str,
+    obj: &Value,
+    _errors: &mut Vec<String>,
+) -> Option<Transport> {
+    let Some(map) = obj.as_object() else { return None };
+    let _disabled = map.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+    let server_type = map
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some(url) = obj.get("url").and_then(Value::as_str) {
+        if server_type == "sse" {
+            return None;
+        }
+        return Some(Transport::Http {
+            url: url.to_string(),
+            headers: string_map(obj.get("headers")),
+        });
+    }
+    if let Some(command) = obj.get("command").and_then(Value::as_str) {
+        return Some(Transport::Stdio {
+            command: command.to_string(),
+            args: string_vec(obj.get("args")),
+            env: string_map(obj.get("env")),
+        });
+    }
+    let _ = name;
+    None
+}
+
 /// Parse both files. Missing files are normal; malformed entries are reported
 /// instead of aborting the whole Agent build.
 pub fn load_configs(workspace: &Path) -> (Vec<ServerConfig>, Vec<String>) {
@@ -791,11 +887,15 @@ async fn connect_one(
 }
 
 /// Connect all servers in parallel; one broken server never blocks the rest.
-pub async fn connect_servers(
+/// This variant merges the admin-managed MCP rows from `config.sqlite` on top
+/// of the file-based discovery (workspace > user > managed).
+pub async fn connect_servers_with_managed(
     workspace: &Path,
     timeout: Duration,
+    managed: &[crate::protocol::McpEntry],
 ) -> (Vec<McpTool>, Vec<Value>, Vec<String>) {
-    let (configs, mut errors) = load_configs(workspace);
+    let (map, mut errors) = load_configs_with_managed(workspace, managed);
+    let configs: Vec<ServerConfig> = map.into_values().collect();
     let cwd = workspace.to_path_buf();
     let results = futures_util::future::join_all(configs.into_iter().map(|config| {
         let cwd = cwd.clone();

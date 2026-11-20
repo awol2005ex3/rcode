@@ -29,8 +29,20 @@ pub async fn load(
     workspace: &Path,
     runtime: &ToolRuntime,
     connect_timeout: Duration,
+    managed_mcp: &[crate::protocol::McpEntry],
+    managed_skills: &[crate::skills::Skill],
 ) -> Capabilities {
-    let skills = Arc::new(skills::discover(workspace));
+    let mut skills = Arc::new(skills::discover(workspace));
+    if !managed_skills.is_empty() {
+        let mut merged: Vec<crate::skills::Skill> = (*skills).clone();
+        for ms in managed_skills {
+            // File-based wins on name collision (invariant 23).
+            if !merged.iter().any(|s| s.name == ms.name) {
+                merged.push(ms.clone());
+            }
+        }
+        skills = Arc::new(merged);
+    }
     let system_prompt = skills::prompt_section(&skills);
     let skill_names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
 
@@ -40,7 +52,8 @@ pub async fn load(
         extra_tools.push(Arc::new(SkillTool::new(skills.clone())));
     }
 
-    let (mcp_tools, servers, errors) = mcp::connect_servers(workspace, connect_timeout).await;
+    let (mcp_tools, servers, errors) =
+        mcp::connect_servers_with_managed(workspace, connect_timeout, managed_mcp).await;
     let mcp_names: Vec<String> = mcp_tools.iter().map(|tool| tool.name()).collect();
     for tool in mcp_tools {
         // MCP servers are arbitrary external processes/endpoints: every call

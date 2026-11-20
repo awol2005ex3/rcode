@@ -62,6 +62,12 @@ const S = {
   gitStatus: null, gitLog: [],
   // Frontend plugins are loaded at boot; renderers register on RcodePlugins.
   plugins: [],
+  // Managed capabilities (admin panel): the loaded list plus any in-progress
+  // version-history panel. Populated on demand when the admin opens the
+  // MCP / Skills / 授权 settings tabs.
+  managed: { mcp: [], skills: [], grants: [] },
+  versionPanel: null,
+  grantUser: '',
 };
 
 // ── helpers ────────────────────────────────────────────────────────────────

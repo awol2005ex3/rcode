@@ -91,6 +91,25 @@ function bindUI() {
     });
     renderSettingsList();
   };
+  // Managed-capability add buttons: append a blank card to the relevant list
+  // and switch to that tab so the admin can fill it in. Saving goes through
+  // the dedicated endpoint (not the whole-settings 保存配置 footer).
+  $('#add-mcp').onclick = () => {
+    S.managed.mcp = S.managed.mcp || [];
+    S.managed.mcp.push({
+      id: '', name: '新 MCP', config: { command: '' }, enabled: true,
+      active_version: 0, updated_at: 0, note: '',
+    });
+    renderMcpList();
+  };
+  $('#add-skill').onclick = () => {
+    S.managed.skills = S.managed.skills || [];
+    S.managed.skills.push({
+      id: '', name: '新技能', path: '', description: '', enabled: true,
+      active_version: 0, updated_at: 0, note: '',
+    });
+    renderSkillList();
+  };
   const casTest = $('#btn-cas-test');
   if (casTest) casTest.onclick = async () => {
     const status = $('#cas-test-status');

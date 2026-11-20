@@ -30,11 +30,10 @@ use crate::events::EventBus;
 use crate::protocol::{
     AnswerRequest, AppConfig, ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
-    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery, PathBody, PathQuery,
-    PromptRequest, PromptImage, RenameSessionRequest, SessionMeta, SettingsPatch, SettingsView,
-    SinceQuery, UploadIdBody, UploadInitBody, WireEvent,
-    clamp_compaction_ratio, clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs,
-    now_ms,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery, GrantBody, McpUpsertBody,
+    PathBody, PathQuery, PromptRequest, PromptImage, RenameSessionRequest, RollbackBody, SessionMeta,
+    SettingsPatch, SettingsView, SinceQuery, SkillUpsertBody, UploadIdBody, UploadInitBody, WireEvent,
+    clamp_compaction_ratio, clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
 };
 use crate::session::{Session, SharedConfig, SharedFlag};
 use crate::store::{GlobalDb, WorkspaceDb};
@@ -222,6 +221,17 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/roles/reset", axum::routing::post(reset_roles))
         .route("/api/agents", get(get_agents).post(reload_agents))
         .route("/api/agents/mcp-tools", axum::routing::post(list_mcp_tools))
+        .route("/api/capabilities/mcp", axum::routing::get(list_managed_mcp).post(upsert_managed_mcp))
+        .route("/api/capabilities/mcp/{id}", axum::routing::delete(delete_managed_mcp))
+        .route("/api/capabilities/mcp/{id}/versions", axum::routing::get(list_mcp_versions))
+        .route("/api/capabilities/mcp/{id}/versions/{version}", axum::routing::get(get_mcp_version))
+        .route("/api/capabilities/mcp/{id}/rollback", axum::routing::post(rollback_managed_mcp))
+        .route("/api/capabilities/skills", axum::routing::get(list_managed_skills).post(upsert_managed_skill))
+        .route("/api/capabilities/skills/{id}", axum::routing::delete(delete_managed_skill))
+        .route("/api/capabilities/skills/{id}/versions", axum::routing::get(list_skill_versions))
+        .route("/api/capabilities/skills/{id}/versions/{version}", axum::routing::get(get_skill_version))
+        .route("/api/capabilities/skills/{id}/rollback", axum::routing::post(rollback_managed_skill))
+        .route("/api/capabilities/grants", axum::routing::get(list_grants).post(set_grant))
         .route("/api/plugins", get(get_plugins))
         .route("/api/plugins/asset", get(get_plugin_asset))
         .route(
@@ -330,6 +340,7 @@ async fn auth_gate(State(state): State<SharedState>, mut req: Request, next: Nex
         || path == "/api/auth/settings"
         || path == "/api/roles/reset"
         || path == "/api/agents/mcp-tools"
+        || path.starts_with("/api/capabilities/")
         || (path == "/api/config" && req.method() == axum::http::Method::PUT)
         || (path == "/api/agents" && req.method() == axum::http::Method::POST)
         || (path.starts_with("/api/workspaces/") && path.ends_with("/activate"));
@@ -1179,9 +1190,17 @@ async fn get_plugin_asset(
 
 async fn get_agents(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     let workspace = state.workspace_for(&user.0).await?;
-    Ok(Json(crate::capabilities::report(&workspace)))
+    let mut report = crate::capabilities::report(&workspace);
+    // Filter the report for regular users: only the managed MCP servers and
+    // skills they've been granted show up. Admins (and installs with auth off)
+    // see everything.
+    filter_report_for_user(&state, &user.0, &mut report).await;
+    Ok(Json(report))
 }
 
+/// Regular users only see the `.agents` file entries (those are not
+/// authorisable per the product rule) plus the admin-panel MCP servers and
+/// skills they've been granted. The admin always sees the full picture.
 /// Drop every cached Agent. The next prompt re-scans `.agents`, rebuilds the
 /// tool set and reconnects MCP servers — no service restart required.
 async fn reload_agents(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
@@ -1213,6 +1232,323 @@ async fn list_mcp_tools(
         .await
         .map_err(anyhow::Error::msg)?;
     Ok(Json(json!({ "name": name, "tools": tools })))
+}
+
+async fn filter_report_for_user(state: &SharedState, user: &Principal, report: &mut Value) {
+    let enforced = state.auth.read().await.enabled;
+    if !enforced || user.is_admin() {
+        return;
+    }
+    let allowed_mcp = state
+        .global
+        .grants_for_user(&user.username, "mcp")
+        .unwrap_or_default();
+    let allowed_skill = state
+        .global
+        .grants_for_user(&user.username, "skill")
+        .unwrap_or_default();
+    let global_mcp = state.global.mcp_list().unwrap_or_default();
+    let global_skills = state.global.skills_list().unwrap_or_default();
+    if let Some(list) = report.get_mut("mcp_servers").and_then(Value::as_array_mut) {
+        list.retain(|v| {
+            let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+            global_mcp
+                .iter()
+                .any(|m| m.enabled && m.name == name && allowed_mcp.iter().any(|id| id == &m.id))
+        });
+    }
+    if let Some(list) = report.get_mut("skills").and_then(Value::as_array_mut) {
+        // Keep workspace/user `.agents` skills visible (the rule explicitly
+        // excludes those from authorisation), hide any that collide with an
+        // unauthorised managed skill by name.
+        list.retain(|v| {
+            let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+            !global_skills.iter().any(|s| {
+                s.name == name && !allowed_skill.iter().any(|id| id == &s.id)
+            })
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// managed capabilities (config.sqlite `mcp` + `skills` tables)
+// ---------------------------------------------------------------------------
+
+/// The stored config with secrets masked. `env`/`headers` values become
+/// `"-keep"` so the browser resends them unchanged; an explicit `"-clear"` in
+/// the incoming payload drops the secret.
+fn redact_mcp_config(config: &Value) -> Value {
+    let mut out = config.clone();
+    if let Some(obj) = out.as_object_mut() {
+        for key in ["env", "headers"] {
+            if let Some(Value::Object(map)) = obj.get_mut(key) {
+                for (_, value) in map.iter_mut() {
+                    if let Some(s) = value.as_str() {
+                        if !s.trim().is_empty() {
+                            *value = Value::String("-keep".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn list_managed_mcp(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let list = state.global.mcp_list()?;
+    let items: Vec<Value> = list
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "name": m.name,
+                "config": redact_mcp_config(&m.config),
+                "enabled": m.enabled,
+                "active_version": m.active_version,
+                "updated_at": m.updated_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn upsert_managed_mcp(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Json(body): Json<McpUpsertBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.name.trim().is_empty() {
+        return Err(ApiError::bad(anyhow!("MCP 名称不能为空")));
+    }
+    // `"-clear"` in any env/headers slot drops the secret entirely.
+    let mut config = body.config.clone();
+    if let Some(obj) = config.as_object_mut() {
+        for key in ["env", "headers"] {
+            if let Some(Value::Object(map)) = obj.get_mut(key) {
+                let to_clear: Vec<String> = map
+                    .iter()
+                    .filter(|(_, v)| v.as_str() == Some("-clear"))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in to_clear {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+    let id = state
+        .global
+        .mcp_upsert(
+            body.id.clone(),
+            &body.name,
+            &config,
+            body.enabled,
+            &body.note,
+            &user.0.username,
+        )?;
+    // Any change to the managed set invalidates every cached Agent so the next
+    // prompt picks up the new tool list (invariant 5).
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        session.invalidate().await;
+    }
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+async fn delete_managed_mcp(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state.global.mcp_delete(&id)?;
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        session.invalidate().await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_mcp_versions(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let versions = state.global.mcp_versions(&id)?;
+    Ok(Json(json!({ "versions": versions })))
+}
+
+async fn get_mcp_version(
+    State(state): State<SharedState>,
+    Path((id, version)): Path<(String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    let config = state
+        .global
+        .mcp_version_config(&id, version)?
+        .ok_or_else(|| ApiError::bad(anyhow!("版本 {version} 不存在")))?;
+    Ok(Json(json!({
+        "version": version,
+        "config": redact_mcp_config(&config),
+    })))
+}
+
+async fn rollback_managed_mcp(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    user: CurrentUser,
+    Json(body): Json<RollbackBody>,
+) -> Result<Json<Value>, ApiError> {
+    state.global.mcp_rollback(&id, body.version, &user.0.username)?;
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        session.invalidate().await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Build the on-disk-facing `Skill` struct from a stored snapshot.
+fn skill_from_entry(
+    entry: &crate::protocol::SkillEntry,
+    body: String,
+) -> crate::skills::Skill {
+    let path = PathBuf::from(&entry.path);
+    crate::skills::Skill {
+        name: entry.name.clone(),
+        description: entry.description.clone(),
+        body,
+        dir: path.clone(),
+        file: path.join("SKILL.md"),
+        source: "managed",
+    }
+}
+
+async fn list_managed_skills(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let list = state.global.skills_list()?;
+    let items: Vec<Value> = list
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "path": s.path,
+                "description": s.description,
+                "enabled": s.enabled,
+                "active_version": s.active_version,
+                "updated_at": s.updated_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn upsert_managed_skill(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Json(body): Json<SkillUpsertBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.name.trim().is_empty() {
+        return Err(ApiError::bad(anyhow!("技能名称不能为空")));
+    }
+    // Authoritative body: explicit override wins, otherwise read `SKILL.md` at
+    // the given `path`.
+    let body_text = match body.body.clone() {
+        Some(b) => b,
+        None => {
+            let path = PathBuf::from(&body.path).join("SKILL.md");
+            std::fs::read_to_string(&path)
+                .map_err(|err| anyhow!("读取 {path:?} 失败：{err}"))?
+        }
+    };
+    let description = body
+        .description
+        .clone()
+        .unwrap_or_default();
+    let id = state.global.skill_upsert(
+        body.id.clone(),
+        &body.name,
+        &body.path,
+        &description,
+        &body_text,
+        body.enabled,
+        &body.note,
+        &user.0.username,
+    )?;
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        session.invalidate().await;
+    }
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+async fn delete_managed_skill(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state.global.skill_delete(&id)?;
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        session.invalidate().await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_skill_versions(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let versions = state.global.skill_versions(&id)?;
+    Ok(Json(json!({ "versions": versions })))
+}
+
+async fn get_skill_version(
+    State(state): State<SharedState>,
+    Path((id, version)): Path<(String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    let body = state
+        .global
+        .skill_version_body(&id, version)?
+        .ok_or_else(|| ApiError::bad(anyhow!("版本 {version} 不存在")))?;
+    Ok(Json(json!({ "version": version, "body": body })))
+}
+
+async fn rollback_managed_skill(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    user: CurrentUser,
+    Json(body): Json<RollbackBody>,
+) -> Result<Json<Value>, ApiError> {
+    state.global.skill_rollback(&id, body.version, &user.0.username)?;
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        session.invalidate().await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_grants(State(state): State<SharedState>) -> Result<Json<Value>, ApiError> {
+    let all = state.global.grants_all()?;
+    let rows: Vec<Value> = all
+        .into_iter()
+        .map(|(username, kind, cap_id)| json!({ "username": username, "kind": kind, "cap_id": cap_id }))
+        .collect();
+    Ok(Json(json!({ "grants": rows })))
+}
+
+async fn set_grant(
+    State(state): State<SharedState>,
+    Json(body): Json<GrantBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(body.kind.as_str(), "mcp" | "skill") {
+        return Err(ApiError::bad(anyhow!("kind 必须是 mcp 或 skill")));
+    }
+    if body.username.trim().is_empty() {
+        return Err(ApiError::bad(anyhow!("username 不能为空")));
+    }
+    state.global.grant_set(&body.username, &body.kind, &body.cap_id, body.allowed)?;
+    // Grant changes affect who sees what at the next session start.
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        session.invalidate().await;
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn activate_workspace(
@@ -1475,6 +1811,7 @@ async fn post_prompt(
     Json(req): Json<PromptRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let session = find_session(&state, &id, &user.0).await?;
+    session.resolve_managed_capabilities(&state, &user.0).await;
     let text = req.text.trim().to_string();
     // Images may arrive with or without accompanying text; an image-only prompt
     // gets a short default caption so the model always has some instruction.

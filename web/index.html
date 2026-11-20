@@ -147,6 +147,9 @@
         <button class="settings-tab active" data-stab="models">模型</button>
         <button class="settings-tab" data-stab="workspaces">工作区</button>
         <button class="settings-tab" data-stab="roles">角色</button>
+        <button class="settings-tab" data-stab="mcp" data-admin-only>MCP</button>
+        <button class="settings-tab" data-stab="skills" data-admin-only>技能</button>
+        <button class="settings-tab" data-stab="grants" data-admin-only>授权</button>
         <button class="settings-tab" data-stab="login" data-admin-only>登录</button>
         <button class="settings-tab" data-stab="misc">其他</button>
       </div>
@@ -179,6 +182,32 @@
               </div>
             </div>
             <div id="role-list" class="settings-list"></div>
+          </div>
+        </div>
+        <div class="settings-pane" data-pane="mcp">
+          <div class="settings-section">
+            <div class="settings-head">
+              <div><strong>MCP 服务器</strong><em>管理面板录入，按用户授权；不写 .agents/mcp.json。环境变量/HTTP 头回显为 -keep，输入 - 清除。</em></div>
+              <button id="add-mcp" class="btn ghost small">＋ 新增 MCP</button>
+            </div>
+            <div id="mcp-list" class="settings-list"></div>
+          </div>
+        </div>
+        <div class="settings-pane" data-pane="skills">
+          <div class="settings-section">
+            <div class="settings-head">
+              <div><strong>技能</strong><em>从路径导入，按版本存储；不写 .agents/skills。授权后普通用户可用。</em></div>
+              <button id="add-skill" class="btn ghost small">＋ 导入技能</button>
+            </div>
+            <div id="skill-list" class="settings-list"></div>
+          </div>
+        </div>
+        <div class="settings-pane" data-pane="grants">
+          <div class="settings-section">
+            <div class="settings-head">
+              <div><strong>能力授权</strong><em>勾选后普通用户才可使用对应 MCP / 技能；未勾选即拒绝。</em></div>
+            </div>
+            <div id="grants-list" class="settings-list"></div>
           </div>
         </div>
         <div class="settings-pane" data-pane="login">
@@ -330,6 +359,9 @@
       </div>
     </div>
   </div>
+
+  <!-- ── version history overlay (MCP / Skills) ──────────────────── -->
+  <div id="version-panel" class="version-panel hidden"></div>
 
   <!-- ── login overlay ──────────────────────────────────────────── -->
   <div id="login-overlay" class="login-overlay hidden">

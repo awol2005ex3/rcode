@@ -12,6 +12,16 @@ function switchSettingsTab(tab) {
   S.settingsTab = tab;
   $$('.settings-tab').forEach((btn) => btn.classList.toggle('active', btn.dataset.stab === tab));
   $$('.settings-pane').forEach((pane) => pane.classList.toggle('active', pane.dataset.pane === tab));
+  // Managed-capability tabs lazy-load their data on first view so the main
+  // settings payload stays small; re-visiting re-fetches to reflect edits.
+  if (!isAdmin()) return;
+  if (tab === 'mcp') loadManagedMcp().catch((e) => appendNote(`读取 MCP 失败：${e.message}`, 'error'));
+  else if (tab === 'skills') loadManagedSkills().catch((e) => appendNote(`读取技能失败：${e.message}`, 'error'));
+  else if (tab === 'grants') {
+    loadManagedMcp().catch(() => {});
+    loadManagedSkills().catch(() => {});
+    loadGrants().catch((e) => appendNote(`读取授权失败：${e.message}`, 'error'));
+  }
 }
 
 function settingsField(kind, idx, field, label, value, opts = {}) {
@@ -27,6 +37,32 @@ function settingsField(kind, idx, field, label, value, opts = {}) {
          value="${esc(value ?? '')}" placeholder="${esc(opts.placeholder || '')}" autocomplete="off" />`;
   }
   return `<label class="field ${opts.wide ? 'wide' : ''}"><span>${esc(label)}</span>${control}</label>`;
+}
+
+/* ---- Managed capabilities (MCP / Skills) ------------------------------ */
+/* Data lives in the global config.sqlite `mcp` and `skills` tables, with a
+   version history snapshot on every save. Each card is a live editor: fields
+   write straight into S.managed.mcp / S.managed.skills. The 保存配置 button
+   in the footer is NOT used for these tabs — they save immediately via the
+   dedicated endpoints so adding one doesn't accidentally submit the model
+   list. */
+
+async function loadManagedMcp() {
+  const r = await api('/api/capabilities/mcp');
+  S.managed.mcp = r.items || [];
+  renderMcpList();
+}
+
+async function loadManagedSkills() {
+  const r = await api('/api/capabilities/skills');
+  S.managed.skills = r.items || [];
+  renderSkillList();
+}
+
+async function loadGrants() {
+  const r = await api('/api/capabilities/grants');
+  S.managed.grants = r.grants || [];
+  renderGrants();
 }
 
 function renderSettingsList() {
@@ -328,4 +364,399 @@ async function saveSettings() {
   } catch (err) {
     $('#cfg-status').textContent = `保存失败：${err.message}`;
   }
+}
+
+function renderMcpList() {
+  const list = S.managed.mcp || [];
+  const el = $('#mcp-list');
+  if (!el) return;
+  el.innerHTML = list.map((m, i) => {
+    const cfg = m.config || {};
+    const transport = cfg.url ? 'HTTP' : 'stdio';
+    return `
+    <div class="settings-card">
+      <div class="sc-head">
+        <strong>${esc(m.name)}</strong>
+        <span class="sc-meta">${transport} · v${m.active_version} · ${m.enabled ? '启用' : '禁用'}</span>
+        <div class="sc-actions">
+          <button class="sc-version" data-kind="mcp" data-idx="${i}" title="版本历史">v${m.active_version} ▾</button>
+          <button class="sc-del" data-kind="mcp" data-idx="${i}" title="删除">✕</button>
+        </div>
+      </div>
+      <div class="sc-grid">
+        ${settingsField('mcp', i, 'name', '名称', m.name, { placeholder: 'webfetch' })}
+        ${settingsField('mcp', i, 'transport', '传输', cfg.url ? 'http' : 'stdio', {
+          options: [['stdio', 'stdio（子进程）'], ['http', 'http（流式 HTTP）']],
+        })}
+        ${cfg.url
+          ? settingsField('mcp', i, 'url', 'URL', cfg.url, { wide: true, placeholder: 'https://mcp.example.com/mcp' })
+          : settingsField('mcp', i, 'command', '命令', cfg.command || '', { wide: true, placeholder: 'npx' })}
+        <label class="field wide"><span>参数 args<em>JSON 数组</em></span>
+          <textarea data-kind="mcp" data-idx="${i}" data-field="args" rows="2"
+            placeholder='["-y", "@modelcontextprotocol/server-filesystem", "C:\\path"]'>${esc(JSON.stringify(cfg.args || []))}</textarea>
+        </label>
+        <label class="field wide"><span>环境变量 env<em>JSON 对象；值显示 -keep 表示保留原值，输入 - 清除</em></span>
+          <textarea data-kind="mcp" data-idx="${i}" data-field="env" rows="3"
+            placeholder='{"API_TOKEN":"-keep"}'>${esc(JSON.stringify(cfg.env || {}))}</textarea>
+        </label>
+        <label class="field wide"><span>HTTP 头 headers<em>仅 HTTP；同上 -keep / - 清除</em></span>
+          <textarea data-kind="mcp" data-idx="${i}" data-field="headers" rows="2"
+            placeholder='{"Authorization":"-keep"}'>${esc(JSON.stringify(cfg.headers || {}))}</textarea>
+        </label>
+        <label class="field"><span>版本说明<em>保存时写入的版本备注</em></span>
+          <input type="text" data-kind="mcp" data-idx="${i}" data-field="note" placeholder="例如：更新 token" />
+        </label>
+        <label class="field wide" style="flex-direction:row;align-items:center;gap:8px;">
+          <input type="checkbox" data-kind="mcp" data-idx="${i}" data-field="enabled" ${m.enabled ? 'checked' : ''} />
+          <span>启用</span>
+        </label>
+      </div>
+      <div class="sc-actions-bar">
+        <button class="btn ghost small" data-act="save" data-kind="mcp" data-idx="${i}">保存为新版本</button>
+      </div>
+    </div>`;
+  }).join('') || '<div class="pane-empty">暂无 MCP，点右上角新增</div>';
+  bindManagedCard('#mcp-list', 'mcp');
+}
+
+function renderSkillList() {
+  const list = S.managed.skills || [];
+  const el = $('#skill-list');
+  if (!el) return;
+  el.innerHTML = list.map((s, i) => `
+    <div class="settings-card">
+      <div class="sc-head">
+        <strong>${esc(s.name)}</strong>
+        <span class="sc-meta">v${s.active_version} · ${s.enabled ? '启用' : '禁用'}</span>
+        <div class="sc-actions">
+          <button class="sc-version" data-kind="skill" data-idx="${i}" title="版本历史">v${s.active_version} ▾</button>
+          <button class="sc-del" data-kind="skill" data-idx="${i}" title="删除">✕</button>
+        </div>
+      </div>
+      <div class="sc-grid">
+        ${settingsField('skill', i, 'name', '名称', s.name)}
+        ${settingsField('skill', i, 'path', '路径', s.path, { wide: true, placeholder: 'D:\\skills\\code-review' })}
+        ${settingsField('skill', i, 'description', '描述', s.description, { wide: true, textarea: true, rows: 2 })}
+        ${settingsField('skill', i, 'note', '版本说明', '', { wide: true, placeholder: '保存时写入的备注' })}
+        <label class="field wide" style="flex-direction:row;align-items:center;gap:8px;">
+          <input type="checkbox" data-kind="skill" data-idx="${i}" data-field="enabled" ${s.enabled ? 'checked' : ''} />
+          <span>启用</span>
+        </label>
+      </div>
+      <div class="sc-actions-bar">
+        <button class="btn ghost small" data-act="save" data-kind="skill" data-idx="${i}">保存为新版本</button>
+      </div>
+    </div>`).join('') || '<div class="pane-empty">暂无技能，点右上角导入</div>';
+  bindManagedCard('#skill-list', 'skill');
+}
+
+function renderGrants() {
+  const grants = S.managed.grants || [];
+  const mcp = S.managed.mcp || [];
+  const skills = S.managed.skills || [];
+  const el = $('#grants-list');
+  if (!el) return;
+  const users = Array.from(new Set(grants.map((g) => g.username))).sort();
+  const rows = [];
+  for (const m of mcp) rows.push({ kind: 'mcp', id: m.id, name: m.name });
+  for (const s of skills) rows.push({ kind: 'skill', id: s.id, name: s.name });
+  if (rows.length === 0) {
+    el.innerHTML = '<div class="pane-empty">暂无可授权的能力</div>';
+    return;
+  }
+  const user = S.grantUser || (users[0] || '');
+  el.innerHTML = `
+    <label class="field"><span>用户名<em>普通用户的 CAS 账号</em></span>
+      <input id="grant-user" type="text" value="${esc(user)}" placeholder="zhangsan" autocomplete="off" />
+    </label>
+    <table class="grants-table">
+      <thead><tr><th>类型</th><th>名称</th><th>已授权</th></tr></thead>
+      <tbody>
+        ${rows.map((r) => {
+          const allowed = grants.some((g) => g.kind === r.kind && g.cap_id === r.id && g.username === user);
+          return `<tr>
+            <td>${r.kind === 'mcp' ? 'MCP' : '技能'}</td>
+            <td>${esc(r.name)}</td>
+            <td><input type="checkbox" data-kind="${r.kind}" data-cap="${esc(r.id)}" ${allowed ? 'checked' : ''} /></td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+    </table>`;
+  const userInput = $('#grant-user');
+  if (userInput) {
+    userInput.onchange = () => {
+      S.grantUser = userInput.value.trim();
+      renderGrants();
+    };
+  }
+  el.querySelectorAll('input[type=checkbox][data-cap]').forEach((cb) => {
+    cb.onchange = async () => {
+      const user = $('#grant-user')?.value.trim();
+      if (!user) {
+        appendNote('请先填写用户名', 'error');
+        cb.checked = !cb.checked;
+        return;
+      }
+      try {
+        await api('/api/capabilities/grants', {
+          method: 'POST',
+          body: JSON.stringify({
+            kind: cb.dataset.kind,
+            cap_id: cb.dataset.cap,
+            username: user,
+            allowed: cb.checked,
+          }),
+        });
+        await loadGrants();
+        appendNote('授权已更新');
+      } catch (err) {
+        appendNote(`授权失败：${err.message}`, 'error');
+        cb.checked = !cb.checked;
+      }
+    };
+  });
+}
+
+function bindManagedCard(rootSel, kind) {
+  const root = $(rootSel);
+  if (!root) return;
+  const plural = kind === 'mcp' ? 'mcp' : 'skills'; // endpoint segment
+  root.querySelectorAll('[data-field]').forEach((el) => {
+    const handler = () => {
+      const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
+      const item = list[Number(el.dataset.idx)];
+      if (!item) return;
+      const field = el.dataset.field;
+      if (field === 'transport') {
+        item._switchTransport = el.value;
+        if (kind === 'mcp') renderMcpList();
+        return;
+      }
+      if (el.type === 'checkbox') item[field] = el.checked;
+      else item[field] = el.value;
+    };
+    el.oninput = handler;
+    el.onchange = handler;
+  });
+  root.querySelectorAll('[data-act=save]').forEach((btn) => {
+    btn.onclick = () => saveManagedCard(kind, Number(btn.dataset.idx));
+  });
+  root.querySelectorAll('.sc-version').forEach((btn) => {
+    btn.onclick = () => openVersionPanel(kind, Number(btn.dataset.idx));
+  });
+  root.querySelectorAll('.sc-del').forEach((btn) => {
+    btn.onclick = async () => {
+      const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
+      const item = list[Number(btn.dataset.idx)];
+      if (!item || !item.id) return;
+      if (!confirm(`删除 ${item.name}？历史版本也会一并删除`)) return;
+      try {
+        await api(`/api/capabilities/${plural}/${item.id}`, { method: 'DELETE' });
+        if (kind === 'mcp') await loadManagedMcp(); else await loadManagedSkills();
+        await loadCapabilities();
+        appendNote('已删除');
+      } catch (err) {
+        appendNote(`删除失败：${err.message}`, 'error');
+      }
+    };
+  });
+}
+
+function managedPayload(kind, item) {
+  if (kind === 'mcp') {
+    const cfg = {};
+    const transport = item._switchTransport || (item.config?.url ? 'http' : 'stdio');
+    if (transport === 'http') cfg.url = (item.config?.url || '').trim();
+    else cfg.command = (item.config?.command || '').trim();
+    // args/env/headers: parse as JSON; fall back to raw
+    const parseJson = (v, fallback) => {
+      if (typeof v !== 'string') return v || fallback;
+      try { return JSON.parse(v); } catch { return fallback; }
+    };
+    cfg.args = parseJson(item.config?.args, []);
+    cfg.env = parseJson(item.config?.env, {});
+    cfg.headers = parseJson(item.config?.headers, {});
+    // env/headers: "-" clears the stored secret; anything else overwrites
+    for (const key of ['env', 'headers']) {
+      const obj = cfg[key];
+      if (obj && typeof obj === 'object') {
+        for (const [k, v] of Object.entries(obj)) {
+          if (v === '-') obj[k] = '-clear';
+        }
+      }
+    }
+    return {
+      id: item.id || null,
+      name: item.name,
+      config: cfg,
+      enabled: item.enabled !== false,
+      note: item.note || '',
+    };
+  }
+  return {
+    id: item.id || null,
+    name: item.name,
+    path: item.path || '',
+    description: item.description || '',
+    enabled: item.enabled !== false,
+    note: item.note || '',
+  };
+}
+
+async function saveManagedCard(kind, idx) {
+  const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
+  const item = list[idx];
+  if (!item) return;
+  if (!item.name || !item.name.trim()) {
+    appendNote('名称不能为空', 'error');
+    return;
+  }
+  try {
+    await api(`/api/capabilities/${kind === 'mcp' ? 'mcp' : 'skills'}`, {
+      method: 'POST',
+      body: JSON.stringify(managedPayload(kind, item)),
+    });
+    if (kind === 'mcp') await loadManagedMcp(); else await loadManagedSkills();
+    await loadCapabilities();
+    appendNote('已保存为新版本');
+  } catch (err) {
+    appendNote(`保存失败：${err.message}`, 'error');
+  }
+}
+
+async function openVersionPanel(kind, idx) {
+  const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
+  const item = list[idx];
+  if (!item || !item.id) return;
+  try {
+    const r = await api(`/api/capabilities/${kind}/${item.id}/versions`);
+    S.versionPanel = { kind, item, versions: r.versions || [] };
+    renderVersionPanel();
+  } catch (err) {
+    appendNote(`读取版本历史失败：${err.message}`, 'error');
+  }
+}
+
+function renderVersionPanel() {
+  const el = $('#version-panel');
+  if (!el) return;
+  const p = S.versionPanel;
+  if (!p) { el.innerHTML = ''; el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="vp-head">
+      <strong>${esc(p.item.name)} · 版本历史</strong>
+      <button id="vp-close" class="icon-btn">✕</button>
+    </div>
+    <div class="vp-body">
+      <div class="vp-list">
+        ${p.versions.map((v) => `
+          <div class="vp-row" data-version="${v.version}">
+            <label title="基准"><input type="radio" name="vp-base" value="${v.version}" ${v.version === p.item.active_version ? 'checked' : ''} /></label>
+            <label title="对比"><input type="radio" name="vp-compare" value="${v.version}" /></label>
+            <div class="vp-meta">
+              <strong>v${v.version}</strong>
+              <span>${esc(v.note || '')}</span>
+              <small>${esc(v.created_by || '')} · ${new Date(v.created_at).toLocaleString()}</small>
+            </div>
+            <div class="vp-acts">
+              <button class="btn ghost small" data-act="preview" data-v="${v.version}">预览</button>
+              <button class="btn ghost small" data-act="rollback" data-v="${v.version}">回滚</button>
+            </div>
+          </div>`).join('')}
+      </div>
+      <div class="vp-legend">
+        <button class="btn ghost small" id="vp-diff">对比选中两个版本</button>
+      </div>
+      <div id="vp-diff-out" class="vp-diff"></div>
+    </div>`;
+  $('#vp-close').onclick = () => {
+    S.versionPanel = null;
+    renderVersionPanel();
+  };
+  el.querySelectorAll('[data-act=preview]').forEach((btn) => {
+    btn.onclick = () => previewVersion(p.kind, p.item.id, Number(btn.dataset.v));
+  });
+  el.querySelectorAll('[data-act=rollback]').forEach((btn) => {
+    btn.onclick = async () => {
+      const v = Number(btn.dataset.v);
+      if (!confirm(`回滚到 v${v}？将创建一个指向该版本内容的新版本，历史保留`)) return;
+      try {
+        await api(`/api/capabilities/${p.kind}/${p.item.id}/rollback`, {
+          method: 'POST',
+          body: JSON.stringify({ version: v }),
+        });
+        appendNote(`已回滚到 v${v}`);
+        if (p.kind === 'mcp') await loadManagedMcp(); else await loadManagedSkills();
+        await loadCapabilities();
+        S.versionPanel = null;
+        renderVersionPanel();
+      } catch (err) {
+        appendNote(`回滚失败：${err.message}`, 'error');
+      }
+    };
+  });
+  $('#vp-diff').onclick = () => diffVersions(p);
+}
+
+async function previewVersion(kind, id, v) {
+  try {
+    const r = await api(`/api/capabilities/${kind}/${id}/versions/${v}`);
+    const el = $('#vp-diff-out');
+    if (!el) return;
+    if (kind === 'mcp') {
+      el.innerHTML = `<h4>v${v} 配置</h4><pre>${esc(JSON.stringify(r.config || {}, null, 2))}</pre>`;
+    } else {
+      el.innerHTML = `<h4>v${v} SKILL.md</h4><pre>${esc(r.body || '')}</pre>`;
+    }
+  } catch (err) {
+    appendNote(`读取版本失败：${err.message}`, 'error');
+  }
+}
+
+async function diffVersions(p) {
+  const base = document.querySelector('input[name=vp-base]:checked')?.value;
+  const cmp = document.querySelector('input[name=vp-compare]:checked')?.value;
+  if (!base || !cmp) {
+    appendNote('请先选择基准和对比版本', 'error');
+    return;
+  }
+  if (base === cmp) {
+    appendNote('请选择两个不同的版本', 'error');
+    return;
+  }
+  try {
+    const [a, b] = await Promise.all([
+      api(`/api/capabilities/${p.kind}/${p.item.id}/versions/${base}`),
+      api(`/api/capabilities/${p.kind}/${p.item.id}/versions/${cmp}`),
+    ]);
+    const textA = p.kind === 'mcp' ? JSON.stringify(a.config || {}, null, 2) : (a.body || '');
+    const textB = p.kind === 'mcp' ? JSON.stringify(b.config || {}, null, 2) : (b.body || '');
+    const out = $('#vp-diff-out');
+    if (!out) return;
+    out.innerHTML = `
+      <h4>v${base} → v${cmp}</h4>
+      <div class="diff-view">${renderDiffHtml(textA, textB)}</div>`;
+  } catch (err) {
+    appendNote(`对比失败：${err.message}`, 'error');
+  }
+}
+
+/// Minimal line-diff HTML: removals red, additions green, common lines dim.
+function renderDiffHtml(textA, textB) {
+  const a = String(textA || '').split('\n');
+  const b = String(textB || '').split('\n');
+  const maxLen = Math.max(a.length, b.length);
+  const rows = [];
+  for (let i = 0; i < maxLen; i++) {
+    const la = a[i];
+    const lb = b[i];
+    if (la === lb) {
+      rows.push(`<div class="diff-line same"><span class="ln">${i + 1}</span><span>${esc(la ?? '')}</span></div>`);
+    } else {
+      if (la !== undefined) rows.push(`<div class="diff-line del"><span class="ln">-${i + 1}</span><span>${esc(la)}</span></div>`);
+      if (lb !== undefined) rows.push(`<div class="diff-line add"><span class="ln">+${i + 1}</span><span>${esc(lb)}</span></div>`);
+    }
+  }
+  return rows.join('');
 }

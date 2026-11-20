@@ -22,6 +22,7 @@ use rpi_ai::{
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
+use crate::auth::Principal;
 use crate::events::{
     ApprovalBroker, EventBus, QuestionBroker, SharedApprovals, SharedBus, SharedQuestions,
     ToolTimings,
@@ -65,10 +66,15 @@ pub struct Session {
     /// Kept here because `build_agent()` reads it after the API handler has
     /// returned; `None` means "use the global shared config" (legacy).
     config_override: AsyncMutex<Option<AppConfig>>,
-    auto_approve: SharedFlag,
     /// Per-session faux script. `FauxScript` shares its step queue across
     /// clones, so resetting it here also resets the provider's view.
     script: FauxScript,
+    pub auto_approve: SharedFlag,
+    /// Managed MCP servers this session may load. Written once at construction
+    /// time by the API layer; read by `build_agent()`.
+    managed_mcp: AsyncRwLock<Vec<crate::protocol::McpEntry>>,
+    /// Managed Skills this session may load. Same lifecycle.
+    managed_skills: AsyncRwLock<Vec<crate::skills::Skill>>,
 }
 
 impl Session {
@@ -97,7 +103,66 @@ impl Session {
             config_override: AsyncMutex::new(None),
             auto_approve,
             script: FauxScript::new(),
+            managed_mcp: AsyncRwLock::new(Vec::new()),
+            managed_skills: AsyncRwLock::new(Vec::new()),
         })
+    }
+
+    /// Set the managed capabilities this session may load. Called by the API
+    /// layer right after construction, based on the caller's identity grants;
+    /// empty for admins (who rely on file-based discovery plus the global
+    /// admin panel).
+    pub async fn set_managed_capabilities(
+        &self,
+        mcp: Vec<crate::protocol::McpEntry>,
+        skills: Vec<crate::skills::Skill>,
+    ) {
+        *self.managed_mcp.write().await = mcp;
+        *self.managed_skills.write().await = skills;
+    }
+
+    /// Resolve what this identity may load from the admin panel. Called per
+    /// prompt (before the first one wins) so a live admin edit does not affect
+    /// a session already in flight, but a newly created session picks up the
+    /// current grants immediately.
+    pub async fn resolve_managed_capabilities(
+        &self,
+        state: &crate::api::AppState,
+        user: &Principal,
+    ) {
+        let enforced = state.auth.read().await.enabled;
+        let is_admin = !enforced || user.is_admin();
+        // Already provisioned for this session — leave it alone.
+        if !self.managed_mcp.read().await.is_empty() || !self.managed_skills.read().await.is_empty() {
+            return;
+        }
+        let allowed_mcp = state.global.grants_for_user(&user.username, "mcp").unwrap_or_default();
+        let allowed_skill = state.global.grants_for_user(&user.username, "skill").unwrap_or_default();
+        let mcp: Vec<crate::protocol::McpEntry> = state
+            .global
+            .mcp_list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.enabled && (is_admin || allowed_mcp.iter().any(|id| id == &m.id)))
+            .collect();
+        let mut skills: Vec<crate::skills::Skill> = Vec::new();
+        for entry in state.global.skills_list().unwrap_or_default() {
+            if !entry.enabled || (!is_admin && !allowed_skill.iter().any(|id| id == &entry.id)) {
+                continue;
+            }
+            if let Ok(Some(body)) = state.global.skill_version_body(&entry.id, entry.active_version) {
+                let path = std::path::PathBuf::from(&entry.path);
+                skills.push(crate::skills::Skill {
+                    name: entry.name.clone(),
+                    description: entry.description.clone(),
+                    body,
+                    dir: path.clone(),
+                    file: path.join("SKILL.md"),
+                    source: "managed",
+                });
+            }
+        }
+        self.set_managed_capabilities(mcp, skills).await;
     }
 
     pub fn is_running(&self) -> bool {
@@ -427,10 +492,14 @@ impl Session {
         };
         // `.agents` is re-scanned on every Agent build. MCP handshakes are
         // time-boxed so a dead server can never stall the first prompt.
+        let managed_mcp = self.managed_mcp.read().await.clone();
+        let managed_skills = self.managed_skills.read().await.clone();
         let caps = crate::capabilities::load(
             &runtime.workspace,
             &runtime,
             Duration::from_secs(cfg.connect_timeout_secs.max(60)),
+            &managed_mcp,
+            &managed_skills,
         )
         .await;
         let mut tools = build_tools(&runtime);

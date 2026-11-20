@@ -22,12 +22,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use anyhow::{Context, Result, bail};
 use rpi_agent::AgentMessage;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::AuthConfig;
 use crate::protocol::{
-    AppConfig, DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
+    AppConfig, CapabilityVersion, DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_RETRY_INTERVAL_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
     DEFAULT_ROLE_ID, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, DEFAULT_SYSTEM_PROMPT, LEGACY_SYSTEM_PROMPT,
     ModelConfig, ModelView, RoleConfig, SessionMeta, WorkspaceConfig, WireEvent, builtin_roles,
@@ -86,6 +86,47 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
 }
 
+/// Merge an incoming MCP config over the stored one, honouring the `"-keep"`
+/// contract: an `env` / `headers` value equal to `"-keep"` keeps the previously
+/// stored secret (the browser never receives the plaintext, so it resends
+/// `"-keep"` for unchanged fields). A secret key the browser dropped entirely is
+/// also preserved; any other value overwrites.
+fn merge_keep(incoming: &Value, stored: &Value) -> Value {
+    let mut out = incoming.clone();
+    for key in ["env", "headers"] {
+        let Some(stored_map) = stored.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        let has_secret = stored_map
+            .values()
+            .any(|v| !v.as_str().unwrap_or_default().trim().is_empty());
+        if !has_secret {
+            continue;
+        }
+        // Make sure `out` is an object and `out[key]` is an object we can fill
+        // with the stored secrets the browser masked.
+        if !out.is_object() {
+            out = json!({});
+        }
+        let obj = out.as_object_mut().unwrap();
+        let entry = obj
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        let map = entry.as_object_mut().unwrap();
+        for (k, v) in stored_map {
+            let stored_secret = v.as_str().unwrap_or_default();
+            let incoming_value = map.get(k).and_then(Value::as_str);
+            if incoming_value == Some("-keep") || incoming_value.is_none() {
+                map.insert(k.clone(), Value::String(stored_secret.to_string()));
+            }
+        }
+    }
+    out
+}
+
 fn upsert_kv(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO config (key,value) VALUES (?1,?2)
@@ -136,6 +177,60 @@ CREATE TABLE IF NOT EXISTS session_owner (
   session_id  TEXT PRIMARY KEY,
   owner       TEXT NOT NULL,
   created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  config         TEXT NOT NULL,
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  active_version INTEGER NOT NULL DEFAULT 1,
+  updated_at     INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_versions (
+  mcp_id     TEXT NOT NULL,
+  version    INTEGER NOT NULL,
+  note       TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (mcp_id, version)
+);
+CREATE TABLE IF NOT EXISTS mcp_version_config (
+  mcp_id  TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  config  TEXT NOT NULL,
+  PRIMARY KEY (mcp_id, version)
+);
+CREATE TABLE IF NOT EXISTS skills (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  path           TEXT NOT NULL DEFAULT '',
+  description    TEXT NOT NULL DEFAULT '',
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  active_version INTEGER NOT NULL DEFAULT 1,
+  updated_at     INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_versions (
+  skill_id   TEXT NOT NULL,
+  version    INTEGER NOT NULL,
+  note       TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (skill_id, version)
+);
+CREATE TABLE IF NOT EXISTS skill_version_body (
+  skill_id   TEXT NOT NULL,
+  version    INTEGER NOT NULL,
+  body       TEXT NOT NULL,
+  PRIMARY KEY (skill_id, version)
+);
+CREATE TABLE IF NOT EXISTS user_capability (
+  username TEXT NOT NULL,
+  kind     TEXT NOT NULL,
+  cap_id   TEXT NOT NULL,
+  allowed  INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (username, kind, cap_id)
 );
 "#;
 
@@ -1020,6 +1115,343 @@ impl GlobalDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    // ---- managed capabilities (MCP / Skills) registry ----
+
+    pub fn mcp_list(&self) -> Result<Vec<crate::protocol::McpEntry>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,name,config,enabled,active_version,updated_at FROM mcp ORDER BY created_at",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .filter_map(|(id, name, cfg, enabled, ver, upd)| {
+                let config: Value = serde_json::from_str(&cfg).ok()?;
+                Some(crate::protocol::McpEntry {
+                    id,
+                    name,
+                    config,
+                    enabled: enabled != 0,
+                    active_version: ver,
+                    updated_at: upd,
+                })
+            })
+            .collect();
+        Ok(rows)
+    }
+
+    /// Insert or update an MCP server, snapshotting `config` as a new version.
+    /// `env`/`headers` values equal to `"-keep"` keep the stored secret.
+    pub fn mcp_upsert(
+        &self,
+        id: Option<String>,
+        name: &str,
+        config: &Value,
+        enabled: bool,
+        note: &str,
+        actor: &str,
+    ) -> Result<String> {
+        let id = id.unwrap_or_else(|| new_id("mc"));
+        let (stored_config, active_version) = {
+            let conn = lock(&self.conn);
+            let existing: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT config, active_version FROM mcp WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let merged = match existing.as_ref() {
+                Some((old_json, _)) => merge_keep(config, &serde_json::from_str(old_json).unwrap_or(Value::Null)),
+                None => config.clone(),
+            };
+            (merged, existing.map(|(_, v)| v).unwrap_or(0))
+        };
+        let mut conn = lock(&self.conn);
+        let mut tx = conn.transaction()?;
+        let next_version = if active_version == 0 {
+            1
+        } else {
+            let max: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(version),0) FROM mcp_versions WHERE mcp_id=?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            max + 1
+        };
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO mcp (id,name,config,enabled,active_version,updated_at,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name=excluded.name, config=excluded.config, enabled=excluded.enabled,
+               active_version=excluded.active_version, updated_at=excluded.updated_at",
+            params![
+                id,
+                name,
+                serde_json::to_string(&stored_config)?,
+                i64::from(enabled),
+                next_version,
+                now,
+                now
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO mcp_versions (mcp_id,version,note,created_at,created_by) VALUES (?1,?2,?3,?4,?5)",
+            params![id, next_version, note, now, actor],
+        )?;
+        tx.execute(
+            "INSERT INTO mcp_version_config (mcp_id,version,config) VALUES (?1,?2,?3)",
+            params![id, next_version, serde_json::to_string(&stored_config)?],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn mcp_get(&self, id: &str) -> Result<Option<crate::protocol::McpEntry>> {
+        Ok(self.mcp_list()?.into_iter().find(|m| m.id == id))
+    }
+
+    pub fn mcp_delete(&self, id: &str) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM mcp WHERE id=?1", params![id])?;
+        tx.execute("DELETE FROM mcp_versions WHERE mcp_id=?1", params![id])?;
+        tx.execute("DELETE FROM mcp_version_config WHERE mcp_id=?1", params![id])?;
+        tx.execute("DELETE FROM user_capability WHERE kind='mcp' AND cap_id=?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mcp_versions(&self, id: &str) -> Result<Vec<CapabilityVersion>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT version,note,created_at,created_by FROM mcp_versions WHERE mcp_id=?1 ORDER BY version DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![id], |r| {
+                Ok(CapabilityVersion {
+                    version: r.get(0)?,
+                    note: r.get(1)?,
+                    created_at: r.get(2)?,
+                    created_by: r.get(3)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn mcp_version_config(&self, id: &str, version: i64) -> Result<Option<Value>> {
+        let conn = lock(&self.conn);
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT config FROM mcp_version_config WHERE mcp_id=?1 AND version=?2",
+                params![id, version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    /// Roll an MCP server's active config back to a historical version by
+    /// creating a NEW version row pointing at the old content (history kept).
+    pub fn mcp_rollback(&self, id: &str, version: i64, actor: &str) -> Result<()> {
+        let config = self
+            .mcp_version_config(id, version)?
+            .ok_or_else(|| anyhow::anyhow!("MCP 版本 {version} 不存在"))?;
+        let name = self.mcp_get(id)?.map(|m| m.name).unwrap_or_default();
+        self.mcp_upsert(Some(id.to_string()), &name, &config, true, &format!("回滚到 v{version}"), actor)?;
+        Ok(())
+    }
+
+    // ---- managed Skills ----
+
+    pub fn skills_list(&self) -> Result<Vec<crate::protocol::SkillEntry>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,name,path,description,enabled,active_version,updated_at FROM skills ORDER BY created_at",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::protocol::SkillEntry {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                    description: r.get(3)?,
+                    enabled: r.get::<_, i64>(4)? != 0,
+                    active_version: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    /// Insert or update a managed skill, snapshotting the authoritative body.
+    pub fn skill_upsert(
+        &self,
+        id: Option<String>,
+        name: &str,
+        path: &str,
+        description: &str,
+        body: &str,
+        enabled: bool,
+        note: &str,
+        actor: &str,
+    ) -> Result<String> {
+        let id = id.unwrap_or_else(|| new_id("sk"));
+        let existing_version: i64 = {
+            let conn = lock(&self.conn);
+            conn
+                .query_row("SELECT active_version FROM skills WHERE id=?1", params![id], |r| r.get(0))
+                .optional()?
+                .unwrap_or(0)
+        };
+        let mut conn = lock(&self.conn);
+        let mut tx = conn.transaction()?;
+        let next_version = if existing_version == 0 {
+            1
+        } else {
+            let max: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(version),0) FROM skill_versions WHERE skill_id=?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            max + 1
+        };
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO skills (id,name,path,description,enabled,active_version,updated_at,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name=excluded.name, path=excluded.path, description=excluded.description,
+               enabled=excluded.enabled, active_version=excluded.active_version,
+               updated_at=excluded.updated_at",
+            params![id, name, path, description, i64::from(enabled), next_version, now, now],
+        )?;
+        tx.execute(
+            "INSERT INTO skill_versions (skill_id,version,note,created_at,created_by) VALUES (?1,?2,?3,?4,?5)",
+            params![id, next_version, note, now, actor],
+        )?;
+        tx.execute(
+            "INSERT INTO skill_version_body (skill_id,version,body) VALUES (?1,?2,?3)",
+            params![id, next_version, body],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn skill_get(&self, id: &str) -> Result<Option<crate::protocol::SkillEntry>> {
+        Ok(self.skills_list()?.into_iter().find(|s| s.id == id))
+    }
+
+    pub fn skill_delete(&self, id: &str) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let mut tx = conn.transaction()?;
+        tx.execute("DELETE FROM skills WHERE id=?1", params![id])?;
+        tx.execute("DELETE FROM skill_versions WHERE skill_id=?1", params![id])?;
+        tx.execute("DELETE FROM skill_version_body WHERE skill_id=?1", params![id])?;
+        tx.execute("DELETE FROM user_capability WHERE kind='skill' AND cap_id=?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn skill_versions(&self, id: &str) -> Result<Vec<CapabilityVersion>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT version,note,created_at,created_by FROM skill_versions WHERE skill_id=?1 ORDER BY version DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![id], |r| {
+                Ok(CapabilityVersion {
+                    version: r.get(0)?,
+                    note: r.get(1)?,
+                    created_at: r.get(2)?,
+                    created_by: r.get(3)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn skill_version_body(&self, id: &str, version: i64) -> Result<Option<String>> {
+        let conn = lock(&self.conn);
+        Ok(conn
+            .query_row(
+                "SELECT body FROM skill_version_body WHERE skill_id=?1 AND version=?2",
+                params![id, version],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn skill_rollback(&self, id: &str, version: i64, actor: &str) -> Result<()> {
+        let body = self
+            .skill_version_body(id, version)?
+            .ok_or_else(|| anyhow::anyhow!("技能版本 {version} 不存在"))?;
+        let cur = self
+            .skill_get(id)?
+            .ok_or_else(|| anyhow::anyhow!("技能 {id} 不存在"))?;
+        self.skill_upsert(Some(id.to_string()), &cur.name, &cur.path, &cur.description, &body, true, &format!("回滚到 v{version}"), actor)?;
+        Ok(())
+    }
+
+    // ---- user grants (default deny for managed capabilities) ----
+
+    pub fn grant_set(&self, username: &str, kind: &str, cap_id: &str, allowed: bool) -> Result<()> {
+        let conn = lock(&self.conn);
+        if allowed {
+            conn.execute(
+                "INSERT INTO user_capability (username,kind,cap_id,allowed) VALUES (?1,?2,?3,1)
+                 ON CONFLICT(username,kind,cap_id) DO UPDATE SET allowed=1",
+                params![username, kind, cap_id],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM user_capability WHERE username=?1 AND kind=?2 AND cap_id=?3",
+                params![username, kind, cap_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn grants_for_user(&self, username: &str, kind: &str) -> Result<Vec<String>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT cap_id FROM user_capability WHERE username=?1 AND kind=?2 AND allowed=1",
+        )?;
+        let rows = stmt
+            .query_map(params![username, kind], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    /// All grant rows, for the admin authorization matrix.
+    pub fn grants_all(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT username,kind,cap_id FROM user_capability WHERE allowed=1",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
     }
 
     // ---- session ownership (which user may see which session) ----
