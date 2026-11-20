@@ -336,10 +336,13 @@ async fn auth_gate(State(state): State<SharedState>, mut req: Request, next: Nex
     };
     // Settings-style endpoints are admin-only. Model/role switching via
     // `/api/config` PUT is also privileged; GET stays readable for the topbar.
+    // `/api/agents/mcp-tools` is intentionally NOT admin-only: it is the
+    // read-only "expand a server card" action for the capabilities panel, and
+    // `list_server_tools` only resolves file-based (`~/.agents` / workspace)
+    // servers — those are never authorisable, so every identity may list them.
     let admin_only = path == "/api/settings"
         || path == "/api/auth/settings"
         || path == "/api/roles/reset"
-        || path == "/api/agents/mcp-tools"
         || path.starts_with("/api/capabilities/")
         || (path == "/api/config" && req.method() == axum::http::Method::PUT)
         || (path == "/api/agents" && req.method() == axum::http::Method::POST)
@@ -1281,6 +1284,16 @@ async fn filter_report_for_user(state: &SharedState, user: &Principal, report: &
     let global_skills = state.global.skills_list().unwrap_or_default();
     if let Some(list) = report.get_mut("mcp_servers").and_then(Value::as_array_mut) {
         list.retain(|v| {
+            // `.agents` file entries (user home / workspace) are not
+            // authorisable — they stay visible to every identity, including
+            // regular users. Only admin-panel (managed) entries are gated by
+            // grants. Without this branch the filter drops every file-based
+            // server, hiding mcp.json tools (e.g. ~/.agents/mcp.json) from
+            // non-admin users in the capabilities panel.
+            let source = v.get("source").and_then(Value::as_str).unwrap_or_default();
+            if source == "user" || source == "workspace" {
+                return true;
+            }
             let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
             global_mcp
                 .iter()

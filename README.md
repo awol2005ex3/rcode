@@ -51,6 +51,12 @@ cargo run
 # 或：cargo build --release && ./target/release/rcode
 ```
 
+# 交叉编译
+```bash
+cargo install cargo-zigbuild
+
+cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
+```
 打开 **http://localhost:7878**，默认 `faux` 离线演示模式，不需要任何 API Key。点左侧「＋」新建会话，输入任意一句话即可看到完整流程。
 
 > 本机备注：全局 `~/.cargo/config.toml` 把 `target-dir` 指向 `D:/cargo-target`，所以产物实际是 `D:/cargo-target/debug/rcode.exe`，不在项目 `target/` 下。改过 `web/` 下任一文件后，必须重新 `cargo build` 并重启服务才会生效（静态资源是编译进二进制的）。服务端对所有响应（含 REST 与 SSE）返回 `Cache-Control: no-store`，并给所有 Web 资源 URL 加上按文件内容生成的版本参数（`asset_version()` 的 FNV hash，新增 JS 文件必须同步纳入），避免浏览器复用旧版页面；从更早版本升级时请 `Ctrl+F5` 强刷一次。
@@ -174,6 +180,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - **普通用户的模型与角色锁定为管理员在「设置 → 登录 → 普通用户默认配置」中选定的项**（`user_default_model_id` / `user_default_role_id`），顶栏两个下拉只读；他们仍能看到全部模型/角色列表，但每次提问都按这套默认值构建 Agent。管理员切换全局 active model/role 不会影响普通用户。
 - **普通用户的工作区锁定在 `<系统临时目录>/<用户名>/workspace`**，忽略全局 active workspace，首次访问自动建目录并注册到工作区表；admin 仍用配置的活动工作区。
 - **会话按 owner 隔离，admin 也不例外**：`session_owner` 表记录每个会话的创建者，列表、重命名、删除、发消息、SSE、导出、diff、统计等全部校验归属；跨用户访问返回 `403`。开启登录前创建的无主会话在开启后对所有人都不可见。
+- **`~/.agents` / 工作区 `.agents` 下的技能与 MCP server 对所有人生效**（不可按用户授权）：普通用户在「能力」面板也能看到 `/root/.agents/mcp.json` 的 server，并可展开列出其工具（`GET /api/agents`、`POST /api/agents/mcp-tools` 均可调用）。只有管理面板录入（config.sqlite）的 MCP / 技能需要按用户授权后才对普通用户生效。
 - 未登录访问受保护 API 返回 `401`，前端自动弹出登录遮罩。
 
 后端实现在 `src/auth.rs`（票据 / 密码 / CAS 客户端）与 `src/api.rs`（`auth_gate` 中间件 + `/api/auth/*` 路由），前端在 `web/login.js` + 设置面板「登录」标签。
