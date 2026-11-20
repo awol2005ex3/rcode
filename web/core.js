@@ -44,6 +44,9 @@ const S = {
   // Workspace-relative path of the file currently shown in the preview pane.
   // Lets the selection toolbar build an `@path:line` reference for the composer.
   currentPreviewRef: null,
+  // Object URL of the image currently shown in the file preview, revoked when
+  // the preview is replaced so blob memory isn't leaked on every image click.
+  previewImageUrl: null,
   contextStats: null, // last-loaded context-stats payload for the stats pane
   treeRoot: '', treeChildren: new Map(), treeExpanded: new Set(), treeLoading: new Set(),
   uploadDir: '', // target directory (workspace-relative, '' = root) for uploads / new folder

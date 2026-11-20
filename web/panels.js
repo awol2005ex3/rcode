@@ -306,6 +306,8 @@ async function loadTree() {
     S.treeLoading.clear();
     S.selectedFile = null;
     S.uploadDir = ''; // refresh / workspace switch resets the upload target to root
+    S.currentPreviewRef = null;
+    revokePreviewImage();
     const pane = $('#pane-files');
     if (pane) pane.innerHTML = `<div class="pane-title">${esc(S.treeRoot)}</div>
       <div class="file-tools">
@@ -358,12 +360,52 @@ function currentUploadDir() {
   return slash >= 0 ? sel.slice(0, slash) : '';
 }
 
+const IMAGE_PREVIEW_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+
+/// Release the blob URL behind an image preview so clicking through a folder of
+/// images doesn't pile up object URLs for the lifetime of the page.
+function revokePreviewImage() {
+  if (S.previewImageUrl) {
+    URL.revokeObjectURL(S.previewImageUrl);
+    S.previewImageUrl = null;
+  }
+}
+
 async function openFile(path, row) {
+  // A workspace-relative reference keeps the line-selection toolbar working.
+  const root = String(S.treeRoot || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const abs = String(path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const ref = root && abs.toLowerCase().startsWith(root.toLowerCase() + '/')
+    ? abs.slice(root.length + 1) : (abs || null);
+
+  S.selectedFile = path;
+  $$('.tree-row').forEach((el) => el.classList.toggle('selected', el.dataset.path === path));
+  const preview = $('#file-preview');
+  revokePreviewImage();
+
+  if (IMAGE_PREVIEW_EXT.test(path)) {
+    S.currentPreviewRef = null; // images have no line numbers to reference
+    try {
+      // The download endpoint sets Content-Disposition: attachment, so read the
+      // bytes and hand the browser a blob URL instead of using it as <img src>.
+      const res = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`);
+      if (res.status === 401) { handleUnauthorized(); return; }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      S.previewImageUrl = url;
+      if (preview) {
+        preview.innerHTML = `<div class="fp-path">${esc(path)} · ${blob.size} B · 点击查看原图</div>`
+          + `<a class="fp-image-link" href="${esc(url)}" target="_blank" rel="noopener"><img class="fp-image" src="${esc(url)}" alt="${esc(path)}" /></a>`;
+      }
+    } catch (err) {
+      if (preview) preview.innerHTML = `<div class="fp-path">图片预览失败：${esc(err.message)}</div>`;
+    }
+    return;
+  }
+
   try {
     const data = await api(`/api/workspace/file?path=${encodeURIComponent(path)}`);
-    S.selectedFile = path;
-    $$('.tree-row').forEach((el) => el.classList.toggle('selected', el.dataset.path === path));
-    const preview = $('#file-preview');
     if (preview) {
       const lines = String(data.content).split('\n');
       // Render as a line-numbered grid so the selection toolbar can compute
@@ -372,14 +414,7 @@ async function openFile(path, row) {
         `<div class="fp-line" data-ln="${i + 1}"><span class="fp-ln">${i + 1}</span><span class="fp-tx">${esc(l) || ' '}</span></div>`
       ).join('');
       preview.innerHTML = `<div class="fp-path">${esc(data.path)} · ${data.size} B</div><div class="fp-code">${body}</div>`;
-      // Store a workspace-relative path for the @reference.
-      const root = String(S.treeRoot || '').replace(/\\/g, '/').replace(/\/+$/, '');
-      const abs = String(data.path || '').replace(/\\/g, '/').replace(/\/+$/, '');
-      if (root && abs.toLowerCase().startsWith(root.toLowerCase() + '/')) {
-        S.currentPreviewRef = abs.slice(root.length + 1);
-      } else {
-        S.currentPreviewRef = abs || null;
-      }
+      S.currentPreviewRef = ref;
     }
     if (row && !$('#pane-files').contains(row)) switchTab('files');
   } catch (err) {

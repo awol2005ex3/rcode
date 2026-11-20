@@ -637,6 +637,9 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .file-preview .fp-line:hover { background: rgba(139, 131, 245, .06); }
 .file-preview .fp-ln { flex: 0 0 44px; text-align: right; padding: 0 8px 0 0; color: var(--dim); user-select: none; -webkit-user-select: none; border-right: 1px solid var(--border-soft); margin-right: 8px; }
 .file-preview .fp-tx { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; padding-right: 9px; }
+/* Image files preview inline from a blob URL; click to open the original. */
+.file-preview .fp-image-link { display: block; width: fit-content; max-width: 100%; }
+.file-preview .fp-image { display: block; max-width: 100%; max-height: 420px; object-fit: contain; background: var(--code-bg); border: 1px solid var(--border-soft); border-radius: 6px; cursor: zoom-in; }
 
 /* Floating selection toolbar for the file preview (dsh-style). Fixed-position
    so it can sit just above the selection regardless of the pane's scroll. */
