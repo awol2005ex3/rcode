@@ -56,6 +56,29 @@ function bindUI() {
       setTimeout(() => { if (btn.isConnected) btn.textContent = '📊 导出 Excel'; }, 1400);
     }
   });
+  // Code blocks carry a copy button in .code-head; delegated because streaming
+  // re-renders replace the node. Reads text off the sibling <code> so the
+  // rendered HTML never becomes the clipboard content.
+  document.addEventListener('click', async (e) => {
+    const btn = e.target.closest && e.target.closest('.code-copy');
+    if (!btn) return;
+    const block = btn.closest('.code-block');
+    const code = block && block.querySelector('pre code');
+    if (!code) return;
+    const text = code.textContent;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
+      else {
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+      }
+      if (btn.isConnected) { btn.textContent = '已复制'; btn.classList.add('copied'); }
+      setTimeout(() => { if (btn.isConnected) { btn.textContent = '复制'; btn.classList.remove('copied'); } }, 1400);
+    } catch (err) {
+      if (btn.isConnected) { btn.textContent = '复制失败'; setTimeout(() => { if (btn.isConnected) btn.textContent = '复制'; }, 1400); }
+    }
+  });
   // Dragging a file row out of the tree carries its workspace-relative path,
   // so it can be dropped into the prompt box as an `@path` reference.
   document.addEventListener('dragstart', (e) => {
@@ -64,6 +87,9 @@ function bindUI() {
     e.dataTransfer.setData('application/x-rcode-path', row.dataset.path);
     e.dataTransfer.effectAllowed = 'copy';
   });
+  // ＋ 新增 buttons: append a blank in-memory item, then open the popup editor
+  // focused on that row. Models/workspaces/roles stay dirty until the footer
+  // 保存配置 submits; the editor just writes into the in-memory item.
   $('#add-model').onclick = () => {
     if (!S.settings) return;
     const id = `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -73,6 +99,7 @@ function bindUI() {
       sort_order: S.settings.models.length, created_at: 0,
     });
     renderSettingsList();
+    openSettingsEditor('model', S.settings.models.length - 1);
   };
   $('#add-workspace').onclick = () => {
     if (!S.settings) return;
@@ -81,6 +108,7 @@ function bindUI() {
       id, name: '新工作区', path: '', created_at: 0, last_used_at: 0,
     });
     renderSettingsList();
+    openSettingsEditor('workspace', S.settings.workspaces.length - 1);
   };
   $('#add-role').onclick = () => {
     if (!S.settings) return;
@@ -90,10 +118,10 @@ function bindUI() {
       sort_order: (S.settings.roles || []).length, created_at: 0,
     });
     renderSettingsList();
+    openSettingsEditor('role', S.settings.roles.length - 1);
   };
-  // Managed-capability add buttons: append a blank card to the relevant list
-  // and switch to that tab so the admin can fill it in. Saving goes through
-  // the dedicated endpoint (not the whole-settings 保存配置 footer).
+  // Managed-capability add buttons: append a blank item and open the editor,
+  // which saves via the dedicated endpoint (not the whole-settings footer).
   $('#add-mcp').onclick = () => {
     S.managed.mcp = S.managed.mcp || [];
     S.managed.mcp.push({
@@ -101,14 +129,32 @@ function bindUI() {
       active_version: 0, updated_at: 0, note: '',
     });
     renderMcpList();
+    openManagedEditor('mcp', S.managed.mcp.length - 1);
   };
-  $('#add-skill').onclick = () => {
-    S.managed.skills = S.managed.skills || [];
-    S.managed.skills.push({
-      id: '', name: '新技能', path: '', description: '', enabled: true,
-      active_version: 0, updated_at: 0, note: '',
-    });
-    renderSkillList();
+  // Real import: ask for the SKILL.md path, POST it to the backend which reads
+  // and parses the real frontmatter and lands it in SQLite in one shot. No
+  // in-memory placeholder — the skill is persisted immediately and shows up in
+  // the authorisation (授权) table right away.
+  $('#add-skill').onclick = async () => {
+    const p = prompt('输入技能目录路径（含 SKILL.md 的目录），例如 D:\\skills\\code-review：');
+    if (p === null) return;
+    const path = p.trim();
+    if (!path) {
+      appendNote('路径不能为空', 'error');
+      return;
+    }
+    try {
+      await api('/api/capabilities/skills', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: null, name: path, path, enabled: true, note: '导入',
+        }),
+      });
+      await loadManagedSkills();
+      appendNote('技能已导入并入库，可在「授权」里勾选给普通用户');
+    } catch (err) {
+      appendNote(`导入技能失败：${err.message}`, 'error');
+    }
   };
   const casTest = $('#btn-cas-test');
   if (casTest) casTest.onclick = async () => {
@@ -166,6 +212,18 @@ function bindUI() {
   if (logoutBtn) logoutBtn.onclick = adminLogout;
   $('#btn-close-settings').onclick = () => $('#settings').classList.add('hidden');
   $('#btn-save-settings').onclick = saveSettings;
+  // Popup editor buttons: Cancel/✕ discard nothing (inputs already wrote into
+  // the in-memory item, so models/workspaces/roles keep the edits until the
+  // footer 保存配置; MCP/Skills discard on cancel because the editor is the
+  // only writer for those). Save routes to the correct save path by kind.
+  $('#editor-close').onclick = closeSettingsEditor;
+  $('#editor-cancel').onclick = closeSettingsEditor;
+  $('#editor-save').onclick = () => {
+    const ed = S.editing;
+    if (!ed) return;
+    if (ed.kind === 'mcp' || ed.kind === 'skill') saveManagedEditor();
+    else saveSettingsEditor();
+  };
   // No click-outside-to-close: accidental clicks on the backdrop would discard
   // an unsaved settings form. Close only via ✕ / Escape / successful save.
   $('#prompt').onkeydown = (e) => {
@@ -180,7 +238,12 @@ function bindUI() {
   $$('.tab').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
   $$('.settings-tab').forEach((btn) => { btn.onclick = () => switchSettingsTab(btn.dataset.stab); });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') $('#settings').classList.add('hidden');
+    if (e.key !== 'Escape') return;
+    // Popup editor sits above the settings modal; Escape closes the topmost
+    // layer only so a stray Escape doesn't also discard the whole settings form.
+    const ed = $('#settings-editor');
+    if (ed && !ed.classList.contains('hidden')) { closeSettingsEditor(); return; }
+    $('#settings').classList.add('hidden');
   });
 }
 

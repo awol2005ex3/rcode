@@ -154,7 +154,7 @@ function applyTheme(theme, persist = true) {
   }
   const btn = $('#btn-theme');
   if (btn) {
-    btn.textContent = next === 'light' ? '☾' : '☀';
+    // Icons are inline SVGs toggled by CSS via [data-theme]; keep the tooltip in sync.
     btn.title = next === 'light' ? '切换到暗色主题' : '切换到亮色主题';
   }
   // Re-render already-drawn diagrams with the new palette; their source stays

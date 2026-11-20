@@ -5,6 +5,34 @@
    stream and replays the event log; cross-workspace selection activates that
    workspace. */
 
+// Line icons for the session list (WorkBuddy-style, driven by .ico CSS).
+// Six-spoke teal spinner, matching WorkBuddy's running-session indicator.
+const RUN_ICON = '<svg class="ico-run" viewBox="0 0 24 24" aria-hidden="true">' +
+  '<g stroke="currentColor" stroke-width="2.6" stroke-linecap="round">' +
+  '<path d="M12 4.5v3"/><path d="M12 16.5v3" opacity=".45"/>' +
+  '<path d="M4.5 12h3" opacity=".7"/><path d="M16.5 12h3"/>' +
+  '<path d="M6.7 6.7l2.1 2.1" opacity=".55"/><path d="M15.2 15.2l2.1 2.1"/>' +
+  '<path d="M17.3 6.7l-2.1 2.1" opacity=".7"/><path d="M8.8 15.2l-2.1 2.1" opacity=".45"/>' +
+  '</g></svg>';
+const RENAME_ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
+const DELETE_ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
+const FILE_ICON = '<svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>';
+const FOLDER_ICON = '<svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+
+// Relative time for the session list, WorkBuddy style: "刚刚 / N分钟前 /
+// N小时前 / N天前 / M月D日". Kept local so panels.js keeps its exact HH:MM.
+function fmtRelative(ts) {
+  const t = Number(ts);
+  if (!t) return '';
+  const diff = Date.now() - t;
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}小时前`;
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)}天前`;
+  const d = new Date(t);
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
 async function loadConfig() {
   S.config = await api('/api/config');
   const c = S.config;
@@ -78,12 +106,12 @@ async function loadSessions() {
 function sessionItemHtml(s) {
   return `
     <div class="session-item ${s.id === S.currentId ? 'active' : ''}" data-id="${esc(s.id)}">
-      <span class="s-icon">${s.running ? '<i class="s-run"></i>' : '&#9671;'}</span>
+      <span class="s-icon">${s.running ? RUN_ICON : FILE_ICON}</span>
       <span class="s-title">${esc(s.title)}</span>
-      <span class="s-time">${fmtTime(s.created_at)}</span>
+      <span class="s-time">${fmtRelative(s.created_at)}</span>
       <span class="s-actions">
-        <button class="s-act" data-act="rename" title="重命名">&#9998;</button>
-        <button class="s-act delete" data-act="delete" title="删除会话">&#10005;</button>
+        <button class="s-act" data-act="rename" title="重命名">${RENAME_ICON}</button>
+        <button class="s-act delete" data-act="delete" title="删除会话">${DELETE_ICON}</button>
       </span>
     </div>`;
 }
@@ -98,7 +126,7 @@ function syncSessionRunning(id, running) {
   const el = $$('.session-item').find((node) => node.dataset.id === id);
   if (!el) { renderSessions(); return; }
   const icon = el.querySelector('.s-icon');
-  if (icon) icon.innerHTML = running ? '<i class="s-run"></i>' : '&#9671;';
+  if (icon) icon.innerHTML = running ? RUN_ICON : FILE_ICON;
 }
 
 function renderSessions() {
@@ -113,7 +141,7 @@ function renderSessions() {
   list.innerHTML = S.groups.map((g) => `
     <div class="session-group">
       <div class="group-head ${g.active ? 'active' : ''}" title="${esc(g.path)}">
-        <span class="g-dot"></span><span class="g-name">${esc(g.name)}</span>
+        ${FOLDER_ICON}<span class="g-name">${esc(g.name)}</span>
         ${g.active
           ? '<span class="g-current">当前</span>'
           : `<button class="g-activate" data-ws="${esc(g.id)}">切换</button>`}

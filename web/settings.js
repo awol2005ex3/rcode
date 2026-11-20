@@ -18,9 +18,14 @@ function switchSettingsTab(tab) {
   if (tab === 'mcp') loadManagedMcp().catch((e) => appendNote(`读取 MCP 失败：${e.message}`, 'error'));
   else if (tab === 'skills') loadManagedSkills().catch((e) => appendNote(`读取技能失败：${e.message}`, 'error'));
   else if (tab === 'grants') {
-    loadManagedMcp().catch(() => {});
-    loadManagedSkills().catch(() => {});
-    loadGrants().catch((e) => appendNote(`读取授权失败：${e.message}`, 'error'));
+    // The grants table is rendered from S.managed.mcp / S.managed.skills, so
+    // those lists must be populated BEFORE loadGrants() renders. Awaiting them
+    // avoids the race where loadGrants() resolves first and renders an empty
+    // authorisation table even though skills/MCP are already imported.
+    Promise.all([
+      loadManagedMcp().catch(() => {}),
+      loadManagedSkills().catch(() => {}),
+    ]).then(() => loadGrants().catch((e) => appendNote(`读取授权失败：${e.message}`, 'error')));
   }
 }
 
@@ -65,107 +70,115 @@ async function loadGrants() {
   renderGrants();
 }
 
+/* ---- Settings list: master table + popup editor ----------------------- */
+/* Each entity renders as ONE row in a compact table so a long list fits on
+   screen without scrolling past tall cards. Row "编辑" (or double-click, or the
+   ＋ 新增 button) opens the popup editor overlay, which binds its inputs
+   straight into the in-memory S.settings / S.managed item (same contract as the
+   old in-place cards): models/workspaces/roles stay dirty until the footer
+   保存配置 submits the whole settings payload; MCP/Skills save immediately via
+   their own endpoints from inside the editor. */
+
 function renderSettingsList() {
   const st = S.settings;
   if (!st) return;
   const models = st.models || [];
-  $('#model-list').innerHTML = models.map((m, i) => `
-    <div class="settings-card ${m.id === st.active_model_id ? 'active' : ''}">
-      <div class="sc-head">
-        <button class="sc-current" data-kind="model" data-idx="${i}">
-          ${m.id === st.active_model_id ? '● 当前模型' : '○ 设为当前'}</button>
-        <span class="sc-meta">${esc(m.provider)} · ${esc(m.model_id || '—')}</span>
-        <button class="sc-del" data-kind="model" data-idx="${i}" title="删除模型">✕</button>
-      </div>
-      <div class="sc-grid">
-        ${settingsField('model', i, 'name', '名称', m.name)}
-        ${settingsField('model', i, 'provider', 'Provider', m.provider, {
-          options: [['faux', 'faux · 离线演示'], ['openai', 'openai · OpenAI 兼容']],
-        })}
-        ${settingsField('model', i, 'model_id', '模型 ID', m.model_id, { placeholder: 'deepseek-chat' })}
-        ${settingsField('model', i, 'base_url', 'Base URL', m.base_url, { placeholder: 'https://api.deepseek.com/v1' })}
-        ${settingsField('model', i, 'api_key',
-          `API Key ${m.api_key_set ? `已保存 ${m.api_key_masked}` : '未配置'}`,
-          m.api_key || '', { type: 'password', placeholder: '留空不修改 · 输入 - 清除', wide: true })}
-        <label class="field wide" style="flex-direction:row;align-items:center;gap:8px;">
-          <input type="checkbox" data-kind="model" data-idx="${i}" data-field="supports_vision"
-            ${m.supports_vision ? 'checked' : ''} />
-          <span>支持图片（多模态）— 关闭时附加的图片会被忽略并告警</span>
-        </label>
-      </div>
-    </div>`).join('') || '<div class="pane-empty">暂无模型，点右上角新增</div>';
+  $('#model-list').innerHTML = models.length ? `
+    <table class="settings-table">
+      <thead><tr><th class="st-current"></th><th>名称</th><th>Provider</th><th>模型 ID</th><th>Base URL</th><th class="st-actions"></th></tr></thead>
+      <tbody>${models.map((m, i) => `
+        <tr class="settings-row ${m.id === st.active_model_id ? 'active' : ''}" data-kind="model" data-idx="${i}">
+          <td class="st-current"><button class="sc-current" data-kind="model" data-idx="${i}"
+            title="${m.id === st.active_model_id ? '当前使用' : '设为当前'}">${m.id === st.active_model_id ? '● 当前' : '○ 设为当前'}</button></td>
+          <td>${esc(m.name || '')}</td>
+          <td>${esc(m.provider || '')}</td>
+          <td class="st-mono">${esc(m.model_id || '—')}</td>
+          <td class="st-mono st-ellipsis" title="${esc(m.base_url || '')}">${esc(m.base_url || '—')}</td>
+          <td class="st-actions">${rowActions('model', i, m.id === st.active_model_id)}</td>
+        </tr>`).join('')}</tbody>
+    </table>` : '<div class="pane-empty">暂无模型，点右上角新增</div>';
 
   const workspaces = st.workspaces || [];
-  $('#workspace-list').innerHTML = workspaces.map((w, i) => `
-    <div class="settings-card ${w.id === st.active_workspace_id ? 'active' : ''}">
-      <div class="sc-head">
-        <button class="sc-current" data-kind="workspace" data-idx="${i}">
-          ${w.id === st.active_workspace_id ? '● 当前工作区' : '○ 设为当前'}</button>
-        <span class="sc-meta">${esc(w.path)}</span>
-        <button class="sc-del" data-kind="workspace" data-idx="${i}" title="删除工作区">✕</button>
-      </div>
-      <div class="sc-grid">
-        ${settingsField('workspace', i, 'name', '名称', w.name)}
-        ${settingsField('workspace', i, 'path', '绝对路径', w.path, { placeholder: 'D:\\workspace_rust\\rcode' })}
-      </div>
-    </div>`).join('') || '<div class="pane-empty">暂无工作区，点右上角新增</div>';
+  $('#workspace-list').innerHTML = workspaces.length ? `
+    <table class="settings-table">
+      <thead><tr><th class="st-current"></th><th>名称</th><th>绝对路径</th><th class="st-actions"></th></tr></thead>
+      <tbody>${workspaces.map((w, i) => `
+        <tr class="settings-row ${w.id === st.active_workspace_id ? 'active' : ''}" data-kind="workspace" data-idx="${i}">
+          <td class="st-current"><button class="sc-current" data-kind="workspace" data-idx="${i}"
+            title="${w.id === st.active_workspace_id ? '当前使用' : '设为当前'}">${w.id === st.active_workspace_id ? '● 当前' : '○ 设为当前'}</button></td>
+          <td>${esc(w.name || '')}</td>
+          <td class="st-mono st-ellipsis" title="${esc(w.path || '')}">${esc(w.path || '—')}</td>
+          <td class="st-actions">${rowActions('workspace', i, w.id === st.active_workspace_id)}</td>
+        </tr>`).join('')}</tbody>
+    </table>` : '<div class="pane-empty">暂无工作区，点右上角新增</div>';
 
   const roles = st.roles || [];
-  $('#role-list').innerHTML = roles.map((r, i) => `
-    <div class="settings-card ${r.id === st.active_role_id ? 'active' : ''}">
-      <div class="sc-head">
-        <button class="sc-current" data-kind="role" data-idx="${i}">
-          ${r.id === st.active_role_id ? '● 当前角色' : '○ 设为当前'}</button>
-        <span class="sc-meta">${r.builtin ? '内置' : '自定义'}</span>
-        <button class="sc-del" data-kind="role" data-idx="${i}" title="删除角色">✕</button>
-      </div>
-      <div class="sc-grid">
-        ${settingsField('role', i, 'name', '名称', r.name)}
-        ${settingsField('role', i, 'description', '描述（Markdown）', r.description, { wide: true, textarea: true, rows: 2, placeholder: '一句话说明该角色用途，支持 Markdown' })}
-        ${settingsField('role', i, 'prompt', '系统提示词', r.prompt, { wide: true, textarea: true, rows: 10, placeholder: '该角色的系统提示词' })}
-      </div>
-    </div>`).join('') || '<div class="pane-empty">暂无角色，点右上角新增</div>';
+  $('#role-list').innerHTML = roles.length ? `
+    <table class="settings-table">
+      <thead><tr><th class="st-current"></th><th>名称</th><th>描述</th><th>类型</th><th class="st-actions"></th></tr></thead>
+      <tbody>${roles.map((r, i) => `
+        <tr class="settings-row ${r.id === st.active_role_id ? 'active' : ''}" data-kind="role" data-idx="${i}">
+          <td class="st-current"><button class="sc-current" data-kind="role" data-idx="${i}"
+            title="${r.id === st.active_role_id ? '当前使用' : '设为当前'}">${r.id === st.active_role_id ? '● 当前' : '○ 设为当前'}</button></td>
+          <td>${esc(r.name || '')}</td>
+          <td class="st-ellipsis" title="${esc(r.description || '')}">${esc(r.description || '—')}</td>
+          <td>${r.builtin ? '内置' : '自定义'}</td>
+          <td class="st-actions">${rowActions('role', i, r.id === st.active_role_id, r.builtin)}</td>
+        </tr>`).join('')}</tbody>
+    </table>` : '<div class="pane-empty">暂无角色，点右上角新增</div>';
 
-  $$('#model-list [data-field], #workspace-list [data-field], #role-list [data-field]').forEach((el) => {
-    const apply = () => {
-      const kind = el.dataset.kind;
-      const list = kind === 'model' ? S.settings.models
-        : kind === 'workspace' ? S.settings.workspaces
-        : S.settings.roles;
-      const item = list[Number(el.dataset.idx)];
-      if (!item) return;
-      // Checkboxes carry booleans via .checked; every other control is a string.
-      item[el.dataset.field] = el.type === 'checkbox' ? el.checked : el.value;
-    };
-    el.oninput = apply;
-    el.onchange = apply;
+  bindSettingsRows('#model-list', 'model');
+  bindSettingsRows('#workspace-list', 'workspace');
+  bindSettingsRows('#role-list', 'role');
+  renderUserDefaults(st);
+}
+
+function rowActions(kind, idx, isCurrent, hideDelete) {
+  const del = hideDelete ? '' : `<button class="sc-del" data-act="del" data-kind="${kind}" data-idx="${idx}" title="删除">✕</button>`;
+  return `<button class="sc-edit" data-act="edit" data-kind="${kind}" data-idx="${idx}">编辑</button>${del}`;
+}
+
+/// Bind row click / double-click / action buttons for one settings table.
+function bindSettingsRows(rootSel, kind) {
+  const root = $(rootSel);
+  if (!root) return;
+  root.querySelectorAll('tr.settings-row').forEach((row) => {
+    row.ondblclick = () => openSettingsEditor(kind, Number(row.dataset.idx));
+    const editBtn = row.querySelector('[data-act=edit]');
+    if (editBtn) editBtn.onclick = (e) => { e.stopPropagation(); openSettingsEditor(kind, Number(row.dataset.idx)); };
   });
-  $$('.sc-current').forEach((btn) => {
-    btn.onclick = () => {
-      const kind = btn.dataset.kind;
+  root.querySelectorAll('.sc-current').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const k = btn.dataset.kind;
       let list, key;
-      if (kind === 'model') { list = S.settings.models; key = 'active_model_id'; }
-      else if (kind === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
+      if (k === 'model') { list = S.settings.models; key = 'active_model_id'; }
+      else if (k === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
       else { list = S.settings.roles; key = 'active_role_id'; }
       const item = list[Number(btn.dataset.idx)];
       if (item) S.settings[key] = item.id;
       renderSettingsList();
     };
   });
-  $$('.sc-del').forEach((btn) => {
-    btn.onclick = () => {
-      const kind = btn.dataset.kind;
+  root.querySelectorAll('.sc-del').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const k = btn.dataset.kind;
       let list, key;
-      if (kind === 'model') { list = S.settings.models; key = 'active_model_id'; }
-      else if (kind === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
+      if (k === 'model') { list = S.settings.models; key = 'active_model_id'; }
+      else if (k === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
       else { list = S.settings.roles; key = 'active_role_id'; }
       const [gone] = list.splice(Number(btn.dataset.idx), 1);
       if (gone && S.settings[key] === gone.id) S.settings[key] = list[0]?.id || '';
       renderSettingsList();
     };
   });
-  renderUserDefaults(st);
 }
+
+/* ---- Popup editor overlay ---------------------------------------------- */
+/* One overlay element (`#settings-editor`) is reused for every entity. Fields
+   are declared per kind, rendered once on open, and bound back into the same
+   in-memory item so the existing save paths keep working unchanged. */
 
 /// Login tab: the model/role forced on CAS users. Rebuilt on every settings
 /// render so newly added or deleted profiles are reflected immediately.
@@ -186,6 +199,122 @@ function renderUserDefaults(st) {
       `<option value="${esc(r.id)}" title="${esc(r.description || '')}">${esc(r.name)}</option>`).join('');
     roleSel.value = st.user_default_role_id || st.active_role_id || '';
   }
+}
+
+function editorFieldsHtml(kind, item) {
+  const f = settingsField;
+  if (kind === 'model') {
+    return [
+      f('model', 0, 'name', '名称', item.name),
+      f('model', 0, 'provider', 'Provider', item.provider, {
+        options: [['faux', 'faux · 离线演示'], ['openai', 'openai · OpenAI 兼容']],
+      }),
+      f('model', 0, 'model_id', '模型 ID', item.model_id, { placeholder: 'deepseek-chat' }),
+      f('model', 0, 'base_url', 'Base URL', item.base_url, { placeholder: 'https://api.deepseek.com/v1' }),
+      f('model', 0, 'api_key',
+        `API Key ${item.api_key_set ? `已保存 ${item.api_key_masked}` : '未配置'}`,
+        item.api_key || '', { type: 'password', placeholder: '留空不修改 · 输入 - 清除', wide: true }),
+      `<label class="switch-row wide" style="grid-column:1 / -1;">
+         <input type="checkbox" data-kind="model" data-idx="0" data-field="supports_vision"
+           ${item.supports_vision ? 'checked' : ''} />
+         <span><strong>支持图片（多模态）</strong><em>关闭时附加的图片会被忽略并告警</em></span>
+       </label>`,
+    ].join('');
+  }
+  if (kind === 'workspace') {
+    return [
+      f('workspace', 0, 'name', '名称', item.name),
+      f('workspace', 0, 'path', '绝对路径', item.path, { placeholder: 'D:\\workspace_rust\\rcode' }),
+    ].join('');
+  }
+  if (kind === 'role') {
+    return [
+      f('role', 0, 'name', '名称', item.name),
+      f('role', 0, 'description', '描述（Markdown）', item.description, { wide: true, textarea: true, rows: 2, placeholder: '一句话说明该角色用途，支持 Markdown' }),
+      f('role', 0, 'prompt', '系统提示词', item.prompt, { wide: true, textarea: true, rows: 12, placeholder: '该角色的系统提示词' }),
+    ].join('');
+  }
+  return '';
+}
+
+function openSettingsEditor(kind, idx) {
+  if (!S.settings) return;
+  const list = kind === 'model' ? S.settings.models
+    : kind === 'workspace' ? S.settings.workspaces
+    : S.settings.roles;
+  const item = list[idx];
+  if (!item) return;
+  const titles = { model: '编辑模型', workspace: '编辑工作区', role: '编辑角色' };
+  S.editing = { kind, idx };
+  const ed = $('#settings-editor');
+  if (!ed) return;
+  $('#editor-title').textContent = titles[kind] || '编辑';
+  $('#editor-body').innerHTML = `<div class="editor-grid">${editorFieldsHtml(kind, item)}</div>`;
+  $('#editor-save').textContent = '保存到列表';
+  ed.classList.remove('hidden');
+  bindEditorInputs('#editor-body', kind, idx);
+  const first = $('#editor-body input, #editor-body textarea, #editor-body select');
+  if (first) first.focus();
+}
+
+function closeSettingsEditor() {
+  S.editing = null;
+  const ed = $('#settings-editor');
+  if (!ed) return;
+  ed.classList.add('hidden');
+  $('#editor-body').innerHTML = '';
+}
+
+/// Wire editor inputs to write into the in-memory item. `data-idx` is always 0
+/// inside the editor (a single item is rendered); it maps back to S.editing.idx.
+function bindEditorInputs(rootSel, kind, idx) {
+  const root = $(rootSel);
+  if (!root) return;
+  const list = kind === 'model' ? S.settings.models
+    : kind === 'workspace' ? S.settings.workspaces
+    : S.settings.roles;
+  const item = list[idx];
+  if (!item) return;
+  root.querySelectorAll('[data-field]').forEach((el) => {
+    const apply = () => {
+      item[el.dataset.field] = el.type === 'checkbox' ? el.checked : el.value;
+    };
+    el.oninput = apply;
+    el.onchange = apply;
+  });
+}
+
+function saveSettingsEditor() {
+  const ed = S.editing;
+  if (!ed || !S.settings) return;
+  // Values were written into the item on every input; just flush UI.
+  closeSettingsEditor();
+  renderSettingsList();
+  renderUserDefaults(S.settings);
+}
+
+/* ---- Managed capabilities (MCP / Skills) ------------------------------ */
+/* Data lives in the global config.sqlite `mcp` and `skills` tables, with a
+   version history snapshot on every save. Each row opens the same popup
+   editor; 保存 inside the editor POSTs the dedicated endpoint immediately (the
+   footer 保存配置 button is NOT used for these tabs). */
+
+async function loadManagedMcp() {
+  const r = await api('/api/capabilities/mcp');
+  S.managed.mcp = r.items || [];
+  renderMcpList();
+}
+
+async function loadManagedSkills() {
+  const r = await api('/api/capabilities/skills');
+  S.managed.skills = r.items || [];
+  renderSkillList();
+}
+
+async function loadGrants() {
+  const r = await api('/api/capabilities/grants');
+  S.managed.grants = r.grants || [];
+  renderGrants();
 }
 
 /// Load the auth view into the 登录 tab (admin only). Fields are masked by the
@@ -370,84 +499,51 @@ function renderMcpList() {
   const list = S.managed.mcp || [];
   const el = $('#mcp-list');
   if (!el) return;
-  el.innerHTML = list.map((m, i) => {
-    const cfg = m.config || {};
-    const transport = cfg.url ? 'HTTP' : 'stdio';
-    return `
-    <div class="settings-card">
-      <div class="sc-head">
-        <strong>${esc(m.name)}</strong>
-        <span class="sc-meta">${transport} · v${m.active_version} · ${m.enabled ? '启用' : '禁用'}</span>
-        <div class="sc-actions">
-          <button class="sc-version" data-kind="mcp" data-idx="${i}" title="版本历史">v${m.active_version} ▾</button>
-          <button class="sc-del" data-kind="mcp" data-idx="${i}" title="删除">✕</button>
-        </div>
-      </div>
-      <div class="sc-grid">
-        ${settingsField('mcp', i, 'name', '名称', m.name, { placeholder: 'webfetch' })}
-        ${settingsField('mcp', i, 'transport', '传输', cfg.url ? 'http' : 'stdio', {
-          options: [['stdio', 'stdio（子进程）'], ['http', 'http（流式 HTTP）']],
-        })}
-        ${cfg.url
-          ? settingsField('mcp', i, 'url', 'URL', cfg.url, { wide: true, placeholder: 'https://mcp.example.com/mcp' })
-          : settingsField('mcp', i, 'command', '命令', cfg.command || '', { wide: true, placeholder: 'npx' })}
-        <label class="field wide"><span>参数 args<em>JSON 数组</em></span>
-          <textarea data-kind="mcp" data-idx="${i}" data-field="args" rows="2"
-            placeholder='["-y", "@modelcontextprotocol/server-filesystem", "C:\\path"]'>${esc(JSON.stringify(cfg.args || []))}</textarea>
-        </label>
-        <label class="field wide"><span>环境变量 env<em>JSON 对象；值显示 -keep 表示保留原值，输入 - 清除</em></span>
-          <textarea data-kind="mcp" data-idx="${i}" data-field="env" rows="3"
-            placeholder='{"API_TOKEN":"-keep"}'>${esc(JSON.stringify(cfg.env || {}))}</textarea>
-        </label>
-        <label class="field wide"><span>HTTP 头 headers<em>仅 HTTP；同上 -keep / - 清除</em></span>
-          <textarea data-kind="mcp" data-idx="${i}" data-field="headers" rows="2"
-            placeholder='{"Authorization":"-keep"}'>${esc(JSON.stringify(cfg.headers || {}))}</textarea>
-        </label>
-        <label class="field"><span>版本说明<em>保存时写入的版本备注</em></span>
-          <input type="text" data-kind="mcp" data-idx="${i}" data-field="note" placeholder="例如：更新 token" />
-        </label>
-        <label class="field wide" style="flex-direction:row;align-items:center;gap:8px;">
-          <input type="checkbox" data-kind="mcp" data-idx="${i}" data-field="enabled" ${m.enabled ? 'checked' : ''} />
-          <span>启用</span>
-        </label>
-      </div>
-      <div class="sc-actions-bar">
-        <button class="btn ghost small" data-act="save" data-kind="mcp" data-idx="${i}">保存为新版本</button>
-      </div>
-    </div>`;
-  }).join('') || '<div class="pane-empty">暂无 MCP，点右上角新增</div>';
-  bindManagedCard('#mcp-list', 'mcp');
+  el.innerHTML = list.length ? `
+    <table class="settings-table">
+      <thead><tr><th>名称</th><th>传输</th><th>目标（URL / 命令）</th><th>版本</th><th>状态</th><th class="st-actions"></th></tr></thead>
+      <tbody>${list.map((m, i) => {
+        const cfg = m.config || {};
+        const target = cfg.url || cfg.command || '—';
+        return `<tr class="settings-row ${m.enabled ? '' : 'disabled'}" data-kind="mcp" data-idx="${i}">
+          <td>${esc(m.name)}</td>
+          <td>${cfg.url ? 'HTTP' : 'stdio'}</td>
+          <td class="st-mono st-ellipsis" title="${esc(target)}">${esc(target)}</td>
+          <td class="st-mono">v${m.active_version}</td>
+          <td>${m.enabled ? '启用' : '禁用'}</td>
+          <td class="st-actions">
+            <button class="sc-edit" data-act="edit" data-kind="mcp" data-idx="${i}">编辑</button>
+            <button class="sc-version" data-act="version" data-kind="mcp" data-idx="${i}" title="版本历史">v${m.active_version} ▾</button>
+            <button class="sc-del" data-act="del" data-kind="mcp" data-idx="${i}" title="删除">✕</button>
+          </td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>` : '<div class="pane-empty">暂无 MCP，点右上角新增</div>';
+  bindManagedRow('#mcp-list', 'mcp');
 }
 
 function renderSkillList() {
   const list = S.managed.skills || [];
   const el = $('#skill-list');
   if (!el) return;
-  el.innerHTML = list.map((s, i) => `
-    <div class="settings-card">
-      <div class="sc-head">
-        <strong>${esc(s.name)}</strong>
-        <span class="sc-meta">v${s.active_version} · ${s.enabled ? '启用' : '禁用'}</span>
-        <div class="sc-actions">
-          <button class="sc-version" data-kind="skill" data-idx="${i}" title="版本历史">v${s.active_version} ▾</button>
-          <button class="sc-del" data-kind="skill" data-idx="${i}" title="删除">✕</button>
-        </div>
-      </div>
-      <div class="sc-grid">
-        ${settingsField('skill', i, 'name', '名称', s.name)}
-        ${settingsField('skill', i, 'path', '路径', s.path, { wide: true, placeholder: 'D:\\skills\\code-review' })}
-        ${settingsField('skill', i, 'description', '描述', s.description, { wide: true, textarea: true, rows: 2 })}
-        ${settingsField('skill', i, 'note', '版本说明', '', { wide: true, placeholder: '保存时写入的备注' })}
-        <label class="field wide" style="flex-direction:row;align-items:center;gap:8px;">
-          <input type="checkbox" data-kind="skill" data-idx="${i}" data-field="enabled" ${s.enabled ? 'checked' : ''} />
-          <span>启用</span>
-        </label>
-      </div>
-      <div class="sc-actions-bar">
-        <button class="btn ghost small" data-act="save" data-kind="skill" data-idx="${i}">保存为新版本</button>
-      </div>
-    </div>`).join('') || '<div class="pane-empty">暂无技能，点右上角导入</div>';
-  bindManagedCard('#skill-list', 'skill');
+  el.innerHTML = list.length ? `
+    <table class="settings-table">
+      <thead><tr><th>名称</th><th>路径</th><th>描述</th><th>版本</th><th>状态</th><th class="st-actions"></th></tr></thead>
+      <tbody>${list.map((s, i) => `
+        <tr class="settings-row ${s.enabled ? '' : 'disabled'}" data-kind="skill" data-idx="${i}">
+          <td>${esc(s.name)}</td>
+          <td class="st-mono st-ellipsis" title="${esc(s.path || '')}">${esc(s.path || '—')}</td>
+          <td class="st-ellipsis" title="${esc(s.description || '')}">${esc(s.description || '—')}</td>
+          <td class="st-mono">v${s.active_version}</td>
+          <td>${s.enabled ? '启用' : '禁用'}</td>
+          <td class="st-actions">
+            <button class="sc-edit" data-act="edit" data-kind="skill" data-idx="${i}">编辑</button>
+            <button class="sc-version" data-act="version" data-kind="skill" data-idx="${i}" title="版本历史">v${s.active_version} ▾</button>
+            <button class="sc-del" data-act="del" data-kind="skill" data-idx="${i}" title="删除">✕</button>
+          </td>
+        </tr>`).join('')}</tbody>
+    </table>` : '<div class="pane-empty">暂无技能，点右上角导入</div>';
+  bindManagedRow('#skill-list', 'skill');
 }
 
 function renderGrants() {
@@ -517,35 +613,22 @@ function renderGrants() {
   });
 }
 
-function bindManagedCard(rootSel, kind) {
+function bindManagedRow(rootSel, kind) {
   const root = $(rootSel);
   if (!root) return;
   const plural = kind === 'mcp' ? 'mcp' : 'skills'; // endpoint segment
-  root.querySelectorAll('[data-field]').forEach((el) => {
-    const handler = () => {
-      const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
-      const item = list[Number(el.dataset.idx)];
-      if (!item) return;
-      const field = el.dataset.field;
-      if (field === 'transport') {
-        item._switchTransport = el.value;
-        if (kind === 'mcp') renderMcpList();
-        return;
-      }
-      if (el.type === 'checkbox') item[field] = el.checked;
-      else item[field] = el.value;
-    };
-    el.oninput = handler;
-    el.onchange = handler;
+  root.querySelectorAll('tr.settings-row').forEach((row) => {
+    row.ondblclick = () => openManagedEditor(kind, Number(row.dataset.idx));
   });
-  root.querySelectorAll('[data-act=save]').forEach((btn) => {
-    btn.onclick = () => saveManagedCard(kind, Number(btn.dataset.idx));
+  root.querySelectorAll('[data-act=edit]').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); openManagedEditor(kind, Number(btn.dataset.idx)); };
   });
-  root.querySelectorAll('.sc-version').forEach((btn) => {
-    btn.onclick = () => openVersionPanel(kind, Number(btn.dataset.idx));
+  root.querySelectorAll('[data-act=version]').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); openVersionPanel(kind, Number(btn.dataset.idx)); };
   });
   root.querySelectorAll('.sc-del').forEach((btn) => {
-    btn.onclick = async () => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
       const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
       const item = list[Number(btn.dataset.idx)];
       if (!item || !item.id) return;
@@ -560,6 +643,131 @@ function bindManagedCard(rootSel, kind) {
       }
     };
   });
+}
+
+/* Open the popup editor for an MCP / Skill row. Saving hits the dedicated
+   endpoint from inside the editor so the whole-settings footer is untouched. */
+function openManagedEditor(kind, idx) {
+  const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
+  const item = list[idx];
+  if (!item) return;
+  S.editing = { kind, idx };
+  const ed = $('#settings-editor');
+  if (!ed) return;
+  $('#editor-title').textContent = kind === 'mcp' ? '编辑 MCP' : '编辑技能';
+  $('#editor-body').innerHTML = `<div class="editor-grid">${managedFieldsHtml(kind, item)}</div>`;
+  $('#editor-save').textContent = item.id ? '保存为新版本' : '创建';
+  ed.classList.remove('hidden');
+  bindManagedEditorInputs('#editor-body', kind, idx);
+  const first = $('#editor-body input, #editor-body textarea, #editor-body select');
+  if (first) first.focus();
+}
+
+function managedFieldsHtml(kind, item) {
+  const f = settingsField;
+  if (kind === 'mcp') {
+    const cfg = item.config || {};
+    return [
+      f('mcp', 0, 'name', '名称', item.name, { placeholder: 'webfetch' }),
+      f('mcp', 0, 'transport', '传输', cfg.url ? 'http' : 'stdio', {
+        options: [['stdio', 'stdio（子进程）'], ['http', 'http（流式 HTTP）']],
+      }),
+      cfg.url
+        ? f('mcp', 0, 'url', 'URL', cfg.url, { wide: true, placeholder: 'https://mcp.example.com/mcp' })
+        : f('mcp', 0, 'command', '命令', cfg.command || '', { wide: true, placeholder: 'npx' }),
+      `<label class="field wide"><span>参数 args<em>JSON 数组</em></span>
+        <textarea data-kind="mcp" data-idx="0" data-field="args" rows="2"
+          placeholder='["-y", "@modelcontextprotocol/server-filesystem", "C:\\path"]'>${esc(JSON.stringify(cfg.args || []))}</textarea>
+      </label>`,
+      `<label class="field wide"><span>环境变量 env<em>JSON 对象；值显示 -keep 表示保留原值，输入 - 清除</em></span>
+        <textarea data-kind="mcp" data-idx="0" data-field="env" rows="3"
+          placeholder='{"API_TOKEN":"-keep"}'>${esc(JSON.stringify(cfg.env || {}))}</textarea>
+      </label>`,
+      `<label class="field wide"><span>HTTP 头 headers<em>仅 HTTP；同上 -keep / - 清除</em></span>
+        <textarea data-kind="mcp" data-idx="0" data-field="headers" rows="2"
+          placeholder='{"Authorization":"-keep"}'>${esc(JSON.stringify(cfg.headers || {}))}</textarea>
+      </label>`,
+      f('mcp', 0, 'note', '版本说明', item.note || '', { wide: true, placeholder: '例如：更新 token' }),
+      `<label class="field wide" style="flex-direction:row;align-items:center;gap:8px;">
+        <input type="checkbox" data-kind="mcp" data-idx="0" data-field="enabled" ${item.enabled ? 'checked' : ''} />
+        <span>启用</span>
+      </label>`,
+    ].join('');
+  }
+  return [
+    f('skill', 0, 'name', '名称', item.name),
+    f('skill', 0, 'path', '路径', item.path, { wide: true, placeholder: 'D:\\skills\\code-review' }),
+    f('skill', 0, 'description', '描述', item.description, { wide: true, textarea: true, rows: 2 }),
+    f('skill', 0, 'note', '版本说明', item.note || '', { wide: true, placeholder: '保存时写入的备注' }),
+    `<label class="field wide" style="flex-direction:row;align-items:center;gap:8px;">
+      <input type="checkbox" data-kind="skill" data-idx="0" data-field="enabled" ${item.enabled ? 'checked' : ''} />
+      <span>启用</span>
+    </label>`,
+  ].join('');
+}
+
+function bindManagedEditorInputs(rootSel, kind, idx) {
+  const root = $(rootSel);
+  if (!root) return;
+  const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
+  const item = list[idx];
+  if (!item) return;
+  root.querySelectorAll('[data-field]').forEach((el) => {
+    const handler = () => {
+      const field = el.dataset.field;
+      if (field === 'transport') {
+        item._switchTransport = el.value;
+        // Toggle the URL/command field in-place so the editor reflects transport.
+        const cfg = item.config || (item.config = {});
+        const wrap = el.closest('.editor-grid');
+        if (!wrap) return;
+        const existing = wrap.querySelector('[data-field=url], [data-field=command]');
+        const label = existing?.closest('label.field');
+        if (label) {
+          const target = el.value === 'http' ? 'url' : 'command';
+          if (existing.dataset.field !== target) {
+            label.outerHTML = el.value === 'http'
+              ? settingsField('mcp', 0, 'url', 'URL', cfg.url || '', { wide: true, placeholder: 'https://mcp.example.com/mcp' })
+              : settingsField('mcp', 0, 'command', '命令', cfg.command || '', { wide: true, placeholder: 'npx' });
+            // Rebind the freshly-inserted control.
+            const next = wrap.querySelector(`[data-field=${target}]`);
+            if (next) {
+              next.oninput = next.onchange = () => { item.config[target] = next.value; };
+            }
+          }
+        }
+        return;
+      }
+      if (el.type === 'checkbox') item[field] = el.checked;
+      else item[field] = el.value;
+    };
+    el.oninput = handler;
+    el.onchange = handler;
+  });
+}
+
+async function saveManagedEditor() {
+  const ed = S.editing;
+  if (!ed || (ed.kind !== 'mcp' && ed.kind !== 'skill')) return;
+  const list = ed.kind === 'mcp' ? S.managed.mcp : S.managed.skills;
+  const item = list[ed.idx];
+  if (!item) return;
+  if (!item.name || !item.name.trim()) {
+    appendNote('名称不能为空', 'error');
+    return;
+  }
+  try {
+    await api(`/api/capabilities/${ed.kind === 'mcp' ? 'mcp' : 'skills'}`, {
+      method: 'POST',
+      body: JSON.stringify(managedPayload(ed.kind, item)),
+    });
+    closeSettingsEditor();
+    if (ed.kind === 'mcp') await loadManagedMcp(); else await loadManagedSkills();
+    await loadCapabilities();
+    appendNote('已保存为新版本');
+  } catch (err) {
+    appendNote(`保存失败：${err.message}`, 'error');
+  }
 }
 
 function managedPayload(kind, item) {

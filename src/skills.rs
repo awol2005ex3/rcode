@@ -102,7 +102,7 @@ pub fn discover(workspace: &Path) -> Vec<Skill> {
     found.into_values().collect()
 }
 
-fn parse_skill(
+pub fn parse_skill(
     file: &Path,
     dir: &Path,
     fallback_name: &str,

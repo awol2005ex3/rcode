@@ -928,7 +928,7 @@ function contextBar(pct) {
 }
 
 // ── inline-SVG charts (zero dependencies, matches the project's no-build rule)
-const CTX_PALETTE = ['#7aa2ff', '#a78bfa', '#48d597', '#e3b341', '#ff6b6b', '#5fd4e8', '#f28fb2', '#9aa7ff'];
+const CTX_PALETTE = ['#8b83f5', '#4d8fe0', '#48d597', '#e3b341', '#ff6b6b', '#5fd4e8', '#f28fb2', '#a39bf7'];
 
 /// Donut chart. `slices` = [{ label, value, color }]. Returns '' when empty.
 function contextDonut(slices) {

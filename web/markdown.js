@@ -37,7 +37,7 @@ function md(source) {
       i++; // consume closing fence
       const code = buf.join('\n');
       if (lang === 'mermaid') out.push(mermaidBlock(code));
-      else out.push(`<pre class="code"><div class="code-lang">${esc(lang || 'text')}</div><code>${esc(code)}</code></pre>`);
+      else out.push(`<div class="code-block"><div class="code-head"><span class="code-lang">${esc(lang || 'text')}</span><button class="code-copy" type="button" title="复制代码">复制</button></div><pre class="code"><code>${esc(code)}</code></pre></div>`);
       continue;
     }
 

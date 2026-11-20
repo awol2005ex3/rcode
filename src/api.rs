@@ -1190,12 +1190,42 @@ async fn get_plugin_asset(
 
 async fn get_agents(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     let workspace = state.workspace_for(&user.0).await?;
-    let mut report = crate::capabilities::report(&workspace);
-    // Filter the report for regular users: only the managed MCP servers and
-    // skills they've been granted show up. Admins (and installs with auth off)
-    // see everything.
+    // Managed (config.sqlite) skills this identity may see: admins / auth-off
+    // see every enabled one, regular users only those granted. They are merged
+    // into the capabilities report so an imported-and-authorised skill shows up
+    // in the panel (mirrors what the Agent actually loads).
+    let visible_skills = visible_managed_skills(&state, &user.0).await;
+    let mut report = crate::capabilities::report(&workspace, &visible_skills);
+    // Filter the report for regular users: only the managed MCP servers they've
+    // been granted show up (managed skills were already scoped above).
     filter_report_for_user(&state, &user.0, &mut report).await;
     Ok(Json(report))
+}
+
+/// Managed skills visible to this identity. Admin (or auth-off) sees every
+/// enabled skill; a regular user only those they've been granted.
+async fn visible_managed_skills(state: &SharedState, user: &Principal) -> Vec<crate::skills::Skill> {
+    let enforced = state.auth.read().await.enabled;
+    let is_admin = !enforced || user.is_admin();
+    let allowed_skill = state.global.grants_for_user(&user.username, "skill").unwrap_or_default();
+    let mut out: Vec<crate::skills::Skill> = Vec::new();
+    for entry in state.global.skills_list().unwrap_or_default() {
+        if !entry.enabled || (!is_admin && !allowed_skill.iter().any(|id| id == &entry.id)) {
+            continue;
+        }
+        if let Ok(Some(body)) = state.global.skill_version_body(&entry.id, entry.active_version) {
+            let path = std::path::PathBuf::from(&entry.path);
+            out.push(crate::skills::Skill {
+                name: entry.name.clone(),
+                description: entry.description.clone(),
+                body,
+                dir: path.clone(),
+                file: path.join("SKILL.md"),
+                source: "managed",
+            });
+        }
+    }
+    out
 }
 
 /// Regular users only see the `.agents` file entries (those are not
@@ -1447,23 +1477,28 @@ async fn upsert_managed_skill(
     if body.name.trim().is_empty() {
         return Err(ApiError::bad(anyhow!("技能名称不能为空")));
     }
-    // Authoritative body: explicit override wins, otherwise read `SKILL.md` at
-    // the given `path`.
-    let body_text = match body.body.clone() {
+    // Authoritative import: explicit body override wins, otherwise read the
+    // real `SKILL.md` at `path` and parse its frontmatter so the stored
+    // name/description/body reflect the actual file — import lands the true
+    // content in SQLite in one shot (no placeholder row, effective immediately).
+    let path = PathBuf::from(&body.path);
+    let skill_md = path.join("SKILL.md");
+    let text = match body.body.clone() {
         Some(b) => b,
-        None => {
-            let path = PathBuf::from(&body.path).join("SKILL.md");
-            std::fs::read_to_string(&path)
-                .map_err(|err| anyhow!("读取 {path:?} 失败：{err}"))?
-        }
+        None => std::fs::read_to_string(&skill_md)
+            .map_err(|err| anyhow!("读取 {skill_md:?} 失败：{err}"))?,
     };
-    let description = body
-        .description
-        .clone()
+    let parsed = crate::skills::parse_skill(&skill_md, &path, &body.name, "managed");
+    let name = parsed.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| body.name.clone());
+    let description = parsed
+        .as_ref()
+        .map(|s| s.description.clone())
+        .or_else(|| body.description.clone().filter(|d| !d.trim().is_empty()))
         .unwrap_or_default();
+    let body_text = parsed.as_ref().map(|s| s.body.clone()).unwrap_or(text);
     let id = state.global.skill_upsert(
         body.id.clone(),
-        &body.name,
+        &name,
         &body.path,
         &description,
         &body_text,

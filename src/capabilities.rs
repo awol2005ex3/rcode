@@ -125,8 +125,16 @@ fn read_workspace_agents_md(workspace: &Path) -> String {
 
 /// Static discovery only — never spawns an MCP process. Used by
 /// `GET /api/agents` so the panel can show what *would* be loaded.
-pub fn report(workspace: &Path) -> Value {
-    let skills = skills::discover(workspace);
+/// Managed (config.sqlite) skills are merged in, mirroring `load()`'s merge,
+/// so an imported-and-authorised skill shows up in the capabilities panel.
+pub fn report(workspace: &Path, managed_skills: &[crate::skills::Skill]) -> Value {
+    let mut skills = skills::discover(workspace);
+    for ms in managed_skills {
+        // File-based wins on name collision (invariant 23).
+        if !skills.iter().any(|s| s.name == ms.name) {
+            skills.push(ms.clone());
+        }
+    }
     let roots: Vec<Value> = skills::roots(workspace)
         .into_iter()
         .map(|(path, kind)| {
