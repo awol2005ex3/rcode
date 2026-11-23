@@ -82,8 +82,14 @@ function traceGlyph(item) {
 function renderTimeline() {
   const pane = $('#pane-timeline');
   if (!pane) return;
-  const trace = S.trace;
+  // Keep the badge count honest even while the pane is hidden.
   $('#badge-tools').textContent = S.tools.length;
+  // The timeline pane is display:none unless it is the active tab. A historical
+  // replay fires a full O(N) rebuild per tool event; on a few-hundred-step
+  // session that is hundreds of rebuilds of a growing list nobody is watching.
+  // Skip while hidden — switchTab('timeline') re-renders once when it is shown.
+  if (S.tab !== 'timeline') return;
+  const trace = S.trace;
   if (!trace.length) {
     pane.innerHTML = '<div class="pane-empty">还没有轨迹<br>发送一条任务后，这里会按序记录每一步</div>';
     return;
@@ -206,6 +212,10 @@ function renderTodosPane() {
 
 function renderChanges() {
   $('#badge-diffs').textContent = S.diffs.length;
+  // Same lazy pattern as the timeline: a long session's replay adds one diff
+  // card per file change, and rebuilding them while the pane is hidden is wasted
+  // work. The badge above stays live; switchTab('changes') renders on show.
+  if (S.tab !== 'changes') return;
   const pane = $('#pane-changes');
   if (!S.diffs.length) {
     pane.innerHTML = '<div class="pane-empty">本会话还没有文件变更<br>写文件后会自动生成 diff</div>';
@@ -999,6 +1009,11 @@ function switchTab(tab) {
   if (tab === 'agents') loadCapabilities();
   if (tab === 'context') loadContextStats();
   if (tab === 'git') loadGit();
+  // The timeline is only rebuilt lazily while hidden (see renderTimeline), so a
+  // long session that just finished replaying has stale rows here. Refresh once
+  // on show instead of paying for hundreds of rebuilds during load.
+  if (tab === 'timeline') renderTimeline();
+  if (tab === 'changes') renderChanges();
 }
 
 // ── context statistics (dsh-context port) ────────────────────────────────────

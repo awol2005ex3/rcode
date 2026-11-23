@@ -313,6 +313,11 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 /* Conversation column: fluid with the middle pane, capped only so ultra-wide
    monitors don't produce unreadably long lines. */
 .transcript-inner { width: 100%; max-width: 1400px; margin: 0 auto; }
+/* Long sessions mount hundreds of message/tool nodes. `content-visibility: auto`
+   lets the browser skip layout + paint for nodes scrolled out of view (an
+   explicit `contain-intrinsic-size` keeps the scrollbar from jumping), which is
+   the main win when loading a conversation with hundreds of steps. */
+.transcript-inner > * { content-visibility: auto; contain-intrinsic-size: auto 64px; }
 .empty-state { max-width: 520px; margin: 12vh auto 0; text-align: center; color: var(--muted); }
 .empty-glyph { width: 56px; height: 56px; margin: 0 auto 18px; border-radius: 16px; display: grid; place-items: center; color: var(--accent); background: var(--accent-soft); border: 1px solid rgba(139,131,245,.22); }
 .empty-glyph .ico-empty { width: 28px; height: 28px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
@@ -323,6 +328,9 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .suggestion:hover { color: var(--text); border-color: var(--border-focus); background: var(--panel-2); }
 
 .msg { margin: 0 0 18px; animation: rise .25s ease-out; }
+/* Historical replay can append hundreds of nodes at once; animating each one
+   floods the compositor during load. Only live steps get the entrance motion. */
+#transcript.replaying .msg { animation: none; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
 .msg-user { display: flex; justify-content: flex-end; }
 .msg-user .bubble { max-width: 78%; background: var(--panel-3); border: 1px solid var(--border); border-radius: 12px 12px 3px 12px; padding: 11px 15px; white-space: pre-wrap; word-break: break-word; }

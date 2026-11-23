@@ -274,6 +274,7 @@ async function selectSession(id) {
   S.streaming = null; S.domCounter = 0; S.selectedFile = null;
   S.replaying = true;
   resetTranscript();
+  setReplaying(true);
   $('#session-title').textContent = meta.title;
   renderSessions();
   renderTimeline(); renderChanges();

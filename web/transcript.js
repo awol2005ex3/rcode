@@ -88,6 +88,14 @@ function resetTranscript() {
   bindSuggestions();
 }
 
+/// Toggle a marker class on the scroll container so CSS can skip entrance
+/// animations for the hundreds of nodes a historical replay appends at once.
+/// Kept in sync with S.replaying at both ends of the replay window.
+function setReplaying(on) {
+  const t = $('#transcript');
+  if (t) t.classList.toggle('replaying', !!on);
+}
+
 function bindSuggestions() {
   $$('.suggestion').forEach((btn) => {
     btn.onclick = () => { $('#prompt').value = btn.textContent.trim(); sendPrompt(); };
@@ -113,6 +121,7 @@ function connect(id) {
 function applyEvent(event) {
   if (event.type === 'replay_end') {
     if (S.replaying) {
+      setReplaying(false);
       // An approval left open by a previous process can no longer be answered.
       for (const [rid, card] of S.approvals) {
         const actions = card.querySelector('.approval-actions');
@@ -378,33 +387,59 @@ function updateToolCard(item) {
   const cls = item.state === 'run' ? 'pending' : item.state === 'err' ? 'error' : 'done';
   const stateText = { run: '运行中', ok: '完成', err: '失败', wait: '待批准' }[item.state] || '运行中';
   const stateCls = { run: 'run', ok: 'ok', err: 'err', wait: 'wait' }[item.state] || 'run';
-  const args = JSON.stringify(item.args, null, 2);
   item.el.className = `tool-card ${cls}${open ? ' open' : ''}`;
-  // Frontend plugins may replace the "output" section with custom HTML.
-  // Fall back to the escaped <pre> when no plugin claims this tool or when
-  // rendering throws (renderToolOutput is null-safe).
+  // The head is the always-visible part; rebuild it in place so state flips
+  // (run → ok / wait / err) stay cheap and idempotent.
+  let head = item.el.querySelector('.tool-head');
+  if (!head) {
+    head = document.createElement('div');
+    head.className = 'tool-head';
+    item.el.appendChild(head);
+  }
+  head.innerHTML = `
+    <span class="tool-glyph">${glyph(item.name)}</span>
+    <span class="tool-name">${esc(item.name)}</span>
+    <span class="tool-summary">${esc(argSummary(item.name, item.args))}</span>
+    ${item.state === 'ok' || item.state === 'err' ? `<span class="tool-ms">${fmtMs(item.duration)}</span>` : ''}
+    <span class="tool-status ${stateCls}">${stateText}</span>`;
+  head.onclick = () => { item.el.classList.toggle('open'); ensureToolBody(item); };
+  // The body (args + full output) is hidden unless the card is open. Building it
+  // for every historical card during replay mounts hundreds of large text blocks
+  // and is the main cause of slow load on long sessions, so it is created lazily
+  // on first expand instead. A card that is open (or gets opened) keeps its body
+  // in sync so streaming output stays live.
+  if (open) refreshToolBody(item);
+  else item.el.querySelector('.tool-body')?.remove();
+}
+
+/// Rebuild an open card's body so args/output reflect the latest item state.
+/// Creates the body on first open; a closed card has no body to refresh.
+function refreshToolBody(item) {
+  if (!item.el) return;
+  const existing = item.el.querySelector('.tool-body');
+  if (existing) existing.remove();
   item._pluginEntry = null;
   const pluginHtml = typeof renderToolOutput === 'function' ? renderToolOutput(item) : null;
   const outputHtml = pluginHtml !== null
     ? pluginHtml
     : `<pre>${esc(item.text || '（暂无输出）')}</pre>`;
-  item.el.innerHTML = `
-    <div class="tool-head">
-      <span class="tool-glyph">${glyph(item.name)}</span>
-      <span class="tool-name">${esc(item.name)}</span>
-      <span class="tool-summary">${esc(argSummary(item.name, item.args))}</span>
-      ${item.state === 'ok' || item.state === 'err' ? `<span class="tool-ms">${fmtMs(item.duration)}</span>` : ''}
-      <span class="tool-status ${stateCls}">${stateText}</span>
-    </div>
-    <div class="tool-body">
-      <div class="tool-label">参数</div>
-      <pre>${esc(args)}</pre>
-      <div class="tool-label">输出</div>
-      ${outputHtml}
-    </div>`;
-  const head = item.el.querySelector('.tool-head');
-  if (head) head.onclick = () => item.el.classList.toggle('open');
+  const body = document.createElement('div');
+  body.className = 'tool-body';
+  body.innerHTML = `
+    <div class="tool-label">参数</div>
+    <pre>${esc(JSON.stringify(item.args, null, 2))}</pre>
+    <div class="tool-label">输出</div>
+    ${outputHtml}`;
+  item.el.appendChild(body);
   if (typeof mountToolOutput === 'function') mountToolOutput(item);
+}
+
+/// Materialize a tool card's expandable body on first expand. Delegates to
+/// refreshToolBody, which is a no-op refresh when the body already exists.
+function ensureToolBody(item) {
+  if (!item.el) return;
+  if (item.el.querySelector('.tool-body')) return;
+  refreshToolBody(item);
 }
 
 // ── approvals ──────────────────────────────────────────────────────────────
