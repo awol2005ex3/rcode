@@ -26,32 +26,69 @@
 //!   * Everything else — other users' workspaces under /tmp, `~/.rcode`
 //!     config/keys, `/root`, etc.: no rule ⇒ denied.
 //!
-//! `RCODE_SANDBOX=off` disables confinement entirely (escape hatch for kernels
-//! without Landlock or for debugging).  On a kernel that lacks Landlock, the
-//! default is fail-closed: the shell is refused rather than run unprotected.
+//! `RCODE_SANDBOX` controls the sandbox mode (see [`SandboxMode`]):
+//!
+//! * unset (default) — **fallback**: try Landlock; on an unsupported kernel
+//!   (Linux < 5.13 or LSM disabled), log a warning and run the shell without
+//!   confinement instead of failing every command.  On a kernel that *does*
+//!   support Landlock, confinement is applied normally.
+//! * `on` — **fail-closed**: require Landlock; refuse to run the shell at all
+//!   if it cannot be enforced.  Use this when you want to guarantee isolation
+//!   and would rather see an error than run unprotected.
+//! * `off` — never attempt confinement.
+//!
+//! We never silently drop isolation: falling back to unprotected always prints
+//! a warning line to stderr.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
-/// Environment override to turn the sandbox off.
+/// Environment override controlling the sandbox.
+///
+/// * unset (default) → `Fallback`: try Landlock; on an unsupported kernel,
+///   log a warning and run the shell without confinement instead of failing.
+/// * `on` / `1`       → `On`:      require Landlock, refuse to run a shell
+///   unprotected (fail-closed, for machines where you need guaranteed isolation).
+/// * `off` / `0` / `false` / `no` → `Off`: never apply Landlock.
 pub const DISABLE_ENV: &str = "RCODE_SANDBOX";
 /// Hidden subcommand used for the self re-exec helper.
 const HELPER_SUBCMD: &str = "__rcode_sandbox_exec";
 
-/// Whether shell confinement is enabled.
+/// Effective sandbox mode resolved from [`DISABLE_ENV`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    /// Require Landlock; refuse the shell if it cannot be enforced.
+    On,
+    /// Try Landlock, fall back to no sandbox if the kernel can't enforce it.
+    Fallback,
+    /// Never apply Landlock.
+    Off,
+}
+
+impl SandboxMode {
+    fn from_env() -> Self {
+        match std::env::var(DISABLE_ENV).ok().as_deref() {
+            Some("on") | Some("1") => SandboxMode::On,
+            Some("0") | Some("off") | Some("false") | Some("no") => SandboxMode::Off,
+            _ => SandboxMode::Fallback,
+        }
+    }
+}
+
+/// Whether the shell should be routed through the Landlock helper.  True for
+/// both [`SandboxMode::On`] and [`SandboxMode::Fallback`] — in Fallback mode we
+/// still *attempt* confinement inside the helper and only degrade to a plain
+/// exec if the kernel can't enforce Landlock.  Only [`SandboxMode::Off`] skips
+/// the helper entirely.
 pub fn enabled() -> bool {
     #[cfg(target_os = "linux")]
     {
-        !matches!(
-            std::env::var(DISABLE_ENV).ok().as_deref(),
-            Some("0") | Some("off") | Some("false") | Some("no")
-        )
+        !matches!(SandboxMode::from_env(), SandboxMode::Off)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = DISABLE_ENV;
         false // Windows is a dev/test target; Landlock is Linux-only.
     }
 }
@@ -60,8 +97,11 @@ pub fn enabled() -> bool {
 pub fn status_line() -> &'static str {
     match () {
         #[cfg(target_os = "linux")]
-        () if enabled() => "Landlock 已启用：shell 子进程被限制在工作区内",
-        _ => "Landlock 未启用（非 Linux 测试环境或 RCODE_SANDBOX=off）",
+        () if SandboxMode::from_env() == SandboxMode::Fallback => {
+            "Landlock 默认 fallback 模式：内核支持时自动隔离，不支持时降级为无沙箱继续执行"
+        }
+        () if enabled() => "Landlock 已启用（RCODE_SANDBOX=on）：shell 子进程被限制在工作区内",
+        _ => "Landlock 未启用（RCODE_SANDBOX=off）",
     }
 }
 
@@ -88,11 +128,19 @@ pub fn maybe_run_helper() -> bool {
 
     let workspace = PathBuf::from(&workspace_os);
     if let Err(e) = apply(&workspace) {
-        eprintln!("rcode sandbox: 无法应用 Landlock: {e}");
-        eprintln!(
-            "rcode sandbox: 拒绝在无沙箱状态下执行 shell。如需关闭隔离，请设置 {DISABLE_ENV}=off 后重启服务。"
-        );
-        std::process::exit(78); // EX_CONFIG
+        if SandboxMode::from_env() == SandboxMode::Fallback {
+            // Fallback mode: log and continue without confinement.  The shell
+            // runs unprotected — callers accepted this trade-off explicitly.
+            eprintln!(
+                "rcode sandbox: WARN Landlock 不可用（{e}），已降级为无沙箱模式继续执行"
+            );
+        } else {
+            eprintln!("rcode sandbox: 无法应用 Landlock: {e}");
+            eprintln!(
+                "rcode sandbox: 拒绝在无沙箱状态下执行 shell。如需自动降级，请设置 {DISABLE_ENV}=fallback；如需直接关闭隔离，请设置 {DISABLE_ENV}=off。"
+            );
+            std::process::exit(78); // EX_CONFIG
+        }
     }
 
     // Redirect temporary files into the workspace. /tmp itself cannot be
