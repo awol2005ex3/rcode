@@ -103,6 +103,21 @@ async function loadSessions() {
   renderSessions();
 }
 
+// The session to reopen on boot: the latest session belonging to the active
+// (most-recently-used) workspace, not the globally newest one. Keeps a refresh
+// from yanking the user to whichever workspace happens to hold the newest
+// session. Falls back to the active group's empty marker (null) so the caller
+// can create a session there instead.
+function activeSessionId() {
+  const wsId = S.activeWorkspaceId;
+  const group = S.groups.find((g) => g.id === wsId);
+  if (group && (group.sessions || []).length) return group.sessions[0].id;
+  // Active workspace has no sessions yet — fall back to the newest session
+  // only if no workspace is marked active at all (e.g. legacy/empty config).
+  if (!wsId && S.sessions.length) return S.sessions[0].id;
+  return null;
+}
+
 function sessionItemHtml(s) {
   return `
     <div class="session-item ${s.id === S.currentId ? 'active' : ''}" data-id="${esc(s.id)}">

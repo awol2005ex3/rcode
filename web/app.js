@@ -461,7 +461,12 @@ async function init() {
     // create_session pins regular users to their locked /tmp/<user>/workspace
     // and claims ownership, so there is never a stray session in another dir.
     if (!S.sessions.length) await createSession();
-    if (S.sessions.length) selectSession(S.sessions[0].id);
+    // Reopen on the active (most-recently-used) workspace's latest session.
+    // Don't just grab S.sessions[0] — the flat list is ordered by created_at
+    // DESC across *all* workspaces, so its head can belong to a different
+    // workspace than active_workspace_id and would re-activate the wrong one.
+    const target = activeSessionId();
+    if (target) selectSession(target);
     await loadTree();
     await loadCapabilities();
   } catch (err) {
