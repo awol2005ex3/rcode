@@ -10,6 +10,8 @@ mod api;
 mod auth;
 mod capabilities;
 mod context_stats;
+mod edit_diff_util;
+mod edit_tool;
 mod events;
 mod export;
 mod faux;

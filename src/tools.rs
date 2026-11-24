@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use rpi_agent::{AgentError, AgentTool, AgentToolResult, ToolExecutionMode, ToolResultPartial};
 use rpi_ai::Tool;
 use rpi_tools::{
-    ExecutionEnv, ExecutionToolContext, MutatingEnv, OsExecutionEnv, create_edit_tool,
-    create_find_tool, create_grep_tool, create_ls_tool, create_read_tool, create_write_tool,
+    ExecutionEnv, ExecutionToolContext, MutatingEnv, OsExecutionEnv, create_find_tool,
+    create_grep_tool, create_ls_tool, create_read_tool, create_write_tool,
 };
 #[cfg(windows)]
 use base64::Engine as _;
@@ -25,6 +25,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::edit_tool::RcodeEditTool;
 use crate::events::{SharedApprovals, SharedBus};
 use crate::workspace::{diff_payload, resolve_agent_path, safe_join};
 
@@ -220,12 +221,12 @@ fn builtin_raw_tools(workspace: &Path) -> Vec<Arc<dyn AgentTool>> {
     let env = Arc::new(build_execution_env(workspace));
     let read_only: Arc<dyn ExecutionEnv> = env.clone();
     let mutating: Arc<dyn MutatingEnv> = env.clone();
-    let ctx = ExecutionToolContext::new(read_only, Some(mutating));
+    let ctx = ExecutionToolContext::new(read_only, Some(mutating.clone()));
 
     let mut raw: Vec<Arc<dyn AgentTool>> = vec![
         create_read_tool(&ctx, None),
         create_write_tool(&ctx),
-        create_edit_tool(&ctx),
+        Arc::new(RcodeEditTool::new(mutating)),
         create_grep_tool(&ctx, None),
         create_find_tool(&ctx, None),
         create_ls_tool(&ctx, None),
