@@ -282,6 +282,50 @@ fn tail_chars(s: &str, max: usize) -> String {
     chars.into_iter().collect()
 }
 
+/// Remove PowerShell CLIXML serialization noise from a captured stream.
+///
+/// When PowerShell runs with `-EncodedCommand`, the engine may emit progress
+/// records in CLIXML format — a `#< CLIXML` marker line followed by one or
+/// more self-contained `<Objs …>…</Objs>` XML documents (e.g. "正在准备首次使
+/// 用模块"). These are engine-internal noise, not command output. Strip them so
+/// the model and the tool card see only what the user's command actually wrote.
+fn strip_clixml(raw: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_clixml = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "#< CLIXML" {
+            in_clixml = true;
+            continue;
+        }
+        if in_clixml {
+            // Single-line XML document (the common case).
+            if trimmed.starts_with("<Objs") && trimmed.contains("</Objs>") {
+                in_clixml = false;
+                continue;
+            }
+            // Multi-line XML document: opening tag.
+            if trimmed.starts_with("<Objs") {
+                continue;
+            }
+            // Multi-line XML document: closing tag.
+            if trimmed.contains("</Objs>") {
+                in_clixml = false;
+                continue;
+            }
+            // Any other XML-looking line inside the block (intermediate tags).
+            if trimmed.starts_with('<') {
+                continue;
+            }
+            // A non-XML line means the block ended and this is real output.
+            in_clixml = false;
+        }
+        kept.push(line);
+    }
+    let result = kept.join("\n");
+    result.trim_end().to_string()
+}
+
 /// Verbose shell failure: the upstream rpi tools only report the exit code
 /// (plus a combined output that is often empty), which leaves the UI card
 /// saying nothing but `tool error: PowerShell exited with code 1`. Always show
@@ -607,9 +651,13 @@ impl AgentTool for PowerShellTool {
             .to_string();
         let timeout = params["timeout"].as_f64().unwrap_or(60.0).max(1.0);
 
-        // Same transport as rpi-tools: UTF-16LE + base64 so quotes and
-        // newlines in the model-authored command cannot be reinterpreted.
-        let utf16: Vec<u8> = command
+        // Prefix with $ProgressPreference='SilentlyContinue' so the engine
+        // doesn't emit CLIXML progress records (e.g. "正在准备首次使用模块")
+        // into stdout. This is safe because the command is base64-encoded and
+        // runs as a single script; any user-side $ProgressPreference assignment
+        // in `command` simply overrides ours.
+        let full_command = format!("$ProgressPreference='SilentlyContinue'; {command}");
+        let utf16: Vec<u8> = full_command
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
@@ -648,8 +696,8 @@ impl AgentTool for PowerShellTool {
             _ = signal.cancelled() => return Err(AgentError::Tool("命令已中断".into())),
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout = strip_clixml(&String::from_utf8_lossy(&output.stdout));
+        let stderr = strip_clixml(&String::from_utf8_lossy(&output.stderr));
         if !output.status.success() {
             return Err(shell_failure(
                 "PowerShell",
