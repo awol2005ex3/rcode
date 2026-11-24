@@ -40,6 +40,10 @@ const S = {
   // / tool / context) in order, plus a seq -> trace-index map for in-place updates.
   // Kept separate from S.tools (which stays tool-only, feeding the badge).
   trace: [], traceIndex: new Map(), thinkingEntry: null, thinkingCard: null,
+  // How many trace rows the timeline pane currently has appended. Lets
+  // renderTimeline() append only the new rows during replay instead of
+  // rebuilding the whole list per event. Reset on session switch (sessions.js).
+  traceRendered: 0,
   domCounter: 0, tree: [], selectedFile: null,
   // Workspace-relative path of the file currently shown in the preview pane.
   // Lets the selection toolbar build an `@path:line` reference for the composer.
@@ -259,12 +263,19 @@ function traceClose() {
 
 // Streaming deltas fire many times a second; coalesce re-renders into one
 // animation frame so the timeline stays cheap without losing the final state.
+// Skip entirely while the timeline pane is hidden: renderTimeline() early-returns
+// when shown via a direct call, but a scheduled rAF would still fire one full
+// rebuild after every tool / approval / trace event during a long replay — the
+// main cause of the page locking up when switching into a many-step session.
+// switchTab('timeline') re-renders once on show, so nothing is lost.
 let timelineScheduled = false;
 function scheduleTimeline() {
+  if (S.tab !== 'timeline') return;
   if (timelineScheduled) return;
   timelineScheduled = true;
   requestAnimationFrame(() => {
     timelineScheduled = false;
+    if (S.tab !== 'timeline') return;
     renderTimeline();
   });
 }

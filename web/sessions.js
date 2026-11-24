@@ -284,6 +284,7 @@ async function selectSession(id) {
   S.todos = []; S.todoCard = null; S.questions = new Map();
   renderTodosPane();
   S.trace = []; S.traceIndex = new Map(); S.thinkingEntry = null; S.thinkingCard = null;
+  S.traceRendered = 0;
   S.buildServers = new Map(); S.buildErrors = []; S.buildAt = 0;
   S.contextStats = null;
   S.streaming = null; S.domCounter = 0; S.selectedFile = null;
@@ -292,7 +293,10 @@ async function selectSession(id) {
   setReplaying(true);
   $('#session-title').textContent = meta.title;
   renderSessions();
-  renderTimeline(); renderChanges();
+  // No renderTimeline()/renderChanges() here: S.trace and S.diffs were just
+  // cleared, so both would paint empty panes for a pane that is usually hidden
+  // anyway. switchTab() re-renders on show, and the replay below appends rows
+  // incrementally (see renderTimeline's S.traceRendered fast path).
   setState('idle', '空闲');
   $('#composer-hint').textContent = '回放事件流中…';
   connect(id);

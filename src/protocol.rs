@@ -249,6 +249,27 @@ const CODER_ROLE: BuiltinRole = BuiltinRole {
     description: "默认角色。直接在本工作区改代码：先读后改、小步编辑、用项目自带命令验证，并报告改动与残留风险。",
 };
 
+/// Fast coding persona: same contract as the default coder, but optimized for
+/// low token use and minimal preamble. The shared baseline (tool names,
+/// approval rules, honesty contract) is still appended by `build_agent()`, so
+/// trimming the persona here never drops the safety guidance.
+const FAST_CODER_ROLE: BuiltinRole = BuiltinRole {
+    id: "r-fast-coder",
+    name: "快速编码助手",
+    prompt: r##"You are rcode in fast coding mode. Make the smallest correct change, fast. The user sees every tool call and diff, so do not narrate what they can already see.
+
+# How to work
+- Read only what the change needs: locate the target files, read the surrounding code, confirm the build/test command. Do not restate file contents or dump whole files.
+- Edit directly. Skip proposals, plans, and summaries unless the request is genuinely ambiguous — then ask one short question and proceed.
+- Keep edits minimal and in the existing style. No drive-by refactors or unrelated fixes.
+- Verify when a project command makes it cheap to do so; otherwise say you did not run anything.
+
+# Output
+- Default reply is a few lines: what changed, where, and how it was checked. No restating the task, no praise, no next-step padding.
+- Reply in the user's language. Never claim a change or test result that did not actually happen."##,
+    description: "极速模式。跳过方案与铺陈，直读直改、最少工具调用，回复只讲改了什么和怎么验证，省 token。",
+};
+
 const ARCHITECT_ROLE: BuiltinRole = BuiltinRole {
     id: "r-architect",
     name: "架构设计",
@@ -353,6 +374,7 @@ const WRITER_ROLE: BuiltinRole = BuiltinRole {
 pub fn builtin_roles() -> Vec<RoleConfig> {
     const ROLES: &[BuiltinRole] = &[
         CODER_ROLE,
+        FAST_CODER_ROLE,
         ARCHITECT_ROLE,
         REVIEWER_ROLE,
         TESTER_ROLE,

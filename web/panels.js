@@ -92,6 +92,23 @@ function renderTimeline() {
   const trace = S.trace;
   if (!trace.length) {
     pane.innerHTML = '<div class="pane-empty">还没有轨迹<br>发送一条任务后，这里会按序记录每一步</div>';
+    S.traceRendered = 0;
+    return;
+  }
+
+  // Incremental append: once the pane is built, later steps only add their row
+  // and refresh the head strip / legend in place. Rebuilding every row on each
+  // tool event during replay was O(N) per event (O(N²) overall) and is what
+  // froze the page on long sessions; streaming rows still patch their detail
+  // via refreshTraceRow(), so nothing else needs a rebuild.
+  if (S.traceRendered != null && S.traceRendered > 0 && S.traceRendered <= trace.length
+      && pane.querySelector('.tl-item')) {
+    for (let i = S.traceRendered; i < trace.length; i++) {
+      pane.insertAdjacentHTML('beforeend', traceRow(trace[i], false));
+    }
+    S.traceRendered = trace.length;
+    refreshTimelineHead(pane, trace);
+    followTimeline(pane);
     return;
   }
 
@@ -112,7 +129,7 @@ function renderTimeline() {
       .map(([k, v]) => `<span class="tl-key"><i class="k-${v.cls}"></i>${v.label}</span>`).join('') +
     `</div>`;
 
-  // Full re-render, restoring which rows the user had expanded. During streaming
+  // Full rebuild, restoring which rows the user had expanded. During streaming
   // only the expanded row's detail changes, so this stays cheap and keeps the
   // open state stable instead of collapsing it on every delta.
   const openIdx = new Set(
@@ -120,8 +137,32 @@ function renderTimeline() {
   pane.innerHTML = `<div class="tl-head">${strip}${legend}</div>` +
     `<div class="pane-title">本轮轨迹 · ${trace.length} 步 · 点击行查看时间与内容</div>` +
     trace.map((item) => traceRow(item, openIdx.has(String(item.order - 1)))).join('');
+  S.traceRendered = trace.length;
   bindTimeline(pane);
   followTimeline(pane);
+}
+
+/// In-place refresh of the head strip + legend + step count after appending rows.
+/// The strip is O(N) string building per call but touches only a small DOM
+/// subtree (no per-row reflow), so it stays cheap next to the row append above.
+function refreshTimelineHead(pane, trace) {
+  const head = pane.querySelector('.tl-head');
+  if (!head) return;
+  const strip = `<div class="tl-strip" title="本轮轨迹概览">` +
+    trace.map((item, i) => {
+      const err = item.kind === 'tool' && item.state === 'err';
+      const busy = item.kind === 'tool' && (item.state === 'wait' || item.state === 'run');
+      const cls = `tl-seg k-${TRACE_KIND[item.kind].cls}${err ? ' err' : busy ? ' run' : ''}`;
+      return `<span class="${cls}" data-i="${i}" title="#${item.order} ${TRACE_KIND[item.kind].label}"></span>`;
+    }).join('') + `</div>`;
+  const present = new Set(trace.map((t) => t.kind));
+  const legend = `<div class="tl-legend">` +
+    Object.entries(TRACE_KIND).filter(([k]) => present.has(k))
+      .map(([k, v]) => `<span class="tl-key"><i class="k-${v.cls}"></i>${v.label}</span>`).join('') +
+    `</div>`;
+  head.innerHTML = strip + legend;
+  const title = pane.querySelector('.pane-title');
+  if (title) title.textContent = `本轮轨迹 · ${trace.length} 步 · 点击行查看时间与内容`;
 }
 
 /// One ledger row: a fixed header (glyph / kind / name / duration / state) plus
