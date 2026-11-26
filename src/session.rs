@@ -13,7 +13,7 @@ use rpi_agent::{Agent, AgentBuilder, AgentEvent, AgentMessage, StreamFn, stream_
 use rpi_ai::event_stream::create_assistant_message_event_stream;
 use rpi_ai::providers::faux::{FauxProvider, FauxScript};
 use rpi_ai::providers::openai_completions::OpenAiCompletionsProvider;
-use rpi_ai::types::ImageContentType;
+use rpi_ai::types::{ImageContentType, StopReason};
 use rpi_ai::{
     Api, AssistantMessageEvent, Content, Context as AiContext, ImageContent,
     InputModality, Message as AiMessage, Model, Provider, SimpleStreamOptions, UserContent,
@@ -632,7 +632,10 @@ pub(crate) fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider
         cfg.base_url.clone(),
     );
     model.context_window = MODEL_CONTEXT_WINDOW;
-    model.max_tokens = 8192;
+    // Per-request output budget (visible answer + hidden reasoning). Reasoning
+    // models draw from this while thinking, so a small value ends the run early
+    // with `finish_reason=length` and no answer. Admin-configurable.
+    model.max_tokens = u64::from(cfg.max_tokens);
     // Only advertise image input when the model profile says it supports vision.
     // The OpenAI-compatible provider drops image blocks entirely when `Image` is
     // absent from `model.input`, so a text-only model silently ignores them.
@@ -690,6 +693,10 @@ struct RetryPolicy {
 enum ModelErrorKind {
     /// 429 / 408 / 409 / 5xx, or an explicit rate-limit / overload message.
     Overloaded,
+    /// The stream went silent between events for longer than
+    /// `stream_idle_timeout`. For reasoning models this is usually a long
+    /// think, not a network fault, so it gets its own actionable message.
+    IdleTimeout,
     /// DNS / TCP / TLS / connect failures: the endpoint is unreachable.
     /// The user wants an immediate stop here, not a retry storm.
     Network,
@@ -770,6 +777,10 @@ fn make_stream_fn(
                         && attempt < retry.max_attempts;
                     if !can_retry {
                         let note = match (&kind, attempt) {
+                            (ModelErrorKind::IdleTimeout, _) => Some(
+                                "模型流式响应静默超时（两个事件之间长时间无数据，常见于思考过久）。已停止本次运行。可在设置中调大「流式静默超时」，或换用思考更快的模型。\n原始错误："
+                                    .to_string(),
+                            ),
                             (ModelErrorKind::Network, _) => Some(
                                 "网络或连接失败，按策略不重试，已停止。请检查 Base URL / 网络 / 代理。\n原始错误："
                                     .to_string(),
@@ -850,6 +861,11 @@ fn http_status_from_error(text: &str) -> Option<u16> {
 
 fn classify_model_error(message: &str) -> ModelErrorKind {
     let lower = message.to_ascii_lowercase();
+    // Must be checked before the generic Network keywords: the idle-watchdog
+    // message contains "timeout" but is not a connect/DNS/TLS failure.
+    if lower.contains("stream idle timeout") || lower.contains("stream-idle-timeout") {
+        return ModelErrorKind::IdleTimeout;
+    }
     if let Some(status) = http_status_from_error(&lower) {
         return if matches!(status, 408 | 409 | 429) || status >= 500 {
             ModelErrorKind::Overloaded
@@ -1037,6 +1053,20 @@ fn map_agent_event(bus: &SharedBus, timings: &ToolTimings, event: AgentEvent) {
                     "json": serde_json::to_value(&message).unwrap_or(Value::Null),
                 }),
             );
+            // A reasoning model that exhausts its output budget on thinking
+            // ends the run with `stop_reason: length` and no answer / tool
+            // call, which otherwise looks like a clean finish. Call it out.
+            if let AgentMessage::Assistant(a) = &message {
+                if a.stop_reason == StopReason::Length {
+                    bus.emit(
+                        "status",
+                        json!({
+                            "state": "running",
+                            "text": "输出已达 max_tokens 上限（思考挤占了输出预算），本次回答被截断。可在设置中调大「最大输出 tokens」。"
+                        }),
+                    );
+                }
+            }
         }
         ToolExecutionStart {
             tool_call_id,

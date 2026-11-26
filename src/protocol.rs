@@ -75,6 +75,10 @@ pub struct AppConfig {
     pub retry_max_attempts: u32,
     /// Fixed wait (seconds) between two attempts.
     pub retry_interval_secs: u64,
+    /// Per-request output budget (visible answer + hidden reasoning tokens).
+    /// Reasoning models draw from this while thinking; too small ends the run
+    /// early with `finish_reason=length` and no answer.
+    pub max_tokens: u32,
     /// Automatic context compaction (summary + tail retention) before a prompt.
     pub compaction_enabled: bool,
     /// Fraction of the model context window at which compaction triggers.
@@ -104,6 +108,7 @@ impl Default for AppConfig {
             stream_idle_timeout_secs: DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
             retry_max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
             retry_interval_secs: DEFAULT_RETRY_INTERVAL_SECS,
+            max_tokens: DEFAULT_MAX_TOKENS,
             compaction_enabled: true,
             compaction_threshold_ratio: DEFAULT_COMPACTION_THRESHOLD_RATIO,
             compaction_retain_ratio: DEFAULT_COMPACTION_RETAIN_RATIO,
@@ -114,9 +119,15 @@ impl Default for AppConfig {
 }
 
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
-pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 3;
 pub const DEFAULT_RETRY_INTERVAL_SECS: u64 = 5;
+/// Default per-request output budget (visible answer + hidden reasoning).
+/// Reasoning models spend this on thinking first, so a too-small value ends a
+/// run early with `finish_reason=length` and no visible answer. Configurable.
+pub const DEFAULT_MAX_TOKENS: u32 = 8192;
+pub const MIN_MAX_TOKENS: u32 = 256;
+pub const MAX_MAX_TOKENS: u32 = 200_000;
 pub const MAX_RETRY_MAX_ATTEMPTS: u32 = 20;
 /// Defaults mirroring dsh compaction-basic: trigger at 80% of the window,
 /// keep the most recent 16% verbatim.
@@ -142,6 +153,16 @@ pub fn clamp_retry_interval_secs(value: u64) -> u64 {
         DEFAULT_RETRY_INTERVAL_SECS
     } else {
         value.clamp(1, 600)
+    }
+}
+
+/// Keep the per-request output budget inside a usable range; `0` means
+/// "use default". Reasoning models need headroom, so the ceiling is generous.
+pub fn clamp_max_tokens(value: u32) -> u32 {
+    if value == 0 {
+        DEFAULT_MAX_TOKENS
+    } else {
+        value.clamp(MIN_MAX_TOKENS, MAX_MAX_TOKENS)
     }
 }
 
@@ -481,6 +502,7 @@ pub struct ConfigPatch {
     pub stream_idle_timeout_secs: Option<u64>,
     pub retry_max_attempts: Option<u32>,
     pub retry_interval_secs: Option<u64>,
+    pub max_tokens: Option<u32>,
     pub compaction_enabled: Option<bool>,
     pub compaction_threshold_ratio: Option<f64>,
     pub compaction_retain_ratio: Option<f64>,
@@ -800,6 +822,7 @@ pub struct SettingsView {
     pub stream_idle_timeout_secs: u64,
     pub retry_max_attempts: u32,
     pub retry_interval_secs: u64,
+    pub max_tokens: u32,
     pub compaction_enabled: bool,
     pub compaction_threshold_ratio: f64,
     pub compaction_retain_ratio: f64,
@@ -839,6 +862,7 @@ pub struct SettingsPatch {
     pub stream_idle_timeout_secs: Option<u64>,
     pub retry_max_attempts: Option<u32>,
     pub retry_interval_secs: Option<u64>,
+    pub max_tokens: Option<u32>,
     pub compaction_enabled: Option<bool>,
     pub compaction_threshold_ratio: Option<f64>,
     pub compaction_retain_ratio: Option<f64>,

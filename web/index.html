@@ -315,6 +315,12 @@
             </div>
             <div class="field-row">
               <label class="field">
+                <span>最大输出 tokens<em>单次回答 + 思考的输出预算；思考型模型思考越久占用越多，过小会提前截断</em></span>
+                <input id="cfg-max-tokens" type="number" min="256" max="200000" step="256" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
                 <span>HTTP 代理<em>访问 OpenAI 兼容接口用，如 http://proxy:8080；留空则用系统/环境默认</em></span>
                 <input id="cfg-proxy-url" type="text" autocomplete="off" placeholder="http://127.0.0.1:7890" />
               </label>

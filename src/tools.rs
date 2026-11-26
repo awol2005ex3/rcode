@@ -230,6 +230,9 @@ fn builtin_raw_tools(workspace: &Path) -> Vec<Arc<dyn AgentTool>> {
         create_grep_tool(&ctx, None),
         create_find_tool(&ctx, None),
         create_ls_tool(&ctx, None),
+        Arc::new(CalcTool::new()),
+        Arc::new(NowTool::new()),
+        Arc::new(TimeCalcTool::new()),
     ];
     push_shell_tool(&mut raw, &ctx, workspace);
     raw
@@ -825,6 +828,415 @@ impl AgentTool for CmdTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Scientific calculation tool (pure function, no side effects)
+// ---------------------------------------------------------------------------
+
+/// Evaluates mathematical expressions, including scientific functions.
+pub struct CalcTool {
+    schema: Tool,
+}
+
+impl CalcTool {
+    pub fn new() -> Self {
+        Self {
+            schema: Tool {
+                name: "calc".into(),
+                description: "Evaluate a mathematical expression. Supports arithmetic (+, -, *, /, ^, %), parentheses, and functions: sin, cos, tan, asin, acos, atan, sqrt, abs, ln, log10, exp, round, floor, ceil. Constants: pi, e. Example: 'sqrt(2) * sin(pi/4)'.".into(),
+                parameters: rpi_ai::types::Schema::new(json!({
+                    "type": "object",
+                    "properties": {
+                        "expression": {
+                            "type": "string",
+                            "description": "Mathematical expression to evaluate"
+                        }
+                    },
+                    "required": ["expression"]
+                })),
+                constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
+                    strict: ConstrainedStrictness::Prefer,
+                }),
+            },
+        }
+    }
+}
+
+impl Default for CalcTool {
+    fn default() -> Self { Self::new() }
+}
+
+#[async_trait]
+impl AgentTool for CalcTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "calc"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let expression = params["expression"]
+            .as_str()
+            .ok_or_else(|| AgentError::Validation("calc 缺少 expression 参数".into()))?
+            .trim();
+
+        if expression.is_empty() {
+            return Err(AgentError::Validation("calc 表达式不能为空".into()));
+        }
+
+        let context = evalexpr::context_map! {
+            "pi" => std::f64::consts::PI,
+            "e" => std::f64::consts::E,
+        }
+        .map_err(|e| AgentError::Tool(format!("calc 初始化上下文失败: {e}")))?;
+
+        let result = evalexpr::eval_with_context(expression, &context)
+            .map_err(|e| AgentError::Tool(format!("calc 表达式求值失败: {e}")))?;
+
+        let output = match result {
+            evalexpr::Value::Float(f) => {
+                if f.fract() == 0.0 && f.is_finite() {
+                    format!("{}\n(整数结果: {})", f, f as i64)
+                } else {
+                    format!("{f}")
+                }
+            }
+            evalexpr::Value::Int(i) => format!("{i}"),
+            evalexpr::Value::Boolean(b) => format!("{b}"),
+            evalexpr::Value::String(s) => s,
+            _ => format!("{result:?}"),
+        };
+
+        Ok(AgentToolResult::text(format!("{expression} = {output}")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Current time tool (reads system clock, no side effects)
+// ---------------------------------------------------------------------------
+
+/// Returns the current date and time in various formats.
+pub struct NowTool {
+    schema: Tool,
+}
+
+impl NowTool {
+    pub fn new() -> Self {
+        Self {
+            schema: Tool {
+                name: "now".into(),
+                description: "Get the current date and time. Returns UTC time, a timezone-adjusted local time, and the Unix timestamp. Optionally specify a timezone offset in hours (e.g. 8 for UTC+8, -5 for UTC-5).".into(),
+                parameters: rpi_ai::types::Schema::new(json!({
+                    "type": "object",
+                    "properties": {
+                        "timezone_offset_hours": {
+                            "type": "number",
+                            "description": "Optional UTC offset in hours (e.g. 8 for China Standard Time, -5 for US Eastern). Default: 0 (UTC)."
+                        }
+                    }
+                })),
+                constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
+                    strict: ConstrainedStrictness::Prefer,
+                }),
+            },
+        }
+    }
+}
+
+impl Default for NowTool {
+    fn default() -> Self { Self::new() }
+}
+
+#[async_trait]
+impl AgentTool for NowTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "now"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        use chrono::{Datelike, FixedOffset, Utc};
+
+        let offset_hours = params["timezone_offset_hours"].as_f64().unwrap_or(0.0);
+        let offset_secs = (offset_hours * 3600.0).round() as i32;
+        let tz = FixedOffset::east_opt(offset_secs).ok_or_else(|| {
+            AgentError::Validation(format!("无效的时区偏移: {offset_hours} 小时"))
+        })?;
+
+        let now_utc = Utc::now();
+        let now_local = now_utc.with_timezone(&tz);
+
+        let mut output = format!(
+            "UTC:   {}\n",
+            now_utc.format("%Y-%m-%d %H:%M:%S%.3f")
+        );
+        output.push_str(&format!(
+            "Local (UTC{:+.0}): {}\n",
+            offset_hours,
+            now_local.format("%Y-%m-%d %H:%M:%S%.3f")
+        ));
+        output.push_str(&format!(
+            "Unix timestamp: {} (seconds)\n",
+            now_utc.timestamp()
+        ));
+        output.push_str(&format!(
+            "Unix timestamp: {} (milliseconds)\n",
+            now_utc.timestamp_millis()
+        ));
+        output.push_str(&format!(
+            "Day of week: {}\n",
+            now_local.format("%A")
+        ));
+        output.push_str(&format!("Day of year: {}", now_local.ordinal()));
+
+        Ok(AgentToolResult::text(output))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time arithmetic tool (pure calculation, no side effects)
+// ---------------------------------------------------------------------------
+
+/// Performs time calculations: add/subtract durations from a timestamp, or
+/// compute the difference between two timestamps.
+pub struct TimeCalcTool {
+    schema: Tool,
+}
+
+impl TimeCalcTool {
+    pub fn new() -> Self {
+        Self {
+            schema: Tool {
+                name: "timecalc".into(),
+                description: "Time arithmetic. Three operations: 'add' (timestamp + duration), 'subtract' (timestamp - duration), 'diff' (duration between two timestamps). Timestamps use 'YYYY-MM-DD HH:MM:SS' or ISO 8601 (naive defaults to UTC). Durations: '90min', '2h', '3d', '1w', or combined '1h 30min'. Units: s, min, h, d, w.".into(),
+                parameters: rpi_ai::types::Schema::new(json!({
+                    "type": "object",
+                    "properties": {
+                        "operation": {
+                            "type": "string",
+                            "enum": ["add", "subtract", "diff"],
+                            "description": "Operation to perform"
+                        },
+                        "time1": {
+                            "type": "string",
+                            "description": "First timestamp (ISO 8601). For add/subtract: the base time. For diff: the start time."
+                        },
+                        "time2": {
+                            "type": "string",
+                            "description": "Second timestamp (ISO 8601). Only for 'diff': the end time."
+                        },
+                        "duration": {
+                            "type": "string",
+                            "description": "Duration for add/subtract, e.g. '90min', '2h', '1h 30min'. Units: s, min, h, d, w."
+                        }
+                    },
+                    "required": ["operation", "time1"]
+                })),
+                constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
+                    strict: ConstrainedStrictness::Prefer,
+                }),
+            },
+        }
+    }
+}
+
+impl Default for TimeCalcTool {
+    fn default() -> Self { Self::new() }
+}
+
+/// Parses a duration string like "1h 30min" into total seconds.
+fn parse_duration(s: &str) -> Result<i64, AgentError> {
+    let s = s.trim().to_lowercase();
+    if s.is_empty() {
+        return Err(AgentError::Validation("时长字符串为空".into()));
+    }
+
+    let unit_secs = |unit: &str, num: i64| -> Result<i64, AgentError> {
+        match unit {
+            "s" | "sec" | "secs" | "second" | "seconds" => Ok(num),
+            "min" | "mins" | "minute" | "minutes" => Ok(num * 60),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Ok(num * 3600),
+            "d" | "day" | "days" => Ok(num * 86400),
+            "w" | "wk" | "week" | "weeks" => Ok(num * 604800),
+            _ => Err(AgentError::Validation(format!(
+                "未知的时长单位: {unit}。支持: s, min, h, d, w"
+            ))),
+        }
+    };
+
+    let mut total_secs: i64 = 0;
+    let mut num_buf = String::new();
+    let mut unit_buf = String::new();
+
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            if !unit_buf.is_empty() {
+                let num: i64 = num_buf
+                    .parse()
+                    .map_err(|_| AgentError::Validation(format!("无效的时长数字: {num_buf}")))?;
+                total_secs += unit_secs(&unit_buf, num)?;
+                num_buf.clear();
+                unit_buf.clear();
+            }
+            num_buf.push(c);
+        } else if c.is_whitespace() {
+            // separator
+        } else {
+            unit_buf.push(c);
+        }
+    }
+
+    if !unit_buf.is_empty() {
+        let num: i64 = num_buf
+            .parse()
+            .map_err(|_| AgentError::Validation(format!("无效的时长数字: {num_buf}")))?;
+        total_secs += unit_secs(&unit_buf, num)?;
+    } else if !num_buf.is_empty() {
+        return Err(AgentError::Validation(format!(
+            "时长缺少单位: {num_buf}。请指定单位 (s/min/h/d/w)"
+        )));
+    }
+
+    if total_secs == 0 {
+        return Err(AgentError::Validation("时长不能为零".into()));
+    }
+    Ok(total_secs)
+}
+
+/// Formats a duration in seconds as a human-readable string.
+fn format_duration(secs: i64) -> String {
+    let abs_secs = secs.abs();
+    let sign = if secs < 0 { "-" } else { "" };
+    let weeks = abs_secs / 604800;
+    let days = (abs_secs % 604800) / 86400;
+    let hours = (abs_secs % 86400) / 3600;
+    let minutes = (abs_secs % 3600) / 60;
+    let seconds = abs_secs % 60;
+
+    let mut parts = Vec::new();
+    if weeks > 0 { parts.push(format!("{weeks}w")); }
+    if days > 0 { parts.push(format!("{days}d")); }
+    if hours > 0 { parts.push(format!("{hours}h")); }
+    if minutes > 0 { parts.push(format!("{minutes}min")); }
+    if seconds > 0 || parts.is_empty() { parts.push(format!("{seconds}s")); }
+    format!("{sign}{}", parts.join(" "))
+}
+
+/// Parses a timestamp string in ISO 8601 or similar format (naive = UTC).
+fn parse_timestamp(s: &str) -> Result<chrono::DateTime<chrono::Utc>, AgentError> {
+    use chrono::DateTime;
+
+    let s = s.trim();
+    let naive_formats = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+    ];
+    for fmt in &naive_formats {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Ok(dt.and_utc());
+        }
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&chrono::Utc));
+    }
+    Err(AgentError::Validation(format!(
+        "无法解析时间戳 '{s}'。请使用格式: 'YYYY-MM-DD HH:MM:SS' 或 ISO 8601"
+    )))
+}
+
+#[async_trait]
+impl AgentTool for TimeCalcTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "timecalc"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        use chrono::Duration;
+
+        let operation = params["operation"]
+            .as_str()
+            .ok_or_else(|| AgentError::Validation("timecalc 缺少 operation 参数".into()))?;
+        let time1_str = params["time1"]
+            .as_str()
+            .ok_or_else(|| AgentError::Validation("timecalc 缺少 time1 参数".into()))?;
+
+        match operation {
+            "add" | "subtract" => {
+                let duration_str = params["duration"].as_str().ok_or_else(|| {
+                    AgentError::Validation("timecalc add/subtract 需要 duration 参数".into())
+                })?;
+                let base = parse_timestamp(time1_str)?;
+                let secs = parse_duration(duration_str)?;
+                let delta = Duration::seconds(secs);
+                let result = if operation == "add" {
+                    base + delta
+                } else {
+                    base - delta
+                };
+                let output = format!(
+                    "{} {} {} =\n{} (UTC)",
+                    base.format("%Y-%m-%d %H:%M:%S"),
+                    if operation == "add" { "+" } else { "-" },
+                    duration_str,
+                    result.format("%Y-%m-%d %H:%M:%S")
+                );
+                Ok(AgentToolResult::text(output))
+            }
+            "diff" => {
+                let time2_str = params["time2"]
+                    .as_str()
+                    .ok_or_else(|| AgentError::Validation("timecalc diff 需要 time2 参数".into()))?;
+                let start = parse_timestamp(time1_str)?;
+                let end = parse_timestamp(time2_str)?;
+                let delta = end - start;
+                let secs = delta.num_seconds();
+                let output = format!(
+                    "从 {} 到 {}\n相差: {}\n(共 {} 秒)",
+                    start.format("%Y-%m-%d %H:%M:%S"),
+                    end.format("%Y-%m-%d %H:%M:%S"),
+                    format_duration(secs),
+                    secs
+                );
+                Ok(AgentToolResult::text(output))
+            }
+            _ => Err(AgentError::Validation(format!(
+                "未知的操作: {operation}。支持: add, subtract, diff"
+            ))),
+        }
+    }
+}
+
 pub struct GuardedTool {
     inner: Arc<dyn AgentTool>,
     runtime: ToolRuntime,
@@ -1023,5 +1435,55 @@ impl AgentTool for GuardedTool {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_parses_single_units() {
+        assert_eq!(parse_duration("90min").unwrap(), 5400);
+        assert_eq!(parse_duration("2h").unwrap(), 7200);
+        assert_eq!(parse_duration("3d").unwrap(), 259200);
+        assert_eq!(parse_duration("1w").unwrap(), 604800);
+        assert_eq!(parse_duration("30s").unwrap(), 30);
+    }
+
+    #[test]
+    fn duration_parses_combined_units() {
+        assert_eq!(parse_duration("1h 30min").unwrap(), 5400);
+        assert_eq!(parse_duration("1d 2h 3min").unwrap(), 93780);
+    }
+
+    #[test]
+    fn duration_rejects_bad_input() {
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("0h").is_err());
+        assert!(parse_duration("100").is_err()); // missing unit
+        assert!(parse_duration("5x").is_err()); // unknown unit
+    }
+
+    #[test]
+    fn duration_formats() {
+        assert_eq!(format_duration(5400), "1h 30min");
+        assert_eq!(format_duration(604800), "1w");
+        assert_eq!(format_duration(-90), "-1min 30s");
+    }
+
+    #[test]
+    fn timestamp_parses_common_formats() {
+        let a = parse_timestamp("2026-01-01 10:00:00").unwrap();
+        let b = parse_timestamp("2026-01-01T10:00:00").unwrap();
+        assert_eq!(a, b);
+        // date-only defaults to midnight
+        let c = parse_timestamp("2026-01-01").unwrap();
+        assert_eq!(c.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-01-01 00:00:00");
+    }
+
+    #[test]
+    fn timestamp_rejects_garbage() {
+        assert!(parse_timestamp("not a time").is_err());
     }
 }

@@ -28,11 +28,11 @@ use uuid::Uuid;
 use crate::auth::AuthConfig;
 use crate::protocol::{
     AppConfig, CapabilityVersion, DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
-    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_RETRY_INTERVAL_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
-    DEFAULT_ROLE_ID, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, DEFAULT_SYSTEM_PROMPT, LEGACY_SYSTEM_PROMPT,
-    ModelConfig, ModelView, RoleConfig, SessionMeta, WorkspaceConfig, WireEvent, builtin_roles,
-    clamp_compaction_ratio, clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs,
-    now_ms,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_TOKENS, DEFAULT_RETRY_INTERVAL_SECS,
+    DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_ROLE_ID, DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+    DEFAULT_SYSTEM_PROMPT, LEGACY_SYSTEM_PROMPT, ModelConfig, ModelView, RoleConfig, SessionMeta,
+    WorkspaceConfig, WireEvent, builtin_roles, clamp_compaction_ratio, clamp_max_tokens,
+    clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
 };
 
 /// Read a timeout from the `config` KV table, falling back on a missing or
@@ -42,6 +42,14 @@ fn timeout_from_kv(kv: &HashMap<String, String>, key: &str, fallback: u64) -> u6
         .and_then(|value| value.parse::<u64>().ok())
         .map(|value| clamp_timeout_secs(value, fallback))
         .unwrap_or(fallback)
+}
+
+/// Read the per-request output budget from the `config` KV table.
+fn max_tokens_from_kv(kv: &HashMap<String, String>) -> u32 {
+    kv.get("max_tokens")
+        .and_then(|value| value.parse::<u32>().ok())
+        .map(clamp_max_tokens)
+        .unwrap_or(DEFAULT_MAX_TOKENS)
 }
 
 fn retry_attempts_from_kv(kv: &HashMap<String, String>) -> u32 {
@@ -443,6 +451,10 @@ impl GlobalDb {
             params![DEFAULT_RETRY_INTERVAL_SECS.to_string()],
         )?;
         conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('max_tokens',?1)",
+            params![DEFAULT_MAX_TOKENS.to_string()],
+        )?;
+        conn.execute(
             "INSERT OR IGNORE INTO config (key,value) VALUES ('proxy_url','')",
             [],
         )?;
@@ -804,6 +816,7 @@ impl GlobalDb {
         );
         out.retry_max_attempts = retry_attempts_from_kv(&kv);
         out.retry_interval_secs = retry_interval_from_kv(&kv);
+        out.max_tokens = max_tokens_from_kv(&kv);
         out.proxy_url = kv.get("proxy_url").cloned().unwrap_or_default();
         out.https_proxy = kv.get("https_proxy").cloned().unwrap_or_default();
         out.compaction_enabled = compaction_enabled_from_kv(&kv);
@@ -869,6 +882,7 @@ impl GlobalDb {
             ),
             retry_max_attempts: retry_attempts_from_kv(&kv),
             retry_interval_secs: retry_interval_from_kv(&kv),
+            max_tokens: max_tokens_from_kv(&kv),
             proxy_url: kv.get("proxy_url").cloned().unwrap_or_default(),
             https_proxy: kv.get("https_proxy").cloned().unwrap_or_default(),
             compaction_enabled: compaction_enabled_from_kv(&kv),

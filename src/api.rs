@@ -30,10 +30,11 @@ use crate::events::EventBus;
 use crate::protocol::{
     AnswerRequest, AppConfig, ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
-    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery, GrantBody, McpUpsertBody,
-    PathBody, PathQuery, PromptRequest, PromptImage, RenameSessionRequest, RollbackBody, SessionMeta,
-    SettingsPatch, SettingsView, SinceQuery, SkillUpsertBody, UploadIdBody, UploadInitBody, WireEvent,
-    clamp_compaction_ratio, clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery,
+    GrantBody, McpUpsertBody, PathBody, PathQuery, PromptRequest, PromptImage, RenameSessionRequest,
+    RollbackBody, SessionMeta, SettingsPatch, SettingsView, SinceQuery, SkillUpsertBody, UploadIdBody,
+    UploadInitBody, WireEvent, clamp_compaction_ratio, clamp_max_tokens, clamp_retry_attempts,
+    clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
 };
 use crate::session::{Session, SharedConfig, SharedFlag};
 use crate::store::{GlobalDb, WorkspaceDb};
@@ -936,6 +937,11 @@ async fn put_config(
             &clamp_retry_interval_secs(secs).to_string(),
         )?;
     }
+    if let Some(tokens) = patch.max_tokens {
+        state
+            .global
+            .set_config("max_tokens", &clamp_max_tokens(tokens).to_string())?;
+    }
     if let Some(value) = patch.compaction_enabled {
         state
             .global
@@ -1037,6 +1043,12 @@ async fn put_settings(
         kv.insert(
             "retry_interval_secs".to_string(),
             clamp_retry_interval_secs(secs).to_string(),
+        );
+    }
+    if let Some(tokens) = patch.max_tokens {
+        kv.insert(
+            "max_tokens".to_string(),
+            clamp_max_tokens(tokens).to_string(),
         );
     }
     if let Some(url) = patch.proxy_url {

@@ -422,9 +422,10 @@ async function openSettings() {
     await loadAuthSettings();
     $('#cfg-auto').checked = !!S.settings.auto_approve;
     $('#cfg-connect-timeout').value = S.settings.connect_timeout_secs ?? 30;
-    $('#cfg-idle-timeout').value = S.settings.stream_idle_timeout_secs ?? 90;
+    $('#cfg-idle-timeout').value = S.settings.stream_idle_timeout_secs ?? 180;
     $('#cfg-retry-attempts').value = S.settings.retry_max_attempts ?? 3;
     $('#cfg-retry-interval').value = S.settings.retry_interval_secs ?? 5;
+    $('#cfg-max-tokens').value = S.settings.max_tokens ?? 8192;
     $('#cfg-proxy-url').value = S.settings.proxy_url || '';
     $('#cfg-https-proxy').value = S.settings.https_proxy || '';
     $('#cfg-compaction').checked = S.settings.compaction_enabled !== false;
@@ -466,9 +467,10 @@ async function saveSettings() {
     user_default_role_id: $('#user-default-role')?.value || S.settings.active_role_id,
     auto_approve: $('#cfg-auto').checked,
     connect_timeout_secs: Number($('#cfg-connect-timeout').value) || 30,
-    stream_idle_timeout_secs: Number($('#cfg-idle-timeout').value) || 90,
+    stream_idle_timeout_secs: Number($('#cfg-idle-timeout').value) || 180,
     retry_max_attempts: Number($('#cfg-retry-attempts').value),
     retry_interval_secs: Number($('#cfg-retry-interval').value) || 5,
+    max_tokens: Number($('#cfg-max-tokens').value) || 8192,
     proxy_url: $('#cfg-proxy-url')?.value || '',
     https_proxy: $('#cfg-https-proxy')?.value || '',
     compaction_enabled: $('#cfg-compaction').checked,
