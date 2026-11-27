@@ -39,6 +39,22 @@ pub type SharedFlag = Arc<AtomicBool>;
 /// with the compaction trigger, which measures against the same window.
 pub const MODEL_CONTEXT_WINDOW: u64 = 128_000;
 
+/// RAII guard for an in-flight prompt run. Clears `running` and the stored task
+/// handle when dropped, no matter how the run ends (normal return, early bail,
+/// panic, or a force-abort from `cancel()`). Without it, an aborted or panicking
+/// task would leave `running` stuck true, and every page refresh would replay
+/// the session as still running.
+struct RunGuard(Arc<Session>);
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.0.run_handle.lock() {
+            *slot = None;
+        }
+    }
+}
+
 pub struct Session {
     pub meta: SessionMeta,
     pub title: RwLock<String>,
@@ -53,6 +69,14 @@ pub struct Session {
     pub workspace_path: PathBuf,
     agent: AsyncMutex<Option<Arc<Agent>>>,
     running: AtomicBool,
+    /// Handle to the in-flight prompt task. `cancel()` uses it as a last-resort
+    /// force-abort when cooperative cancellation (`agent.abort()`, which only
+    /// takes effect at tool / model boundaries) cannot unstick a run that is
+    /// blocked inside a long tool call or MCP request. A std (non-async) mutex:
+    /// both `cancel()` and the aborted task's teardown (`RunGuard::drop`, which
+    /// runs in sync code) must be able to touch it without awaiting, so neither
+    /// can block the other across an await.
+    run_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// After a cancel, suppress the agent loop's tail events so the transcript
     /// ends at the interruption instead of replaying empty wrap-up turns.
     cancel_requested: AtomicBool,
@@ -96,6 +120,7 @@ impl Session {
             store,
             workspace_path,
             agent: AsyncMutex::new(None),
+            run_handle: std::sync::Mutex::new(None),
             running: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             first_event_deadline_ms: Arc::new(AtomicU64::new(0)),
@@ -189,6 +214,10 @@ impl Session {
     }
 
     pub async fn cancel(&self) {
+        // Cooperative abort first: take + abort + persist the cached Agent,
+        // releasing the agent map lock before we force-abort the task below.
+        // Aborting the task while still holding that lock could deadlock: the
+        // aborted future's teardown (invalidate / RunGuard) re-acquires it.
         {
             let mut guard = self.agent.lock().await;
             if let Some(agent) = guard.take() {
@@ -196,12 +225,20 @@ impl Session {
                 let _ = self.store.save_messages(&self.meta.id, &agent.state().messages);
             }
         }
+        // Then force-abort the prompt task as a last resort. Cooperative abort
+        // only lands at tool / model turn boundaries, so a run stuck inside a
+        // long shell command or slow MCP request would otherwise keep `running`
+        // true forever and replay as still running after every refresh.
+        self.abort_run_task().await;
         self.cancel_requested.store(true, Ordering::SeqCst);
         self.approvals.reject_all();
         self.questions.reject_all();
         self.bus.emit("cancelled", json!({ "text": "用户中断了本次运行" }));
     }
 
+    /// Entry point for the spawned prompt task (see `post_prompt`). `post_prompt`
+    /// passes its own `JoinHandle` so `cancel()` can force-abort this task even
+    /// when cooperative cancellation is not enough.
     pub async fn run_prompt(
         self: &Arc<Self>,
         text: String,
@@ -213,9 +250,34 @@ impl Session {
         }
         self.cancel_requested.store(false, Ordering::SeqCst);
         *self.config_override.lock().await = Some(cfg);
-        let result = self.do_run(text, images).await;
-        self.running.store(false, Ordering::SeqCst);
-        result
+        // RAII: whatever way `do_run` exits — normal return, early bail, a
+        // panic, or the task being force-aborted by `cancel()` — the run state
+        // is cleared and the stored handle dropped. Without this, an aborted or
+        // panicking task would leave `running` stuck true and the UI would
+        // replay the session as still running after every refresh.
+        let _guard = RunGuard(self.clone());
+        self.do_run(text, images).await
+    }
+
+    /// Store the spawned prompt task's own handle so `cancel()` can force-abort
+    /// it when cooperative cancellation is not enough.
+    pub async fn set_run_handle(&self, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut slot) = self.run_handle.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    /// Force-abort the in-flight prompt task, if any. Returns whether a task
+    /// was actually running. Called by `cancel()` so a run stuck inside a long
+    /// tool call / MCP request cannot keep `running` true forever.
+    pub async fn abort_run_task(&self) -> bool {
+        if let Ok(guard) = self.run_handle.lock() {
+            if let Some(handle) = guard.as_ref() {
+                handle.abort();
+                return true;
+            }
+        }
+        false
     }
 
     /// Config for the current run: the identity-specific snapshot when one was

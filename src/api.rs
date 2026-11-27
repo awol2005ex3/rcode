@@ -1900,7 +1900,7 @@ async fn post_prompt(
     // are global, CAS users stay on the defaults configured for them.
     let cfg = state.effective_config_for(&user.0).await?;
     let runner = session.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         if let Err(err) = runner.run_prompt(text, images, cfg).await {
             runner
                 .bus
@@ -1910,6 +1910,10 @@ async fn post_prompt(
                 .emit("status", json!({ "state": "idle", "text": "空闲" }));
         }
     });
+    // Hand the task's own handle to the session so `cancel()` can force-abort it
+    // when cooperative cancellation is not enough (a run stuck in a long tool or
+    // MCP call would otherwise leave `running` true and replay after refresh).
+    session.set_run_handle(handle).await;
     Ok(Json(json!({ "ok": true })))
 }
 

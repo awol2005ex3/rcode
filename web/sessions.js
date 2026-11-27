@@ -381,9 +381,20 @@ async function sendPrompt() {
 
 async function cancelRun() {
   if (!S.currentId) return;
+  // Optimistically settle the UI: a run stuck inside a long tool call or MCP
+  // request can delay the server's terminal `status idle` event, and until it
+  // lands the composer stays disabled ("中断不了"). Flip to idle right away; the
+  // server's own status/cancelled events (or a replay after refresh) confirm it.
+  setState('idle', '中断中…');
+  endThinking();
+  traceClose();
+  syncSessionRunning(S.currentId, false);
   try {
     await api(`/api/sessions/${encodeURIComponent(S.currentId)}/cancel`, { method: 'POST', body: '{}' });
-  } catch (err) { appendNote(`中断失败：${err.message}`, 'error'); }
+  } catch (err) {
+    appendNote(`中断失败：${err.message}`, 'error');
+    setState('idle', '已中断');
+  }
 }
 
 // Transcript export: the server answers with Content-Disposition attachment,
