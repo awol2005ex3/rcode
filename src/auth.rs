@@ -44,7 +44,7 @@ pub struct AuthConfig {
     pub admin_hash: String,
     /// hex random HMAC key for session tickets; generated on first enable
     pub secret: String,
-    /// regular-user login mode; only "cas" is implemented so far
+    /// regular-user login mode: "cas" or "ldap" (mutually exclusive)
     pub user_mode: String,
     pub session_ttl_secs: u64,
     pub cas_server_url: String,
@@ -56,6 +56,18 @@ pub struct AuthConfig {
     pub cas_srcsys: String,
     /// false accepts self-signed CAS certificates (private SSO appliances)
     pub cas_tls_reject: bool,
+    // --- LDAP (only used when user_mode == "ldap") ---
+    /// e.g. "ldap://ad.corp.com:389" or "ldaps://ad.corp.com:636"
+    pub ldap_server_url: String,
+    /// DN template; `{}` is replaced by the username.
+    /// e.g. "cn={},ou=Users,dc=corp,dc=com" or "{}@corp.com" (AD UPN bind)
+    pub ldap_bind_dn_template: String,
+    /// Upgrade the connection to TLS via StartTLS after connecting.
+    pub ldap_use_starttls: bool,
+    /// false accepts self-signed LDAP certificates.
+    pub ldap_tls_reject: bool,
+    /// Connect + bind timeout in seconds.
+    pub ldap_timeout_secs: u64,
 }
 
 impl Default for AuthConfig {
@@ -75,6 +87,11 @@ impl Default for AuthConfig {
             cas_service_path: "/api/auth/cas/callback".into(),
             cas_srcsys: String::new(),
             cas_tls_reject: true,
+            ldap_server_url: String::new(),
+            ldap_bind_dn_template: "{}@corp.com".into(),
+            ldap_use_starttls: false,
+            ldap_tls_reject: true,
+            ldap_timeout_secs: 5,
         }
     }
 }
@@ -85,6 +102,10 @@ impl AuthConfig {
     }
     pub fn cas_configured(&self) -> bool {
         !self.cas_server_url.trim().is_empty()
+    }
+    pub fn ldap_configured(&self) -> bool {
+        !self.ldap_server_url.trim().is_empty()
+            && !self.ldap_bind_dn_template.trim().is_empty()
     }
     fn endpoint(&self, path: &str) -> String {
         format!("{}{}", self.cas_server_url.trim_end_matches('/'), path)
@@ -188,7 +209,9 @@ pub struct AuthView {
     pub admin_user: String,
     pub admin_configured: bool,
     pub cas_configured: bool,
+    pub ldap_configured: bool,
     pub cas: CasView,
+    pub ldap: LdapView,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,6 +225,15 @@ pub struct CasView {
     pub tls_reject: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LdapView {
+    pub server_url: String,
+    pub bind_dn_template: String,
+    pub use_starttls: bool,
+    pub tls_reject: bool,
+    pub timeout_secs: u64,
+}
+
 impl AuthView {
     pub fn from_config(cfg: &AuthConfig, principal: Option<&Principal>) -> Self {
         Self {
@@ -213,6 +245,7 @@ impl AuthView {
             admin_user: cfg.admin_user.clone(),
             admin_configured: cfg.admin_configured(),
             cas_configured: cfg.cas_configured(),
+            ldap_configured: cfg.ldap_configured(),
             cas: CasView {
                 server_url: cfg.cas_server_url.clone(),
                 login_path: cfg.cas_login_path.clone(),
@@ -221,6 +254,13 @@ impl AuthView {
                 service_path: cfg.cas_service_path.clone(),
                 srcsys: cfg.cas_srcsys.clone(),
                 tls_reject: cfg.cas_tls_reject,
+            },
+            ldap: LdapView {
+                server_url: cfg.ldap_server_url.clone(),
+                bind_dn_template: cfg.ldap_bind_dn_template.clone(),
+                use_starttls: cfg.ldap_use_starttls,
+                tls_reject: cfg.ldap_tls_reject,
+                timeout_secs: cfg.ldap_timeout_secs,
             },
         }
     }
@@ -409,4 +449,67 @@ pub async fn cas_validate(cfg: &AuthConfig, service: &str, ticket: &str) -> Resu
         }
         _ => Err("CAS 票据验证失败（返回 no）".into()),
     }
+}
+
+/// Perform an LDAP simple bind. Returns the username on success.
+///
+/// The `ldap3` sync client (`LdapConn`) does blocking network I/O, so the caller
+/// MUST wrap this in `tokio::task::spawn_blocking` (see `ldap_verify`). `bind_dn`
+/// is the template with `{}` already replaced by the username — both AD
+/// (`user@corp.com`) and OpenLDAP (`cn=user,ou=Users,dc=corp,dc=com`) bind
+/// forms are supported this way.
+///
+/// StartTLS is expressed as a connection setting (`set_starttls`), which the
+/// library applies during `LdapConn::with_settings` for a plain `ldap://` URL;
+/// `ldaps://` is already encrypted at the transport layer and ignores it.
+/// `set_no_tls_verify(!tls_reject)` mirrors the CAS `cas_tls_reject` knob.
+fn ldap_bind_blocking(cfg: &AuthConfig, bind_dn: &str, password: &str) -> Result<(), String> {
+    let url = cfg.ldap_server_url.trim();
+    if url.is_empty() {
+        return Err("未配置 LDAP 服务器地址".into());
+    }
+    let timeout_secs = if cfg.ldap_timeout_secs > 0 {
+        cfg.ldap_timeout_secs
+    } else {
+        5
+    };
+    let settings = ldap3::LdapConnSettings::new()
+        .set_conn_timeout(std::time::Duration::from_secs(timeout_secs))
+        .set_starttls(cfg.ldap_use_starttls)
+        .set_no_tls_verify(!cfg.ldap_tls_reject);
+    let mut ldap = ldap3::LdapConn::with_settings(settings, url)
+        .map_err(|e| format!("连接 LDAP 失败：{e}"))?;
+    let res = ldap
+        .simple_bind(bind_dn, password)
+        .map_err(|e| format!("LDAP 绑定失败：{e}"))?;
+    let _ = ldap.unbind();
+    // rc != 0 means invalid credentials / bad DN; surface a uniform message so
+    // the browser cannot distinguish "no such user" from "wrong password".
+    res.success()
+        .map_err(|_| "用户名或密码错误".to_string())?;
+    Ok(())
+}
+
+/// Async wrapper: validate `username` + `password` against LDAP. Returns
+/// `Ok(username)` on a successful bind (the canonical username is the one the
+/// user typed; directory lookup to resolve a canonical DN/UPN is not needed for
+/// ownership, which keys off this string).
+pub async fn ldap_verify(cfg: &AuthConfig, username: &str, password: &str) -> Result<String, String> {
+    let username = username.trim();
+    if username.is_empty() || password.is_empty() {
+        return Err("用户名或密码为空".into());
+    }
+    if !cfg.ldap_configured() {
+        return Err("未配置 LDAP 登录".into());
+    }
+    let bind_dn = cfg.ldap_bind_dn_template.replace("{}", username);
+    let cfg = cfg.clone();
+    let username = username.to_string();
+    let password = password.to_string();
+    tokio::task::spawn_blocking(move || {
+        ldap_bind_blocking(&cfg, &bind_dn, &password)?;
+        Ok(username)
+    })
+    .await
+    .map_err(|e| format!("LDAP 任务失败：{e}"))?
 }

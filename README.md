@@ -70,7 +70,7 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 登录相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`（与 CAS 二选一，由 `auth_user_mode` 决定哪套生效） |
 | 同上 | `session_owner` | 会话归属：`session_id` → `owner`（用户名），用于「只看自己的会话」；会话删除时可能残留孤儿行，不生效 |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
@@ -166,12 +166,15 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 登录默认**关闭**，旧部署升级后行为不变（任何访问者都是隐式 admin）。在「设置 → 登录」里开启：
 
 1. **设置 admin 账号密码**——开启登录的硬性前提，密码以 `HMAC-SHA256(salt, password)` 存储，永不回传浏览器；签名密钥 `auth_secret` 首次开启时随机生成并落库。
-2. **配置普通用户模式**——当前仅 `cas`：填 CAS 服务器地址与路径（默认 `/login`、`/validate`、`/logout`、回调 `/api/auth/cas/callback`；`srcsys` 可选附加到 `/login`；自签 CA 可关闭证书校验）。保存后可点「测试 CAS 连接」。
+2. **配置普通用户模式**——`cas` 或 `ldap` 二选一（`auth_user_mode`），开启登录后不可同时生效：
+   - **CAS**：填 CAS 服务器地址与路径（默认 `/login`、`/validate`、`/logout`、回调 `/api/auth/cas/callback`；`srcsys` 可选附加到 `/login`；自签 CA 可关闭证书校验）。保存后可点「测试 CAS 连接」。
+   - **LDAP**：填 LDAP 服务器地址（`ldap://host:389` 或 `ldaps://host:636`）与**绑定 DN 模板**（`{}` 替换为用户名；AD 用 `{}@corp.com`，OpenLDAP 用 `cn={},ou=Users,dc=corp,dc=com`）。可选 StartTLS（`ldap://` 连接后升级 TLS）、连接超时、证书校验开关。保存后可点「测试 LDAP 连接」（仅验证目录可达，不做绑定）。
 
 登录后的分流：
 
-- **普通用户**在登录页点「统一身份认证登录（CAS）」→ 浏览器跳转 CAS `/login?service=<回调>` → CAS 带 `ticket` 回到 `/api/auth/cas/callback` → 后端用 `/validate`（CAS 2.0 明文 `yes\n<user>`）校验并建立签名 Cookie，身份为非 admin 用户。
-- **管理员**用**独立入口**：登录页下方的账号密码表单；访问 `?admin=1` 时登录页只显示这个表单、不显示 CAS。admin 登录从不经过 CAS。
+- **普通用户（CAS 模式）**在登录页点「统一身份认证登录（CAS）」→ 浏览器跳转 CAS `/login?service=<回调>` → CAS 带 `ticket` 回到 `/api/auth/cas/callback` → 后端用 `/validate`（CAS 2.0 明文 `yes\n<user>`）校验并建立签名 Cookie，身份为非 admin 用户。
+- **普通用户（LDAP 模式）**用登录页的账号密码表单：输入目录账号 + 密码 → `POST /api/auth/login` → 后端用绑定 DN 模板拼出 DN 做 LDAP simple bind，成功即建立签名 Cookie（`role=user,source=ldap`）。登录失败统一提示「用户名或密码错误」，不区分「用户不存在」与「密码错误」。
+- **管理员**用**独立入口**：登录页下方的账号密码表单；访问 `?admin=1` 时登录页只显示这个表单、不显示 CAS。admin 登录从不经过 CAS 或 LDAP（本地密码 `role=admin,source=local`）。在 LDAP 模式下，登录页同一个表单既服务 admin 也服务 LDAP 用户：按用户名是否等于 `admin_user` 在后端分流到本地密码或目录绑定。
 - 身份是 `base64url(json).base64url(hmac)` 的无状态票据（含角色 / 来源 / 过期 / `jti`），`HttpOnly; SameSite=Lax` Cookie；退出登录撤销 `jti`（进程内，重启即全员下线）。
 
 权限不变量（开启登录后）：

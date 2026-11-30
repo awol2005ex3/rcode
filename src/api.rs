@@ -293,6 +293,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/auth/cas/login", get(auth_cas_login))
         .route("/api/auth/cas/callback", get(auth_cas_callback))
         .route("/api/auth/cas/test", axum::routing::post(auth_cas_test))
+        .route("/api/auth/ldap/test", axum::routing::post(auth_ldap_test))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, auth_gate))
         .layer(middleware::from_fn(no_store))
@@ -424,6 +425,11 @@ struct AuthSettingsPatch {
     cas_service_path: Option<String>,
     cas_srcsys: Option<String>,
     cas_tls_reject: Option<bool>,
+    ldap_server_url: Option<String>,
+    ldap_bind_dn_template: Option<String>,
+    ldap_use_starttls: Option<bool>,
+    ldap_tls_reject: Option<bool>,
+    ldap_timeout_secs: Option<u64>,
 }
 
 /// Saving auth settings: enforce that enabling requires an admin password,
@@ -462,21 +468,43 @@ async fn auth_put_settings(
     if let Some(v) = patch.cas_service_path { if !v.trim().is_empty() { cfg.cas_service_path = v; } }
     if let Some(v) = patch.cas_srcsys { cfg.cas_srcsys = v.trim().to_string(); }
     if let Some(v) = patch.cas_tls_reject { cfg.cas_tls_reject = v; }
+    if let Some(v) = patch.ldap_server_url { cfg.ldap_server_url = v.trim().to_string(); }
+    if let Some(v) = patch.ldap_bind_dn_template {
+        let v = v.trim().to_string();
+        if !v.is_empty() { cfg.ldap_bind_dn_template = v; }
+    }
+    if let Some(v) = patch.ldap_use_starttls { cfg.ldap_use_starttls = v; }
+    if let Some(v) = patch.ldap_tls_reject { cfg.ldap_tls_reject = v; }
+    if let Some(t) = patch.ldap_timeout_secs { cfg.ldap_timeout_secs = t.clamp(1, 30); }
 
     // Opening login requires an admin password and a signing secret.
     if cfg.enabled {
         if !cfg.admin_configured() {
             return Err(ApiError::bad(anyhow!("启用登录前必须设置 admin 密码")));
         }
-        if cfg.user_mode == "cas" && !cfg.cas_configured() {
-            return Err(ApiError::bad(anyhow!("普通用户使用 CAS 登录，请先填写 CAS 服务器地址")));
+        // CAS 与 LDAP 互斥：user_mode 决定唯一生效的普通用户登录方式。
+        match cfg.user_mode.as_str() {
+            "cas" => {
+                if !cfg.cas_configured() {
+                    return Err(ApiError::bad(anyhow!("普通用户使用 CAS 登录，请先填写 CAS 服务器地址")));
+                }
+            }
+            "ldap" => {
+                if !cfg.ldap_configured() {
+                    return Err(ApiError::bad(anyhow!(
+                        "普通用户使用 LDAP 登录，请先填写 LDAP 服务器地址与绑定 DN 模板"
+                    )));
+                }
+            }
+            other => {
+                return Err(ApiError::bad(anyhow!(format!(
+                    "不支持的普通用户登录模式：{other}（仅支持 cas / ldap）"
+                ))));
+            }
         }
         if cfg.secret.is_empty() {
             cfg.secret = auth::random_hex(32);
         }
-    }
-    if cfg.user_mode != "cas" {
-        return Err(ApiError::bad(anyhow!("当前仅支持 cas 普通用户登录模式")));
     }
     state.global.set_auth_config(&cfg)?;
     *state.auth.write().await = cfg.clone();
@@ -489,7 +517,9 @@ struct LoginBody {
     password: String,
 }
 
-/// Admin signs in with the configured username + password hash.
+/// Sign-in: admin uses the local password (source=local), regular users
+/// authenticate against LDAP when user_mode == "ldap" (source=ldap). CAS users
+/// do not hit this endpoint — they go through /api/auth/cas/callback instead.
 async fn auth_login(
     State(state): State<SharedState>,
     Json(body): Json<LoginBody>,
@@ -498,10 +528,26 @@ async fn auth_login(
     if !cfg.enabled {
         return Err(ApiError::bad(anyhow!("未启用登录")));
     }
-    if body.username.trim() != cfg.admin_user || !auth::verify_password(&cfg, &body.password) {
+    let username = body.username.trim();
+    let (role, source) = if username == cfg.admin_user {
+        // Admin path: verify against the local HMAC-SHA256 hash.
+        if !auth::verify_password(&cfg, &body.password) {
+            return Err(ApiError::unauthorized("用户名或密码错误"));
+        }
+        ("admin", "local")
+    } else if cfg.user_mode == "ldap" && cfg.ldap_configured() {
+        // Regular-user LDAP path: perform a simple bind against the directory.
+        match auth::ldap_verify(&cfg, username, &body.password).await {
+            Ok(_) => ("user", "ldap"),
+            Err(e) => {
+                eprintln!("[AUTH-DBG] ldap login FAILED for {username}: {e}");
+                return Err(ApiError::unauthorized(format!("LDAP 登录失败：{e}")));
+            }
+        }
+    } else {
         return Err(ApiError::unauthorized("用户名或密码错误"));
-    }
-    let principal = Principal::new(cfg.admin_user.clone(), "admin", "local", cfg.session_ttl_secs);
+    };
+    let principal = Principal::new(username.to_string(), role, source, cfg.session_ttl_secs);
     let token = auth::issue_token(&cfg, &principal);
     Ok((
         StatusCode::OK,
@@ -668,6 +714,47 @@ async fn auth_cas_test(
         Ok(u) => Ok(Json(json!({ "ok": true, "note": format!("CAS 可连接（测试返回用户 {u}）") }))),
         Err(e) if e.contains("no") => Ok(Json(json!({ "ok": true, "note": "CAS 可连接" }))),
         Err(e) => Err(ApiError::bad(anyhow!("CAS 连接失败：{e}"))),
+    }
+}
+
+/// Admin-only LDAP connectivity test: open a connection to the directory
+/// (StartTLS is attempted when configured) and immediately unbind. No bind is
+/// performed — we only prove the server is reachable on the wire.
+async fn auth_ldap_test(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    if !user.0.is_admin() {
+        return Err(ApiError::forbidden("仅管理员可执行此操作"));
+    }
+    let cfg = state.auth.read().await.clone();
+    if !cfg.ldap_configured() {
+        return Err(ApiError::bad(anyhow!("请先填写 LDAP 服务器地址")));
+    }
+    let cfg2 = cfg.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let url = cfg2.ldap_server_url.trim().to_string();
+        let timeout_secs = if cfg2.ldap_timeout_secs > 0 {
+            cfg2.ldap_timeout_secs
+        } else {
+            5
+        };
+        let settings = ldap3::LdapConnSettings::new()
+            .set_conn_timeout(std::time::Duration::from_secs(timeout_secs))
+            .set_starttls(cfg2.ldap_use_starttls)
+            .set_no_tls_verify(!cfg2.ldap_tls_reject);
+        // Prove the server is reachable on the wire (and StartTLS, when
+        // requested, applies cleanly); no bind is performed.
+        let mut ldap = ldap3::LdapConn::with_settings(settings, &url)
+            .map_err(|e| format!("连接 LDAP 失败：{e}"))?;
+        let _ = ldap.unbind();
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| ApiError::bad(anyhow!("LDAP 任务失败：{e}")))?;
+    match res {
+        Ok(()) => Ok(Json(json!({ "ok": true, "note": "LDAP 可连接" }))),
+        Err(e) => Err(ApiError::bad(anyhow!("LDAP 连接失败：{e}"))),
     }
 }
 

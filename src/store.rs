@@ -1098,6 +1098,14 @@ impl GlobalDb {
             },
             cas_srcsys: get("cas_srcsys"),
             cas_tls_reject: parse_bool("cas_tls_reject", true),
+            ldap_server_url: get("ldap_server_url"),
+            ldap_bind_dn_template: {
+                let v = get("ldap_bind_dn_template");
+                if v.is_empty() { d.ldap_bind_dn_template } else { v }
+            },
+            ldap_use_starttls: parse_bool("ldap_use_starttls", false),
+            ldap_tls_reject: parse_bool("ldap_tls_reject", true),
+            ldap_timeout_secs: parse_u64("ldap_timeout_secs", 5),
         })
     }
 
@@ -1108,7 +1116,7 @@ impl GlobalDb {
         let mut conn = lock(&self.conn);
         let tx = conn.transaction()?;
         let ttl = cfg.session_ttl_secs.to_string();
-        let kvs: [(&str, &str); 14] = [
+        let kvs: [(&str, &str); 19] = [
             ("auth_enabled", if cfg.enabled { "true" } else { "false" }),
             ("auth_admin_user", &cfg.admin_user),
             ("auth_admin_salt", &cfg.admin_salt),
@@ -1123,6 +1131,11 @@ impl GlobalDb {
             ("cas_service_path", &cfg.cas_service_path),
             ("cas_srcsys", &cfg.cas_srcsys),
             ("cas_tls_reject", if cfg.cas_tls_reject { "true" } else { "false" }),
+            ("ldap_server_url", &cfg.ldap_server_url),
+            ("ldap_bind_dn_template", &cfg.ldap_bind_dn_template),
+            ("ldap_use_starttls", if cfg.ldap_use_starttls { "true" } else { "false" }),
+            ("ldap_tls_reject", if cfg.ldap_tls_reject { "true" } else { "false" }),
+            ("ldap_timeout_secs", &cfg.ldap_timeout_secs.to_string()),
         ];
         for (key, value) in kvs {
             upsert_kv(&tx, key, value)?;

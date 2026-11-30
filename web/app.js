@@ -167,6 +167,18 @@ function bindUI() {
       status.textContent = `失败：${err.message}`;
     }
   };
+  const ldapTest = $('#btn-ldap-test');
+  if (ldapTest) ldapTest.onclick = async () => {
+    const status = $('#ldap-test-status');
+    status.textContent = '测试中…';
+    // Proves the directory is reachable on the wire (no bind). Save first.
+    try {
+      const r = await api('/api/auth/ldap/test', { method: 'POST', body: '{}' });
+      status.textContent = r.note || 'LDAP 可连接';
+    } catch (err) {
+      status.textContent = `失败：${err.message}`;
+    }
+  };
   $('#reset-roles').onclick = async () => {
     try {
       await api('/api/roles/reset', { method: 'POST', body: '{}' });

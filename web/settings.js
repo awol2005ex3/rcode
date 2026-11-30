@@ -335,6 +335,11 @@ async function loadAuthSettings() {
     $('#cas-service-path').value = a.cas.service_path || '/api/auth/cas/callback';
     $('#cas-srcsys').value = a.cas.srcsys || '';
     $('#cas-tls-reject').checked = a.cas.tls_reject !== false;
+    $('#ldap-server-url').value = (a.ldap && a.ldap.server_url) || '';
+    $('#ldap-bind-dn').value = (a.ldap && a.ldap.bind_dn_template) || '{}@corp.com';
+    $('#ldap-use-starttls').checked = !!(a.ldap && a.ldap.use_starttls);
+    $('#ldap-tls-reject').checked = !a.ldap || a.ldap.tls_reject !== false;
+    $('#ldap-timeout').value = (a.ldap && a.ldap.timeout_secs) || 5;
   } catch (err) {
     appendNote(`读取登录配置失败：${err.message}`, 'error');
   }
@@ -356,6 +361,11 @@ async function saveAuthSettings() {
     cas_service_path: $('#cas-service-path').value.trim(),
     cas_srcsys: $('#cas-srcsys').value.trim(),
     cas_tls_reject: $('#cas-tls-reject').checked,
+    ldap_server_url: $('#ldap-server-url').value.trim(),
+    ldap_bind_dn_template: $('#ldap-bind-dn').value.trim(),
+    ldap_use_starttls: $('#ldap-use-starttls').checked,
+    ldap_tls_reject: $('#ldap-tls-reject').checked,
+    ldap_timeout_secs: Number($('#ldap-timeout').value) || 5,
   };
   await api('/api/auth/settings', { method: 'PUT', body: JSON.stringify(patch) });
   $('#auth-admin-pass').value = '';

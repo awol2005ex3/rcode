@@ -119,10 +119,20 @@ function renderLogin(view) {
   // Admin password form is ALWAYS available (including in CAS mode) — that is
   // the "separate admin entry point". When CAS is not configured it is the
   // only way in, so default to showing it.
+  //
+  // In LDAP mode this same form serves BOTH admin and regular users: typing
+  // the admin username authenticates locally, any other username binds against
+  // the directory. The placeholder / button copy reflects which mode is active
+  // so an LDAP user is not shown "管理员账号".
   adminBlock.classList.remove('hidden');
+  const ldapMode = !adminEntry && view.enabled && view.user_mode === 'ldap' && view.ldap_configured;
   const heading = $('#login-title');
   if (heading) heading.textContent = adminEntry ? '管理员登录' : '登录';
-  if (!casEnabled) {
+  const userLabel = $('#login-user-label');
+  if (userLabel) userLabel.textContent = (ldapMode && !adminEntry) ? '账号（目录账号或管理员）' : '管理员账号';
+  const submitBtn = $('#login-submit');
+  if (submitBtn) submitBtn.textContent = (ldapMode && !adminEntry) ? '登录' : '管理员登录';
+  if (!casEnabled && !ldapMode) {
     const u = $('#login-user');
     if (u && !u.value) u.value = view.admin_user || 'admin';
   }

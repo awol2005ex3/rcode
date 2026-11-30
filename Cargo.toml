@@ -34,6 +34,9 @@ sha2 = "0.10"
 subtle = "2"
 hex = "0.4"
 base64 = "0.22"
+# LDAP login: ldap3 `sync` runs a blocking bind, bridged onto the tokio runtime
+# with spawn_blocking in auth.rs (a native async client would add a big dep tree).
+ldap3 = { version = "0.11", default-features = false, features = ["sync", "tls"] }
 
 # Utility tools: time handling + math expression evaluation
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

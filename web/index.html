@@ -224,9 +224,10 @@
             </div>
             <div class="field-row">
               <label class="field">
-                <span>普通用户登录模式<em>当前仅支持 CAS 单点登录</em></span>
+                <span>普通用户登录模式<em>CAS 与 LDAP 二选一，开启登录后不可同时生效</em></span>
                 <select id="auth-user-mode">
                   <option value="cas">CAS（统一身份认证）</option>
+                  <option value="ldap">LDAP（目录服务登录）</option>
                 </select>
               </label>
               <label class="field">
@@ -271,7 +272,38 @@
               <button id="btn-cas-test" class="btn ghost small">测试 CAS 连接</button>
               <span id="cas-test-status" class="hint"></span>
             </div>
-            <p class="login-note">保存后：普通用户访问根页面会看到「统一身份认证登录」，跳转 CAS；管理员使用同一登录页下方的账号密码入口，不经过 CAS。每个用户（含管理员）只能看到自己创建的会话。</p>
+          </div>
+          <div class="settings-section" id="ldap-section">
+            <div class="settings-head"><div><strong>LDAP 登录</strong><em>与 CAS 二选一，由上方「普通用户登录模式」决定哪套生效</em></div></div>
+            <div class="field-row">
+              <label class="field wide">
+                <span>LDAP 服务器地址<em>例如 ldap://ad.corp.com:389 或 ldaps://ad.corp.com:636</em></span>
+                <input id="ldap-server-url" type="text" autocomplete="off" placeholder="ldap://ad.corp.com:389" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field wide">
+                <span>绑定 DN 模板<em>{} 替换为用户名。AD 用 {}@corp.com，OpenLDAP 用 cn={},ou=Users,dc=corp,dc=com</em></span>
+                <input id="ldap-bind-dn" type="text" autocomplete="off" placeholder="{}@corp.com" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field switch-field"><span>连接超时（秒）</span><input id="ldap-timeout" type="number" min="1" max="30" value="5" /></label>
+              <div class="switch-row switch-field" style="align-self:end;">
+                <input id="ldap-use-starttls" type="checkbox" />
+                <span><strong>使用 StartTLS</strong><em>ldap:// 连接后升级到 TLS</em></span>
+              </div>
+              <div class="switch-row switch-field" style="align-self:end;">
+                <input id="ldap-tls-reject" type="checkbox" checked />
+                <span><strong>校验证书</strong><em>私有自签 CA 可关闭</em></span>
+              </div>
+            </div>
+            <div class="login-test-row">
+              <button id="btn-ldap-test" class="btn ghost small">测试 LDAP 连接</button>
+              <span id="ldap-test-status" class="hint"></span>
+            </div>
+          </div>
+            <p class="login-note">保存后：普通用户访问根页面会看到「统一身份认证登录」（CAS 模式）或使用账号密码（LDAP 模式）；管理员使用同一登录页下方的账号密码入口。每个用户（含管理员）只能看到自己创建的会话。</p>
           </div>
         </div>
         <div class="settings-pane" data-pane="misc">
@@ -400,7 +432,7 @@
 
       <div id="login-admin-block" class="login-block">
         <label class="login-field">
-          <span>管理员账号</span>
+          <span id="login-user-label">管理员账号</span>
           <input id="login-user" type="text" autocomplete="username" value="admin" />
         </label>
         <label class="login-field">
