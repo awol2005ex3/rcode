@@ -261,6 +261,7 @@ function bindUI() {
   bindPanelToggles();
   bindPreviewSelectionGlobal();
   $$('.tab').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+  initTabVisibilityMenu();
   $$('.settings-tab').forEach((btn) => { btn.onclick = () => switchSettingsTab(btn.dataset.stab); });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
@@ -515,6 +516,10 @@ async function init() {
   bindLayout();
   bindFileDrop();
   bindGlobalDropOverlay();
+  // Apply the saved inspector-tab visibility before any session is selected so
+  // hidden tabs never flash in during replay (and an active hidden tab is
+  // corrected to the first visible one).
+  applyTabVisibility();
   // Identity first: when login is enabled, nothing else is fetched until the
   // user signs in. Regular users get a CAS entry point, admin a separate
   // password form — see login.js.

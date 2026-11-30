@@ -1042,6 +1042,108 @@ async function reloadCapabilities() {
   }
 }
 
+// ── inspector tab visibility ───────────────────────────────────────────────
+// The right-hand panel has seven tabs; the user can hide any of them from the
+// tabs-bar dropdown (⋯ button). The preference is purely client-side and lives
+// in localStorage, matching theme / layout persistence — it is available to
+// every user, not just admins, because it is a page-level UI preference.
+const TAB_VIS_KEY = 'rcode.tabs.visible';
+const INSPECTOR_TABS = [
+  { key: 'files', label: '文件' },
+  { key: 'timeline', label: '时间线' },
+  { key: 'changes', label: '变更' },
+  { key: 'todos', label: '任务' },
+  { key: 'git', label: 'Git' },
+  { key: 'context', label: '统计' },
+  { key: 'agents', label: '能力' },
+];
+
+function defaultTabVisibility() {
+  const map = {};
+  INSPECTOR_TABS.forEach((t) => { map[t.key] = true; });
+  return map;
+}
+
+function loadTabVisibility() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TAB_VIS_KEY) || '{}');
+    const map = defaultTabVisibility();
+    INSPECTOR_TABS.forEach((t) => {
+      if (typeof saved[t.key] === 'boolean') map[t.key] = saved[t.key];
+    });
+    return map;
+  } catch { return defaultTabVisibility(); }
+}
+
+function saveTabVisibility(map) {
+  try { localStorage.setItem(TAB_VIS_KEY, JSON.stringify(map)); }
+  catch { /* storage unavailable: preference won't persist */ }
+}
+
+// Apply the saved preference to the DOM: hide tabs that are turned off. If the
+// currently active tab is hidden, fall back to the first visible one.
+function applyTabVisibility() {
+  const vis = loadTabVisibility();
+  let active = S.tab;
+  const visible = INSPECTOR_TABS.filter((t) => vis[t.key]);
+  $$('.tab').forEach((btn) => {
+    const key = btn.dataset.tab;
+    btn.classList.toggle('hidden', !vis[key]);
+  });
+  // Keep a hidden active tab from leaving the panel blank.
+  if (!vis[active]) active = visible.length ? visible[0].key : 'files';
+  if (active !== S.tab) switchTab(active);
+  return vis;
+}
+
+// Render the visibility switches inside the tabs-bar dropdown menu. This is a
+// client-side UI preference, so it lives on the inspector itself (available to
+// every user, including regular users who never see the admin settings modal).
+function renderTabVisibilityMenu() {
+  const menu = $('#tab-vis-menu');
+  if (!menu) return;
+  const vis = loadTabVisibility();
+  menu.innerHTML = INSPECTOR_TABS.map((t) => `
+    <label class="tabs-menu-item">
+      <input type="checkbox" data-tab-vis="${t.key}" ${vis[t.key] ? 'checked' : ''} />
+      <span>${esc(t.label)}</span>
+    </label>`).join('');
+  menu.querySelectorAll('input[data-tab-vis]').forEach((box) => {
+    box.onchange = () => {
+      const map = loadTabVisibility();
+      // Keep at least one tab visible so the panel never ends up empty.
+      if (!box.checked) {
+        const visibleCount = Object.values(map).filter(Boolean).length;
+        if (visibleCount <= 1) { box.checked = true; return; }
+      }
+      map[box.dataset.tabVis] = box.checked;
+      saveTabVisibility(map);
+      applyTabVisibility();
+    };
+  });
+}
+
+// Toggle the tabs-bar dropdown and close it on outside click / Escape.
+function initTabVisibilityMenu() {
+  const btn = $('#btn-tab-vis');
+  const menu = $('#tab-vis-menu');
+  if (!btn || !menu) return;
+  btn.onclick = (e) => {
+    e.stopPropagation();
+    const opening = menu.classList.contains('hidden');
+    if (opening) renderTabVisibilityMenu();
+    menu.classList.toggle('hidden', !opening);
+  };
+  document.addEventListener('click', (e) => {
+    if (!menu.classList.contains('hidden') && !menu.contains(e.target) && e.target !== btn) {
+      menu.classList.add('hidden');
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') menu.classList.add('hidden');
+  });
+}
+
 function switchTab(tab) {
   S.tab = tab;
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));

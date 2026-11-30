@@ -6,7 +6,7 @@
    the server knows nothing about layout. */
 
 const LAYOUT_KEY = 'rcode.layout';
-const SIDE_LIMITS = { min: 190, max: 440, def: 248 };
+const SIDE_LIMITS = { min: 240, max: 480, def: 300 };
 const INSP_LIMITS = { min: 240, max: 640, def: 340 };
 
 const layout = {
