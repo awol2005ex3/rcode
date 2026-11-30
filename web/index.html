@@ -50,6 +50,7 @@
     <main class="main">
       <header class="topbar">
         <div class="title-group">
+          <button id="toggle-sidebar" class="panel-toggle" title="切换会话列表" aria-label="切换侧栏">&#9776;</button>
           <h1 id="session-title" title="双击重命名">rcode</h1>
           <span id="run-state" class="state idle"><i></i> 空闲</span>
         </div>
@@ -57,6 +58,7 @@
           <select id="model-select" class="model-select" title="切换模型（下一次提问生效）"></select>
           <button id="btn-export" class="btn ghost" title="导出当前会话为 Markdown" disabled>导出</button>
           <select id="role-select" class="role-select" title="切换角色（系统提示词预设）"></select>
+          <button id="toggle-inspector" class="panel-toggle" title="切换面板" aria-label="切换面板">&#9881;</button>
           <span id="auth-badge" class="auth-badge hidden" title="当前登录身份"></span>
           <button id="btn-logout" class="btn ghost hidden" title="退出登录">退出</button>
           <button id="btn-theme" class="btn ghost theme-btn" title="切换到亮色主题" aria-label="切换主题">
@@ -127,6 +129,7 @@
       <div id="pane-context" class="pane"></div>
     </aside>
   </div>
+  <div id="panel-backdrop" class="panel-backdrop"></div>
 
   <!-- ── settings ───────────────────────────────────────────────── -->
   <div id="settings" class="modal hidden">

@@ -257,10 +257,8 @@ function bindUI() {
   // `@path` reference (workspace-relative when possible) so the agent knows
   // which files the task is about.
   bindPromptDrop();
-  // Drag files/directories from the OS file explorer into the files pane
-  // to upload them to the workspace, preserving directory structure.
   bindFileDrop();
-  // File-preview selection → "@path:line" reference toolbar (see panels.js).
+  bindPanelToggles();
   bindPreviewSelectionGlobal();
   $$('.tab').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
   $$('.settings-tab').forEach((btn) => { btn.onclick = () => switchSettingsTab(btn.dataset.stab); });
@@ -380,6 +378,53 @@ function bindFileDrop() {
     if (typeof flattenDroppedItems === 'function' && typeof handleDropUpload === 'function') {
       flattenDroppedItems(items).then((flattened) => handleDropUpload(flattened));
     }
+  });
+}
+
+// ── mobile panel toggles ───────────────────────────────────────────────────
+// On small screens the sidebar and inspector become slide-in overlays.
+// These buttons toggle them open/closed; the backdrop closes both.
+function bindPanelToggles() {
+  const sidebar = $('.sidebar');
+  const inspector = $('.inspector');
+  const backdrop = $('#panel-backdrop');
+  const toggleSidebar = $('#toggle-sidebar');
+  const toggleInspector = $('#toggle-inspector');
+  if (!sidebar || !inspector || !backdrop) return;
+
+  const closeAll = () => {
+    sidebar.classList.remove('open');
+    inspector.classList.remove('open');
+    backdrop.style.display = 'none';
+  };
+
+  if (toggleSidebar) {
+    toggleSidebar.onclick = (e) => {
+      e.stopPropagation();
+      const willOpen = !sidebar.classList.contains('open');
+      closeAll();
+      if (willOpen) {
+        sidebar.classList.add('open');
+        backdrop.style.display = 'block';
+      }
+    };
+  }
+  if (toggleInspector) {
+    toggleInspector.onclick = (e) => {
+      e.stopPropagation();
+      const willOpen = !inspector.classList.contains('open');
+      closeAll();
+      if (willOpen) {
+        inspector.classList.add('open');
+        backdrop.style.display = 'block';
+      }
+    };
+  }
+  backdrop.onclick = closeAll;
+
+  // Close panels when switching to desktop width (resize listener).
+  window.addEventListener('resize', () => {
+    if (window.innerWidth > 600) closeAll();
   });
 }
 

@@ -27,6 +27,9 @@ mod agent;
 mod server;
 mod storage;
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
+mod desktop;
+
 #[path = "workspace/mod.rs"]
 mod workspace_dir;
 #[path = "sandbox/mod.rs"]
@@ -69,7 +72,14 @@ fn main() -> Result<()> {
     if sandbox::maybe_run_helper() {
         return Ok(());
     }
-    async_main()
+    #[cfg(any(feature = "desktop", feature = "mobile"))]
+    {
+        return desktop::run();
+    }
+    #[cfg(not(any(feature = "desktop", feature = "mobile")))]
+    {
+        async_main()
+    }
 }
 
 #[tokio::main]
@@ -81,15 +91,34 @@ async fn async_main() -> Result<()> {
         )
         .init();
 
-    // Operators need to know whether shell commands are confined before they
-    // blame a tool for failing; the same line explains MCP/network surprises.
     tracing::info!("{}", sandbox::status_line());
 
+    let state = build_app_state()?;
+    let (cli_host, cli_port) = parse_bind_args();
+    let addr = resolve_addr(cli_host, cli_port);
+
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!("rcode web  ->  http://{addr}");
+    println!("config db  ->  {}", state.global.path.display());
+    println!(
+        "workspaces ->  {} registered, {} models",
+        state.global.workspaces()?.len(),
+        state.global.models()?.len()
+    );
+    println!("plugins    ->  {} discovered", state.plugins.plugins.len());
+    for err in &state.plugins.errors {
+        tracing::warn!("plugin: {err}");
+    }
+    axum::serve(listener, api::router(state)).await?;
+    Ok(())
+}
+
+/// Build the shared AppState from config DB + workspace DBs + sessions.
+/// Used by both the web entry (async_main) and the desktop entry (desktop::run).
+pub fn build_app_state() -> Result<Arc<AppState>> {
     let raw_workspace = std::env::var("RCODE_WORKSPACE")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    // Windows canonicalize() returns a \\?\ verbatim path; keep the plain
-    // absolute form for display and for paths shown in the Web UI.
     let workspace = match raw_workspace.canonicalize() {
         Ok(path) if path.to_string_lossy().starts_with(r"\\?\") => raw_workspace,
         Ok(path) => path,
@@ -127,14 +156,11 @@ async fn async_main() -> Result<()> {
     }
 
     let auth_cfg = global.auth_config()?;
-    // Bind address resolution precedence:
-    //   1. CLI --host / --port    >   2. env RCODE_HOST / RCODE_PORT    >   3. legacy env RCODE_ADDR    >   4. built-in default (0.0.0.0:7878)
     let (cli_host, cli_port) = parse_bind_args();
     let addr = resolve_addr(cli_host, cli_port);
-    // Frontend plugins are discovered once at startup. Adding / editing a
-    // plugin requires a restart (the browser fetches assets from this snapshot).
     let plugins = Arc::new(plugins::discover());
-    let state = Arc::new(AppState {
+
+    Ok(Arc::new(AppState {
         global: global.clone(),
         workspaces: RwLock::new(workspace_dbs),
         config: shared_config,
@@ -145,22 +171,7 @@ async fn async_main() -> Result<()> {
         auth_runtime: std::sync::Mutex::new(crate::auth::AuthRuntime::default()),
         addr: addr.clone(),
         plugins,
-    });
-
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("rcode web  ->  http://{addr}");
-    println!("config db  ->  {}", global.path.display());
-    println!(
-        "workspaces ->  {} registered, {} models",
-        global.workspaces()?.len(),
-        global.models()?.len()
-    );
-    println!("plugins    ->  {} discovered", state.plugins.plugins.len());
-    for err in &state.plugins.errors {
-        tracing::warn!("plugin: {err}");
-    }
-    axum::serve(listener, api::router(state)).await?;
-    Ok(())
+    }))
 }
 
 /// Minimal `--host` / `--port` CLI parser. clap 不是必须的依赖，手写一小段

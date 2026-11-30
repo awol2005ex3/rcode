@@ -3,6 +3,11 @@ name = "rcode"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+desktop = ["tauri", "tauri-build"]
+mobile = ["tauri", "tauri-build"]
+
 [dependencies]
 # rpi: library-first coding-agent runtime (https://github.com/bigfish1913/pi-rust)
 rpi-ai = { version = "0.22.1", features = ["providers"] }
@@ -42,11 +47,18 @@ ldap3 = { version = "0.11", default-features = false, features = ["sync", "tls"]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 evalexpr = "11"
 
+# Desktop: Tauri v2 for native window + system integration. Optional, enabled
+# via the `desktop` feature flag so the web-only build stays dependency-light.
+tauri = { version = "2", optional = true, features = ["devtools"] }
+
 # Linux shell sandbox: confine the agent's shell subprocess (and all its
 # descendants) to the session workspace at the kernel level. Windows is a
 # dev/test target only and does not get this hardening.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
 [profile.dev]
 incremental = true
 [profile.release]

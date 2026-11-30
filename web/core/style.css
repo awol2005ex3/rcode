@@ -288,6 +288,13 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .role-select { max-width: 170px; }
 .model-select:focus, .role-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
+/* Mobile panel toggle buttons (hidden on desktop, shown on small screens). */
+.panel-toggle { display: none; width: 28px; height: 28px; padding: 0; border: 1px solid var(--border);
+  background: var(--panel-2); border-radius: 6px; color: var(--text); cursor: pointer;
+  font-size: 14px; line-height: 1; place-items: center; }
+.panel-toggle:hover { border-color: var(--accent); }
+.panel-backdrop { display: none; position: fixed; inset: 0; z-index: 99; background: rgba(0,0,0,.35); }
+
 /* WorkBuddy-style controls: flat solid surfaces, 8px radius, 400/500 weights. */
 .btn { border-radius: 8px; border: 1px solid var(--border); padding: 6px 13px; font-size: 12px; font-weight: 500; background: var(--panel-2); color: var(--text); transition: .15s; white-space: nowrap; }
 .btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--panel-3); }
@@ -843,13 +850,47 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .ctx-tool-val { font: 10.5px var(--mono); color: var(--text); min-width: 44px; text-align: right; }
 
 @media (max-width: 1180px) {
-  #app { grid-template-columns: 210px minmax(0, 1fr) 290px; }
+  #app { grid-template-columns: 210px 6px minmax(0, 1fr) 6px 290px; }
   .transcript { padding: 20px 18px 28px; }
   .composer { padding: 10px 18px 18px; }
 }
 @media (max-width: 900px) {
-  #app { grid-template-columns: 190px minmax(0, 1fr); }
-  .inspector { display: none; }
+  #app { grid-template-columns: 190px 6px minmax(0, 1fr); }
+  #split-right, .inspector { display: none; }
+  .transcript { padding: 16px 14px 24px; }
+  .composer { padding: 8px 14px 14px; }
+}
+@media (max-width: 600px) {
+  #app { grid-template-columns: minmax(0, 1fr); }
+  #split-left, #split-right { display: none; }
+  .panel-toggle { display: grid; }
+  .sidebar {
+    position: fixed; left: 0; top: 0; bottom: 0; width: 260px;
+    z-index: 100; transform: translateX(-100%); transition: transform .25s ease;
+    box-shadow: 4px 0 16px rgba(0,0,0,.2);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .inspector {
+    position: fixed; right: 0; top: 0; bottom: 0; width: 300px;
+    z-index: 100; transform: translateX(100%); transition: transform .25s ease;
+    display: flex; box-shadow: -4px 0 16px rgba(0,0,0,.2);
+  }
+  .inspector.open { transform: translateX(0); }
+  .topbar { padding: 0 12px; gap: 4px; }
+  .topbar .title-group { min-width: 0; }
+  #session-title { font-size: 14px; }
+  .top-actions { gap: 4px; }
+  #btn-export, #role-select { display: none; }
+  .transcript { padding: 12px 10px 20px; }
+  .composer { padding: 8px 10px 12px; }
+  .composer textarea { font-size: 14px; }
+  .suggestions { flex-direction: column; gap: 6px; }
+}
+@media (max-width: 400px) {
+  .sidebar { width: 240px; }
+  .inspector { width: 260px; }
+  #model-select { max-width: 120px; }
+  .top-actions .btn.ghost { padding: 4px 8px; font-size: 12px; }
 }
 
 /* ── git panel (read-only) ─────────────────────────────────────────────── */

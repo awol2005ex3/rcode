@@ -82,6 +82,11 @@ fn compaction_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
 }
 
 pub fn user_config_dir() -> Result<PathBuf> {
+    // RCODE_HOME (set by the Tauri desktop/mobile entry) takes precedence so
+    // Android uses its app-private data dir instead of the non-existent $HOME.
+    if let Ok(dir) = std::env::var("RCODE_HOME") {
+        return Ok(PathBuf::from(dir));
+    }
     let home = dirs::home_dir().context("cannot resolve the OS user home directory")?;
     Ok(home.join(".rcode"))
 }
