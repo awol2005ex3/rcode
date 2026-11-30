@@ -1,10 +1,11 @@
-//! Authentication: signed cookie sessions, admin password, CAS client.
+//! Authentication: signed cookie sessions, admin password, CAS / LDAP / OAuth2 clients.
 //!
 //! Auth is opt-in via the `auth_enabled` config key. When off, every request is
 //! treated as an implicit admin and no ownership filtering happens — existing
 //! installs keep their exact behaviour. When on:
 //!   * the admin signs in with the configured username + password;
-//!   * regular users sign in through the configured mode (currently `cas`);
+//!   * regular users sign in through the configured mode: `cas`, `ldap` or
+//!     `oauth2` (mutually exclusive — see `user_mode`);
 //!   * every session carries an owner and is visible only to that user,
 //!     including the admin (see `session_owner` in the global DB).
 
@@ -15,6 +16,7 @@ use axum::http::HeaderMap;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
@@ -68,6 +70,29 @@ pub struct AuthConfig {
     pub ldap_tls_reject: bool,
     /// Connect + bind timeout in seconds.
     pub ldap_timeout_secs: u64,
+    // --- OAuth2 (only used when user_mode == "oauth2") ---
+    /// OAuth2 / OpenID Connect authorization-code flow. Any RFC 6749 provider
+    /// works: GitHub, Google, Keycloak, Authentik, Authelia, ...
+    pub oauth2_client_id: String,
+    /// Kept in the config KV so a restart keeps OAuth2 working; only ever used
+    /// server-side to authenticate the token request, never sent to the browser.
+    pub oauth2_client_secret: String,
+    /// e.g. "https://github.com/login/oauth/authorize"
+    pub oauth2_authorize_url: String,
+    /// e.g. "https://github.com/login/oauth/access_token"
+    pub oauth2_token_url: String,
+    /// e.g. "https://openidconnect.googleapis.com/v1/userinfo". Must return a
+    /// JSON object; `oauth2_userinfo_username_field` picks the identity field.
+    pub oauth2_userinfo_url: String,
+    /// JSON field of the userinfo response used as the canonical username.
+    /// e.g. "login" (GitHub), "email" (Google), "preferred_username" (OIDC).
+    pub oauth2_userinfo_username_field: String,
+    /// Optional extra scopes appended after the implicit "openid" scope.
+    pub oauth2_scope: String,
+    /// false accepts self-signed OAuth2 / OIDC certificates.
+    pub oauth2_tls_reject: bool,
+    /// Token-exchange + userinfo timeout in seconds.
+    pub oauth2_timeout_secs: u64,
 }
 
 impl Default for AuthConfig {
@@ -92,6 +117,15 @@ impl Default for AuthConfig {
             ldap_use_starttls: false,
             ldap_tls_reject: true,
             ldap_timeout_secs: 5,
+            oauth2_client_id: String::new(),
+            oauth2_client_secret: String::new(),
+            oauth2_authorize_url: String::new(),
+            oauth2_token_url: String::new(),
+            oauth2_userinfo_url: String::new(),
+            oauth2_userinfo_username_field: "preferred_username".into(),
+            oauth2_scope: String::new(),
+            oauth2_tls_reject: true,
+            oauth2_timeout_secs: 10,
         }
     }
 }
@@ -106,6 +140,59 @@ impl AuthConfig {
     pub fn ldap_configured(&self) -> bool {
         !self.ldap_server_url.trim().is_empty()
             && !self.ldap_bind_dn_template.trim().is_empty()
+    }
+    pub fn oauth2_configured(&self) -> bool {
+        !self.oauth2_client_id.trim().is_empty()
+            && !self.oauth2_client_secret.trim().is_empty()
+            && !self.oauth2_authorize_url.trim().is_empty()
+            && !self.oauth2_token_url.trim().is_empty()
+            && !self.oauth2_userinfo_url.trim().is_empty()
+    }
+    /// The OAuth2 callback path registered at the provider. Kept in one place
+    /// because it has to match the value sent as `redirect_uri` on both the
+    /// authorize redirect and the token exchange (RFC 6749 §3.1.2).
+    pub fn oauth2_service_path(&self) -> &'static str {
+        "/api/auth/oauth2/callback"
+    }
+    /// RFC 6749 §4.1.1 authorization redirect. `state` is a one-shot CSRF
+    /// token the callback verifies before exchanging the code.
+    pub fn oauth2_authorize_url(&self, redirect_uri: &str, state: &str) -> String {
+        let mut url = self.oauth2_authorize_url.trim().to_string();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let mut params = vec![
+            format!("response_type=code"),
+            format!("client_id={}", urlencoding(&self.oauth2_client_id.trim())),
+            format!("redirect_uri={}", urlencoding(redirect_uri)),
+            format!("state={}", urlencoding(state)),
+        ];
+        // "openid" is always requested so an OIDC provider returns an id_token;
+        // any configured extra scopes are appended after it.
+        let mut scope = String::from("openid");
+        for s in self.oauth2_scope.split(&[',', ' ']) {
+            let s = s.trim();
+            if !s.is_empty() && !scope.split(' ').any(|x| x == s) {
+                scope.push(' ');
+                scope.push_str(s);
+            }
+        }
+        params.push(format!("scope={}", urlencoding(&scope)));
+        url.push(sep);
+        url.push_str(&params.join("&"));
+        url
+    }
+    /// RFC 6749 §4.1.3 token-exchange request body (POST, form-urlencoded).
+    pub fn oauth2_token_body(&self, redirect_uri: &str, code: &str) -> String {
+        [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("client_id", self.oauth2_client_id.trim()),
+            ("client_secret", self.oauth2_client_secret.trim()),
+        ]
+        .into_iter()
+        .map(|(k, v)| format!("{k}={}", urlencoding(v)))
+        .collect::<Vec<_>>()
+        .join("&")
     }
     fn endpoint(&self, path: &str) -> String {
         format!("{}{}", self.cas_server_url.trim_end_matches('/'), path)
@@ -158,7 +245,7 @@ pub fn service_url(headers: &HeaderMap, cfg: &AuthConfig) -> String {
 }
 
 /// Minimal percent-encoding for query values (RFC 3986 unreserved set kept).
-fn urlencoding(s: &str) -> String {
+pub fn urlencoding(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -177,7 +264,7 @@ pub struct Principal {
     pub username: String,
     /// "admin" or "user"
     pub role: String,
-    /// "admin" (local password) or "cas"
+    /// "admin" (local password), "cas", "ldap" or "oauth2"
     pub source: String,
     pub exp: i64,
     pub jti: String,
@@ -210,8 +297,25 @@ pub struct AuthView {
     pub admin_configured: bool,
     pub cas_configured: bool,
     pub ldap_configured: bool,
+    pub oauth2_configured: bool,
     pub cas: CasView,
     pub ldap: LdapView,
+    pub oauth2: OAuth2View,
+}
+
+/// Browser-facing OAuth2 config. The client secret is deliberately omitted —
+/// it is only ever used server-side to authenticate the token request.
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuth2View {
+    pub client_id: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    pub userinfo_url: String,
+    pub userinfo_username_field: String,
+    pub scope: String,
+    pub service_path: String,
+    pub tls_reject: bool,
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -246,6 +350,7 @@ impl AuthView {
             admin_configured: cfg.admin_configured(),
             cas_configured: cfg.cas_configured(),
             ldap_configured: cfg.ldap_configured(),
+            oauth2_configured: cfg.oauth2_configured(),
             cas: CasView {
                 server_url: cfg.cas_server_url.clone(),
                 login_path: cfg.cas_login_path.clone(),
@@ -261,6 +366,17 @@ impl AuthView {
                 use_starttls: cfg.ldap_use_starttls,
                 tls_reject: cfg.ldap_tls_reject,
                 timeout_secs: cfg.ldap_timeout_secs,
+            },
+            oauth2: OAuth2View {
+                client_id: cfg.oauth2_client_id.clone(),
+                authorize_url: cfg.oauth2_authorize_url.clone(),
+                token_url: cfg.oauth2_token_url.clone(),
+                userinfo_url: cfg.oauth2_userinfo_url.clone(),
+                userinfo_username_field: cfg.oauth2_userinfo_username_field.clone(),
+                scope: cfg.oauth2_scope.clone(),
+                service_path: cfg.oauth2_service_path().to_string(),
+                tls_reject: cfg.oauth2_tls_reject,
+                timeout_secs: cfg.oauth2_timeout_secs,
             },
         }
     }
@@ -512,4 +628,101 @@ pub async fn ldap_verify(cfg: &AuthConfig, username: &str, password: &str) -> Re
     })
     .await
     .map_err(|e| format!("LDAP 任务失败：{e}"))?
+}
+
+/// RFC 6749 §4.1.3 token exchange: POST the authorization code plus the
+/// client credentials to the token endpoint, then GET the userinfo endpoint
+/// with the resulting access token. Returns the canonical username.
+///
+/// The client secret is only ever held in the config KV and used here — it is
+/// never sent to the browser (see `OAuth2View`). `redirect_uri` must be the
+/// exact value already sent on the authorize redirect.
+pub async fn oauth2_exchange(
+    cfg: &AuthConfig,
+    redirect_uri: &str,
+    code: &str,
+) -> Result<String, String> {
+    if !cfg.oauth2_configured() {
+        return Err("未配置 OAuth2 登录".into());
+    }
+    let timeout_secs = if cfg.oauth2_timeout_secs > 0 {
+        cfg.oauth2_timeout_secs
+    } else {
+        10
+    };
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(!cfg.oauth2_tls_reject)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| format!("创建 OAuth2 客户端失败：{e}"))?;
+
+    let token_url = cfg.oauth2_token_url.trim().to_string();
+    let userinfo_url = cfg.oauth2_userinfo_url.trim().to_string();
+    let field = cfg.oauth2_userinfo_username_field.trim().to_string();
+    let body = cfg.oauth2_token_body(redirect_uri, code);
+
+    let resp: Value = client
+        .post(&token_url)
+        .header("accept", "application/json")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("连接 OAuth2 令牌端点失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("OAuth2 令牌请求失败：{e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("解析 OAuth2 令牌响应失败：{e}"))?;
+
+    // RFC 6749 §5.2: an error response carries `error` instead of a token.
+    if let Some(err) = resp.get("error").and_then(Value::as_str) {
+        let desc = resp
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return Err(if desc.is_empty() {
+            format!("OAuth2 授权失败：{err}")
+        } else {
+            format!("OAuth2 授权失败：{err}（{desc}）")
+        });
+    }
+    let access_token = resp
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OAuth2 令牌端点未返回 access_token".to_string())?
+        .to_string();
+
+    let profile: Value = client
+        .get(&userinfo_url)
+        .header("accept", "application/json")
+        .bearer_auth(&access_token)
+        .send()
+        .await
+        .map_err(|e| format!("连接 OAuth2 用户信息端点失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("读取 OAuth2 用户信息失败：{e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("解析 OAuth2 用户信息失败：{e}"))?;
+
+    // Dotted `field` (e.g. "email") walks nested objects too. Bound the lookup
+    // to 4 levels so a malicious provider cannot make us recurse unboundedly.
+    let pick = |root: &Value, path: &str| -> Option<String> {
+        let mut cur = root;
+        let mut depth = 0;
+        for seg in path.split('.').filter(|s| !s.is_empty()) {
+            depth += 1;
+            if depth > 4 {
+                return None;
+            }
+            cur = cur.get(seg)?;
+        }
+        cur.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let username = pick(&profile, &field)
+        .ok_or_else(|| format!("OAuth2 用户信息缺少字段 {field}（无法确定用户名）"))?;
+    Ok(username)
 }

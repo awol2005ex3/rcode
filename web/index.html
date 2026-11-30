@@ -224,10 +224,11 @@
             </div>
             <div class="field-row">
               <label class="field">
-                <span>普通用户登录模式<em>CAS 与 LDAP 二选一，开启登录后不可同时生效</em></span>
+                <span>普通用户登录模式<em>CAS / LDAP / OAuth2 三选一，开启登录后只能同时生效一种</em></span>
                 <select id="auth-user-mode">
                   <option value="cas">CAS（统一身份认证）</option>
                   <option value="ldap">LDAP（目录服务登录）</option>
+                  <option value="oauth2">OAuth2（授权码登录）</option>
                 </select>
               </label>
               <label class="field">
@@ -303,7 +304,61 @@
               <span id="ldap-test-status" class="hint"></span>
             </div>
           </div>
-            <p class="login-note">保存后：普通用户访问根页面会看到「统一身份认证登录」（CAS 模式）或使用账号密码（LDAP 模式）；管理员使用同一登录页下方的账号密码入口。每个用户（含管理员）只能看到自己创建的会话。</p>
+          <div class="settings-section" id="oauth2-section">
+            <div class="settings-head"><div><strong>OAuth2 登录</strong><em>与 CAS / LDAP 三选一，由上方「普通用户登录模式」决定哪套生效。任何 RFC 6749 授权码流程提供方均可（GitHub / Google / Keycloak / Authentik / Authelia …）</em></div></div>
+            <div class="field-row">
+              <label class="field wide">
+                <span>Client ID<em>在提供方注册的应用 ID</em></span>
+                <input id="oauth2-client-id" type="text" autocomplete="off" placeholder="my-client-id" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field wide">
+                <span>Client Secret<em>仅服务端用于令牌交换，不回显到浏览器。留空=不修改 · 输入 - 清除</em></span>
+                <input id="oauth2-client-secret" type="password" autocomplete="new-password" placeholder="留空不修改" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field wide">
+                <span>授权地址<em>Authorization URL，例如 https://github.com/login/oauth/authorize</em></span>
+                <input id="oauth2-authorize-url" type="text" autocomplete="off" placeholder="https://github.com/login/oauth/authorize" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field wide">
+                <span>令牌地址<em>Token URL，例如 https://github.com/login/oauth/access_token</em></span>
+                <input id="oauth2-token-url" type="text" autocomplete="off" placeholder="https://github.com/login/oauth/access_token" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field wide">
+                <span>用户信息地址<em>Userinfo URL，例如 https://api.github.com/user</em></span>
+                <input id="oauth2-userinfo-url" type="text" autocomplete="off" placeholder="https://api.github.com/user" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>用户名字段<em>从用户信息响应中取身份的 JSON 字段，支持点号嵌套：login（GitHub）· email（Google）· preferred_username（OIDC）</em></span>
+                <input id="oauth2-username-field" type="text" autocomplete="off" placeholder="preferred_username" />
+              </label>
+              <label class="field">
+                <span>额外 scope<em>逗号或空格分隔，openid 始终会请求</em></span>
+                <input id="oauth2-scope" type="text" autocomplete="off" placeholder="profile email" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field switch-field"><span>连接超时（秒）</span><input id="oauth2-timeout" type="number" min="1" max="60" value="10" /></label>
+              <div class="switch-row switch-field" style="align-self:end;">
+                <input id="oauth2-tls-reject" type="checkbox" checked />
+                <span><strong>校验证书</strong><em>私有自签 CA 可关闭</em></span>
+              </div>
+            </div>
+            <div class="login-test-row">
+              <button id="btn-oauth2-test" class="btn ghost small">测试 OAuth2 连接</button>
+              <span id="oauth2-test-status" class="hint"></span>
+            </div>
+          </div>
+            <p class="login-note">保存后：普通用户访问根页面会看到「统一身份认证登录」（CAS 模式）、「目录登录」（LDAP 模式）或「单点登录」（OAuth2 模式）；管理员使用同一登录页下方的账号密码入口。每种模式互斥，保存时只能启用一种。每个用户（含管理员）只能看到自己创建的会话。</p>
           </div>
         </div>
         <div class="settings-pane" data-pane="misc">
@@ -423,10 +478,10 @@
       <h2 id="login-title">登录</h2>
       <p class="login-sub">登录后可访问你的会话与编码工作区</p>
 
-      <!-- Regular users: CAS single sign-on. Admin uses the separate form
-           below and never goes through CAS. -->
-      <div id="login-cas-block" class="login-block hidden">
-        <button id="login-cas-btn" class="btn primary login-wide">统一身份认证登录（CAS）</button>
+      <!-- Regular users: single sign-on (CAS or OAuth2). Admin uses the
+           separate form below and never goes through SSO. -->
+      <div id="login-sso-block" class="login-block hidden">
+        <button id="login-sso-btn" class="btn primary login-wide">单点登录</button>
         <div class="login-divider"><span>管理员请使用下方专用入口</span></div>
       </div>
 

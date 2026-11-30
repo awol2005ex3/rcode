@@ -179,6 +179,19 @@ function bindUI() {
       status.textContent = `失败：${err.message}`;
     }
   };
+  const oauth2Test = $('#btn-oauth2-test');
+  if (oauth2Test) oauth2Test.onclick = async () => {
+    const status = $('#oauth2-test-status');
+    status.textContent = '测试中…';
+    // Sends a dummy code to the token endpoint; a reachable provider will
+    // reject the code (expected). Save first.
+    try {
+      const r = await api('/api/auth/oauth2/test', { method: 'POST', body: '{}' });
+      status.textContent = r.note || 'OAuth2 可连接';
+    } catch (err) {
+      status.textContent = `失败：${err.message}`;
+    }
+  };
   $('#reset-roles').onclick = async () => {
     try {
       await api('/api/roles/reset', { method: 'POST', body: '{}' });

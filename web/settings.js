@@ -340,6 +340,19 @@ async function loadAuthSettings() {
     $('#ldap-use-starttls').checked = !!(a.ldap && a.ldap.use_starttls);
     $('#ldap-tls-reject').checked = !a.ldap || a.ldap.tls_reject !== false;
     $('#ldap-timeout').value = (a.ldap && a.ldap.timeout_secs) || 5;
+    $('#oauth2-client-id').value = (a.oauth2 && a.oauth2.client_id) || '';
+    // Client secret is never returned by the server: the field stays blank =
+    // "keep existing". "-" clears.
+    $('#oauth2-client-secret').value = '';
+    $('#oauth2-authorize-url').value = (a.oauth2 && a.oauth2.authorize_url) || '';
+    $('#oauth2-token-url').value = (a.oauth2 && a.oauth2.token_url) || '';
+    $('#oauth2-userinfo-url').value = (a.oauth2 && a.oauth2.userinfo_url) || '';
+    $('#oauth2-username-field').value = (a.oauth2 && a.oauth2.userinfo_username_field) || 'preferred_username';
+    $('#oauth2-scope').value = (a.oauth2 && a.oauth2.scope) || '';
+    $('#oauth2-tls-reject').checked = !a.oauth2 || a.oauth2.tls_reject !== false;
+    $('#oauth2-timeout').value = (a.oauth2 && a.oauth2.timeout_secs) || 10;
+    // Reflect which of the three (mutually exclusive) SSO sections is active.
+    syncAuthSections();
   } catch (err) {
     appendNote(`读取登录配置失败：${err.message}`, 'error');
   }
@@ -366,11 +379,49 @@ async function saveAuthSettings() {
     ldap_use_starttls: $('#ldap-use-starttls').checked,
     ldap_tls_reject: $('#ldap-tls-reject').checked,
     ldap_timeout_secs: Number($('#ldap-timeout').value) || 5,
+    oauth2_client_id: $('#oauth2-client-id').value.trim(),
+    oauth2_client_secret: $('#oauth2-client-secret').value,
+    oauth2_authorize_url: $('#oauth2-authorize-url').value.trim(),
+    oauth2_token_url: $('#oauth2-token-url').value.trim(),
+    oauth2_userinfo_url: $('#oauth2-userinfo-url').value.trim(),
+    oauth2_userinfo_username_field: $('#oauth2-username-field').value.trim(),
+    oauth2_scope: $('#oauth2-scope').value.trim(),
+    oauth2_tls_reject: $('#oauth2-tls-reject').checked,
+    oauth2_timeout_secs: Number($('#oauth2-timeout').value) || 10,
   };
   await api('/api/auth/settings', { method: 'PUT', body: JSON.stringify(patch) });
   $('#auth-admin-pass').value = '';
+  $('#oauth2-client-secret').value = '';
   await loadAuth();
 }
+
+/// Only the section matching the selected 普通用户登录模式 is relevant: CAS /
+/// LDAP / OAuth2 are mutually exclusive, so hide the other two to make the
+/// active configuration obvious. All three stay reachable by switching the
+/// dropdown, so nothing is lost.
+function syncAuthSections() {
+  const mode = $('#auth-user-mode').value;
+  const show = (id, on) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle('hidden', !on);
+  };
+  show('oauth2-section', mode === 'oauth2');
+  // CAS settings live in a section without a dedicated id (they are the first
+  // .settings-section in the 登录 pane); tag it dynamically so we can hide it.
+  const panes = document.querySelectorAll('.settings-pane[data-pane="login"] .settings-section');
+  panes.forEach((sec) => {
+    if (sec.id === 'oauth2-section') return;
+    const head = sec.querySelector('.settings-head strong');
+    const title = head ? head.textContent : '';
+    if (title === '普通用户默认配置') return; // applies to every mode
+    if (title === 'CAS 服务器') { sec.classList.toggle('hidden', mode !== 'cas'); return; }
+    if (title === 'LDAP 登录') { sec.classList.toggle('hidden', mode !== 'ldap'); }
+  });
+}
+
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.id === 'auth-user-mode') syncAuthSections();
+});
 
 /// Show the uploaded icon preview; hide the element when only a glyph is set.
 function renderIconPreview(value) {

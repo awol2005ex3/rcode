@@ -294,6 +294,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/auth/cas/callback", get(auth_cas_callback))
         .route("/api/auth/cas/test", axum::routing::post(auth_cas_test))
         .route("/api/auth/ldap/test", axum::routing::post(auth_ldap_test))
+        .route("/api/auth/oauth2/login", get(auth_oauth2_login))
+        .route("/api/auth/oauth2/callback", get(auth_oauth2_callback))
+        .route("/api/auth/oauth2/test", axum::routing::post(auth_oauth2_test))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, auth_gate))
         .layer(middleware::from_fn(no_store))
@@ -430,6 +433,15 @@ struct AuthSettingsPatch {
     ldap_use_starttls: Option<bool>,
     ldap_tls_reject: Option<bool>,
     ldap_timeout_secs: Option<u64>,
+    oauth2_client_id: Option<String>,
+    oauth2_client_secret: Option<String>,
+    oauth2_authorize_url: Option<String>,
+    oauth2_token_url: Option<String>,
+    oauth2_userinfo_url: Option<String>,
+    oauth2_userinfo_username_field: Option<String>,
+    oauth2_scope: Option<String>,
+    oauth2_tls_reject: Option<bool>,
+    oauth2_timeout_secs: Option<u64>,
 }
 
 /// Saving auth settings: enforce that enabling requires an admin password,
@@ -476,6 +488,23 @@ async fn auth_put_settings(
     if let Some(v) = patch.ldap_use_starttls { cfg.ldap_use_starttls = v; }
     if let Some(v) = patch.ldap_tls_reject { cfg.ldap_tls_reject = v; }
     if let Some(t) = patch.ldap_timeout_secs { cfg.ldap_timeout_secs = t.clamp(1, 30); }
+    if let Some(v) = patch.oauth2_client_id { cfg.oauth2_client_id = v.trim().to_string(); }
+    // "-" clears the secret; empty keeps the existing one.
+    match patch.oauth2_client_secret {
+        Some(ref v) if v.trim() == "-" => { cfg.oauth2_client_secret = String::new(); }
+        Some(ref v) if !v.trim().is_empty() => { cfg.oauth2_client_secret = v.trim().to_string(); }
+        _ => {}
+    }
+    if let Some(v) = patch.oauth2_authorize_url { cfg.oauth2_authorize_url = v.trim().to_string(); }
+    if let Some(v) = patch.oauth2_token_url { cfg.oauth2_token_url = v.trim().to_string(); }
+    if let Some(v) = patch.oauth2_userinfo_url { cfg.oauth2_userinfo_url = v.trim().to_string(); }
+    if let Some(v) = patch.oauth2_userinfo_username_field {
+        let v = v.trim().to_string();
+        if !v.is_empty() { cfg.oauth2_userinfo_username_field = v; }
+    }
+    if let Some(v) = patch.oauth2_scope { cfg.oauth2_scope = v.trim().to_string(); }
+    if let Some(v) = patch.oauth2_tls_reject { cfg.oauth2_tls_reject = v; }
+    if let Some(t) = patch.oauth2_timeout_secs { cfg.oauth2_timeout_secs = t.clamp(1, 60); }
 
     // Opening login requires an admin password and a signing secret.
     if cfg.enabled {
@@ -496,9 +525,16 @@ async fn auth_put_settings(
                     )));
                 }
             }
+            "oauth2" => {
+                if !cfg.oauth2_configured() {
+                    return Err(ApiError::bad(anyhow!(
+                        "普通用户使用 OAuth2 登录，请先填写 client_id、client_secret、授权地址、令牌地址与用户信息地址"
+                    )));
+                }
+            }
             other => {
                 return Err(ApiError::bad(anyhow!(format!(
-                    "不支持的普通用户登录模式：{other}（仅支持 cas / ldap）"
+                    "不支持的普通用户登录模式：{other}（仅支持 cas / ldap / oauth2）"
                 ))));
             }
         }
@@ -518,8 +554,9 @@ struct LoginBody {
 }
 
 /// Sign-in: admin uses the local password (source=local), regular users
-/// authenticate against LDAP when user_mode == "ldap" (source=ldap). CAS users
-/// do not hit this endpoint — they go through /api/auth/cas/callback instead.
+/// authenticate against LDAP when user_mode == "ldap" (source=ldap).
+/// CAS and OAuth2 users do not hit this endpoint — they go through their
+/// respective callback handlers instead.
 async fn auth_login(
     State(state): State<SharedState>,
     Json(body): Json<LoginBody>,
@@ -755,6 +792,202 @@ async fn auth_ldap_test(
     match res {
         Ok(()) => Ok(Json(json!({ "ok": true, "note": "LDAP 可连接" }))),
         Err(e) => Err(ApiError::bad(anyhow!("LDAP 连接失败：{e}"))),
+    }
+}
+
+
+/// Redirect the browser to the OAuth2 provider's authorization URL. A one-shot
+/// CSRF `state` token is embedded and stored in the redirect cookie so the
+/// callback can verify the round-trip (RFC 6749 §4.1.1 / RFC 6819 §4.4.2.1).
+async fn auth_oauth2_login(
+    State(state): State<SharedState>,
+    Query(query): Query<RedirectQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let cfg = state.auth.read().await.clone();
+    if !cfg.enabled || cfg.user_mode != "oauth2" || !cfg.oauth2_configured() {
+        return Err(ApiError::bad(anyhow!("未配置 OAuth2 登录")));
+    }
+    // If already signed in, skip the OAuth2 round-trip.
+    if let Some(token) = auth::cookie_value(&headers, auth::AUTH_COOKIE) {
+        let rt = state.auth_runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if auth::verify_token(&cfg, &rt, &token).is_some() {
+            let dest = auth::safe_redirect(auth::cookie_value(&headers, auth::REDIRECT_COOKIE));
+            return Ok(redirect_with(&dest, vec![]));
+        }
+    }
+    let redirect_uri = format!(
+        "http://{}{}",
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("127.0.0.1:7878"),
+        cfg.oauth2_service_path(),
+    );
+    // Use a UUID as the state token; it is echoed in the callback where it is
+    // compared against the one stored in the redirect cookie.
+    let state_token = uuid::Uuid::new_v4().simple().to_string();
+    let authorize_url = cfg.oauth2_authorize_url(&redirect_uri, &state_token);
+    // The redirect cookie carries "state=<token>|path=<dest>" so the callback
+    // can validate the CSRF token and still redirect to the original
+    // destination. Each field is percent-encoded independently so the '|'
+    // delimiter is unambiguous and a '/' in the path survives the round-trip.
+    let rd_value = format!(
+        "state={state_token}|path={}",
+        auth::urlencoding(&auth::safe_redirect(query.redirect.clone()))
+    );
+    // Bound to the OAuth2 callback path (mirrors the CAS flow binding its
+    // redirect cookie to /api/auth/cas/callback) so the two SSO flows, which
+    // share the REDIRECT_COOKIE name, can never read each other's value.
+    let rd_cookie = format!(
+        "{}={}; Path={}; HttpOnly; SameSite=Lax; Max-Age=600",
+        auth::REDIRECT_COOKIE,
+        rd_value,
+        cfg.oauth2_service_path()
+    );
+    eprintln!(
+        "[AUTH-DBG] oauth2/login: redirect_uri={} authorize_url={}",
+        redirect_uri, authorize_url
+    );
+    Ok(redirect_with(&authorize_url, vec![rd_cookie]))
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuth2CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// OAuth2 callback: exchange the authorization `code` for an access token,
+/// fetch the userinfo endpoint, then mint a local signed cookie with the
+/// resolved username as a regular (non-admin) user.
+async fn auth_oauth2_callback(
+    State(state): State<SharedState>,
+    Query(query): Query<OAuth2CallbackQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let cfg = state.auth.read().await.clone();
+    if !cfg.enabled || !cfg.oauth2_configured() {
+        return Err(ApiError::bad(anyhow!("未配置 OAuth2 登录")));
+    }
+    // The provider may redirect back with an error instead of a code.
+    if let Some(err) = query.error {
+        let desc = query.error_description.unwrap_or_default();
+        eprintln!("[AUTH-DBG] oauth2/callback: provider error: {err} {desc}");
+        return Err(ApiError::bad(anyhow!(format!("OAuth2 授权失败：{err} {desc}"))));
+    }
+    let code = query
+        .code
+        .ok_or_else(|| ApiError::bad(anyhow!("缺少 code 参数")))?;
+    let state_param = query
+        .state
+        .ok_or_else(|| ApiError::bad(anyhow!("缺少 state 参数（CSRF 验证）")))?;
+
+    // Read and parse the redirect cookie for CSRF validation.
+    let rd_raw = auth::cookie_value(&headers, auth::REDIRECT_COOKIE).unwrap_or_default();
+    let (expected_state, dest_path) = parse_oauth2_redirect_cookie(&rd_raw);
+    if expected_state.is_empty() || !constant_time_eq(&expected_state, &state_param) {
+        return Err(ApiError::bad(anyhow!("OAuth2 state 校验失败（可能的 CSRF 攻击）")));
+    }
+
+    let redirect_uri = format!(
+        "http://{}{}",
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("127.0.0.1:7878"),
+        cfg.oauth2_service_path(),
+    );
+    let username = auth::oauth2_exchange(&cfg, &redirect_uri, &code)
+        .await
+        .map_err(|e| {
+            eprintln!("[AUTH-DBG] oauth2/callback: exchange FAILED: {e}");
+            ApiError::bad(anyhow!(e))
+        })?;
+    eprintln!("[AUTH-DBG] oauth2/callback: exchange OK -> {username}");
+
+    let principal = Principal::new(username, "user", "oauth2", cfg.session_ttl_secs);
+    let token = auth::issue_token(&cfg, &principal);
+    let dest = if dest_path.is_empty() { "/".to_string() } else { dest_path };
+    let cookies = vec![
+        auth::set_cookie(&cfg, &token),
+        // Clear with the exact path the login set it on, or the browser keeps
+        // the stale state token around for the next OAuth2 round-trip.
+        format!(
+            "{}=; Path={}; Max-Age=0",
+            auth::REDIRECT_COOKIE,
+            cfg.oauth2_service_path()
+        ),
+    ];
+    Ok(redirect_with(&dest, cookies))
+}
+
+/// Parse the `state=<token>|path=<dest>` redirect cookie value, percent-decoding
+/// each field (mirrors `auth::urlencoding`). Returns empty strings when the
+/// cookie is missing or malformed. Never lets a decoded `path` escape same-origin
+/// — `auth::safe_redirect` is applied again on the way out.
+fn parse_oauth2_redirect_cookie(raw: &str) -> (String, String) {
+    let percent_decode = |v: &str| -> String {
+        let bytes = v.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let mut state = String::new();
+    let mut path = String::new();
+    // The '|' delimiter was never encoded, so split on it first.
+    for seg in raw.split('|') {
+        if let Some(v) = seg.strip_prefix("state=") {
+            state = percent_decode(v);
+        } else if let Some(v) = seg.strip_prefix("path=") {
+            path = auth::safe_redirect(Some(percent_decode(v)));
+        }
+    }
+    (state, path)
+}
+
+/// Constant-time string equality for CSRF state comparison.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    subtle::ConstantTimeEq::ct_eq(a.as_bytes(), b.as_bytes()).into()
+}
+
+/// Admin-only connectivity test: request a token with a dummy code to the
+/// token endpoint. A reachable provider will respond with an error — we only
+/// need to confirm the network round-trip succeeds.
+async fn auth_oauth2_test(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    if !user.0.is_admin() {
+        return Err(ApiError::forbidden("仅管理员可执行此操作"));
+    }
+    let cfg = state.auth.read().await.clone();
+    if !cfg.oauth2_configured() {
+        return Err(ApiError::bad(anyhow!("请先填写 OAuth2 配置")));
+    }
+    // Send a dummy code so the provider responds (with an error we can
+    // interpret as "reachable").
+    let redirect_uri = format!("http://rcode-oauth2-test{}", cfg.oauth2_service_path());
+    match auth::oauth2_exchange(&cfg, &redirect_uri, "__rcode_test__").await {
+        Ok(_) => Ok(Json(json!({ "ok": true, "note": "OAuth2 端点可连接" }))),
+        Err(e) if e.contains("invalid_grant") || e.contains("400") => {
+            Ok(Json(json!({ "ok": true, "note": "OAuth2 端点可连接（测试 code 被拒绝，符合预期）" })))
+        }
+        Err(e) => Err(ApiError::bad(anyhow!(format!("OAuth2 连接失败：{e}")))),
     }
 }
 

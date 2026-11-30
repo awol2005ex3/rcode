@@ -4,9 +4,9 @@
    app.js's init() calls `bootAuth()` first and only starts the normal app when
    it resolves to an authenticated (or auth-disabled) state.
 
-   Login routing (CAS mode):
-     * regular users  -> "统一身份认证登录" button -> /api/auth/cas/login -> CAS
-     * admin          -> a SEPARATE password form -> /api/auth/login (never CAS)
+   Login routing (SSO modes CAS / OAuth2):
+     * regular users  -> "统一身份认证登录" button -> /api/auth/{cas,oauth2}/login -> provider
+     * admin          -> a SEPARATE password form -> /api/auth/login (never SSO)
    The two entry points are deliberately independent: choosing "管理员登录"
    never touches the CAS redirect, and choosing CAS never asks for a password. */
 
@@ -23,6 +23,10 @@ function isAdmin() {
 /// "/") carrying a one-shot `?ticket=ST-...`. Ticket validation belongs to the
 /// backend and MUST happen exactly once, so hand it off and let the backend
 /// 302 bring us back to a clean URL with the signed cookie set.
+///
+/// OAuth2 does NOT need this hand-off — its callback is always the backend
+/// `/api/auth/oauth2/callback` route registered at the provider, never the SPA
+/// root — so this function only strips a CAS ticket.
 ///
 /// Critically: strip the ticket from the visible URL and the current history
 /// entry *before* navigating. Otherwise a refresh or back/forward after the
@@ -98,25 +102,30 @@ function renderLogin(view) {
   // `?admin=1` is the admin's dedicated entry point: only the password form is
   // shown, never the CAS redirect. Regular users land on the CAS entry.
   const adminEntry = /[?&]admin=1\b/.test(window.location.search);
-  const casEnabled = !!(
-    !adminEntry && view.enabled && view.user_mode === 'cas' && view.cas_configured
-  );
-  const casBlock = $('#login-cas-block');
+  const ssoCas = !adminEntry && view.enabled && view.user_mode === 'cas' && view.cas_configured;
+  const ssoOauth2 = !adminEntry && view.enabled && view.user_mode === 'oauth2' && view.oauth2_configured;
+  const ssoEnabled = ssoCas || ssoOauth2;
+  const ssoBlock = $('#login-sso-block');
   const adminBlock = $('#login-admin-block');
   const err = $('#login-error');
   if (err) err.textContent = '';
 
-  if (casEnabled) {
-    casBlock.classList.remove('hidden');
-    // Regular users go straight to CAS; admin uses the separate password form.
-    // Both are visible as distinct entry points; no auto-redirect so an
-    // operator can always reach the admin form on the same screen.
-    $('#login-cas-btn').onclick = () => { window.location.href = '/api/auth/cas/login'; };
+  if (ssoEnabled) {
+    ssoBlock.classList.remove('hidden');
+    // Regular users go straight to the SSO provider; admin uses the separate
+    // password form. Both are visible as distinct entry points; no
+    // auto-redirect so an operator can always reach the admin form on the
+    // same screen.
+    const btn = $('#login-sso-btn');
+    btn.textContent = ssoCas ? '统一身份认证登录（CAS）' : '单点登录（OAuth2）';
+    btn.onclick = () => {
+      window.location.href = ssoCas ? '/api/auth/cas/login' : '/api/auth/oauth2/login';
+    };
   } else {
-    casBlock.classList.add('hidden');
+    ssoBlock.classList.add('hidden');
   }
 
-  // Admin password form is ALWAYS available (including in CAS mode) — that is
+  // Admin password form is ALWAYS available (including in SSO mode) — that is
   // the "separate admin entry point". When CAS is not configured it is the
   // only way in, so default to showing it.
   //
@@ -132,7 +141,7 @@ function renderLogin(view) {
   if (userLabel) userLabel.textContent = (ldapMode && !adminEntry) ? '账号（目录账号或管理员）' : '管理员账号';
   const submitBtn = $('#login-submit');
   if (submitBtn) submitBtn.textContent = (ldapMode && !adminEntry) ? '登录' : '管理员登录';
-  if (!casEnabled && !ldapMode) {
+  if (!ssoEnabled && !ldapMode) {
     const u = $('#login-user');
     if (u && !u.value) u.value = view.admin_user || 'admin';
   }
@@ -170,7 +179,7 @@ async function adminLogout() {
   renderLogin(AUTH);
 }
 
-/// Called after a successful login (password or CAS callback landing back on
+/// Called after a successful login (password or SSO callback landing back on
 /// the page): refresh identity and continue/restart the app.
 async function afterLogin() {
   await loadAuth();

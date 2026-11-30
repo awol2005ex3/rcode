@@ -491,6 +491,16 @@ impl GlobalDb {
             ("cas_service_path", auth.cas_service_path.clone()),
             ("cas_srcsys", String::new()),
             ("cas_tls_reject", "true".into()),
+            // OAuth2 / OIDC single sign-on (auth_user_mode == "oauth2").
+            ("oauth2_client_id", String::new()),
+            ("oauth2_client_secret", String::new()),
+            ("oauth2_authorize_url", String::new()),
+            ("oauth2_token_url", String::new()),
+            ("oauth2_userinfo_url", String::new()),
+            ("oauth2_userinfo_username_field", auth.oauth2_userinfo_username_field.clone()),
+            ("oauth2_scope", String::new()),
+            ("oauth2_tls_reject", "true".into()),
+            ("oauth2_timeout_secs", auth.oauth2_timeout_secs.to_string()),
         ];
         for (key, value) in auth_kvs {
             conn.execute(
@@ -1106,6 +1116,18 @@ impl GlobalDb {
             ldap_use_starttls: parse_bool("ldap_use_starttls", false),
             ldap_tls_reject: parse_bool("ldap_tls_reject", true),
             ldap_timeout_secs: parse_u64("ldap_timeout_secs", 5),
+            oauth2_client_id: get("oauth2_client_id"),
+            oauth2_client_secret: get("oauth2_client_secret"),
+            oauth2_authorize_url: get("oauth2_authorize_url"),
+            oauth2_token_url: get("oauth2_token_url"),
+            oauth2_userinfo_url: get("oauth2_userinfo_url"),
+            oauth2_userinfo_username_field: {
+                let v = get("oauth2_userinfo_username_field");
+                if v.is_empty() { d.oauth2_userinfo_username_field } else { v }
+            },
+            oauth2_scope: get("oauth2_scope"),
+            oauth2_tls_reject: parse_bool("oauth2_tls_reject", true),
+            oauth2_timeout_secs: parse_u64("oauth2_timeout_secs", 10),
         })
     }
 
@@ -1116,7 +1138,7 @@ impl GlobalDb {
         let mut conn = lock(&self.conn);
         let tx = conn.transaction()?;
         let ttl = cfg.session_ttl_secs.to_string();
-        let kvs: [(&str, &str); 19] = [
+        let kvs: [(&str, &str); 28] = [
             ("auth_enabled", if cfg.enabled { "true" } else { "false" }),
             ("auth_admin_user", &cfg.admin_user),
             ("auth_admin_salt", &cfg.admin_salt),
@@ -1136,6 +1158,15 @@ impl GlobalDb {
             ("ldap_use_starttls", if cfg.ldap_use_starttls { "true" } else { "false" }),
             ("ldap_tls_reject", if cfg.ldap_tls_reject { "true" } else { "false" }),
             ("ldap_timeout_secs", &cfg.ldap_timeout_secs.to_string()),
+            ("oauth2_client_id", &cfg.oauth2_client_id),
+            ("oauth2_client_secret", &cfg.oauth2_client_secret),
+            ("oauth2_authorize_url", &cfg.oauth2_authorize_url),
+            ("oauth2_token_url", &cfg.oauth2_token_url),
+            ("oauth2_userinfo_url", &cfg.oauth2_userinfo_url),
+            ("oauth2_userinfo_username_field", &cfg.oauth2_userinfo_username_field),
+            ("oauth2_scope", &cfg.oauth2_scope),
+            ("oauth2_tls_reject", if cfg.oauth2_tls_reject { "true" } else { "false" }),
+            ("oauth2_timeout_secs", &cfg.oauth2_timeout_secs.to_string()),
         ];
         for (key, value) in kvs {
             upsert_kv(&tx, key, value)?;
