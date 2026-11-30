@@ -1,0 +1,12 @@
+//! The agent runtime: session loop, tool construction, capabilities, MCP,
+//! skills, edit tooling, and interaction (todo / ask-user) tools.
+
+pub mod capabilities;
+pub mod edit_diff_util;
+pub mod edit_tool;
+pub mod faux;
+pub mod interaction;
+pub mod mcp;
+pub mod session;
+pub mod skills;
+pub mod tools;

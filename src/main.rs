@@ -5,27 +5,49 @@
 //! (session / events / messages). The only plugin system is a frontend-only
 //! one: JS/CSS bundles under `<user dir>/.rcode/plugins/<name>/plugin.yaml`
 //! that re-render tool-call output in the browser; no native code is loaded.
+//!
+//! Module tree (each group lives in its own directory; see that directory's
+//! `mod.rs` for what it contains):
+//!
+//!   server/         HTTP + SSE surface, auth, frontend plugin discovery
+//!   agent/          session loop, tools, capabilities, MCP, skills
+//!   storage/        config/session DBs, event bus, wire protocol
+//!   workspace/      workspace file ops and git integration
+//!   export/         transcript export helpers
+//!   context_stats/  context-window statistics
+//!   sandbox/        Landlock confinement helper + shell resolution
 
-mod api;
-mod auth;
-mod capabilities;
-mod context_stats;
-mod edit_diff_util;
-mod edit_tool;
-mod events;
-mod export;
-mod faux;
-mod git;
-mod interaction;
-mod mcp;
-mod plugins;
-mod protocol;
-mod sandbox;
-mod session;
-mod skills;
-mod store;
-mod tools;
-mod workspace;
+// Each functional group lives in its own directory. Where a directory's name
+// collides with one of its leaf modules (workspace/, sandbox/, export/,
+// context_stats/) we pull the directory in under a private alias via #[path]
+// and then re-export the leaves at the crate root — otherwise `mod workspace`
+// and `pub use workspace::workspace` would fight over the same root name.
+
+mod agent;
+mod server;
+mod storage;
+
+#[path = "workspace/mod.rs"]
+mod workspace_dir;
+#[path = "sandbox/mod.rs"]
+mod sandbox_dir;
+#[path = "export/mod.rs"]
+mod export_dir;
+#[path = "context_stats/mod.rs"]
+mod context_stats_dir;
+
+// Re-export every leaf module at the crate root so the long-standing
+// `crate::<module>::` paths keep working unchanged after the directory
+// split. This is a pure aliasing layer — no behaviour lives here.
+pub use agent::{
+    capabilities, edit_diff_util, edit_tool, faux, interaction, mcp, session, skills, tools,
+};
+pub use export_dir::export;
+pub use sandbox_dir::sandbox;
+pub use server::{api, auth, plugins};
+pub use storage::{events, protocol, store};
+pub use workspace_dir::{git, workspace};
+pub use context_stats_dir::context_stats;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

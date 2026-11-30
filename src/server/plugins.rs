@@ -420,7 +420,9 @@ mod tests {
     #[test]
     fn inline_list_and_comments() {
         let line = strip_comment("tools: [bash, powershell] # comment");
-        assert_eq!(line.trim(), "tools: [bash, powershell] ");
+        // strip_comment() cuts at the `#`, leaving the trailing space before it.
+        // The .trim() on the left drops it, so the expectation is trimmed too.
+        assert_eq!(line.trim(), "tools: [bash, powershell]");
         let parsed = parse_inline_list("[bash, powershell]");
         assert_eq!(parsed, vec!["bash", "powershell"]);
     }

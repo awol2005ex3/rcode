@@ -1013,18 +1013,18 @@ fn asset_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
     let assets: [&[u8]; 12] = [
-        include_str!("../web/index.html").as_bytes(),
-        include_str!("../web/app.js").as_bytes(),
-        include_str!("../web/core.js").as_bytes(),
-        include_str!("../web/login.js").as_bytes(),
-        include_str!("../web/markdown.js").as_bytes(),
-        include_str!("../web/transcript.js").as_bytes(),
-        include_str!("../web/panels.js").as_bytes(),
-        include_str!("../web/sessions.js").as_bytes(),
-        include_str!("../web/settings.js").as_bytes(),
-        include_str!("../web/layout.js").as_bytes(),
-        include_str!("../web/plugins.js").as_bytes(),
-        include_str!("../web/style.css").as_bytes(),
+        include_str!("../../web/index.html").as_bytes(),
+        include_str!("../../web/core/app.js").as_bytes(),
+        include_str!("../../web/core/core.js").as_bytes(),
+        include_str!("../../web/core/login.js").as_bytes(),
+        include_str!("../../web/render/markdown.js").as_bytes(),
+        include_str!("../../web/render/transcript.js").as_bytes(),
+        include_str!("../../web/feature/panels.js").as_bytes(),
+        include_str!("../../web/feature/sessions.js").as_bytes(),
+        include_str!("../../web/feature/settings.js").as_bytes(),
+        include_str!("../../web/feature/layout.js").as_bytes(),
+        include_str!("../../web/feature/plugins.js").as_bytes(),
+        include_str!("../../web/core/style.css").as_bytes(),
     ];
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for bytes in assets {
@@ -1038,7 +1038,7 @@ fn asset_version() -> &'static str {
 }
 
 async fn index() -> Html<String> {
-    Html(include_str!("../web/index.html").replace("__ASSET_V__", asset_version()))
+    Html(include_str!("../../web/index.html").replace("__ASSET_V__", asset_version()))
 }
 
 /// Serve the user-configured favicon from the `site_icon` KV value. The value
@@ -1080,49 +1080,49 @@ fn js_response(source: &'static str) -> Response {
 }
 
 async fn app_js() -> Response {
-    js_response(include_str!("../web/app.js"))
+    js_response(include_str!("../../web/core/app.js"))
 }
 
 async fn core_js() -> Response {
-    js_response(include_str!("../web/core.js"))
+    js_response(include_str!("../../web/core/core.js"))
 }
 
 async fn login_js() -> Response {
-    js_response(include_str!("../web/login.js"))
+    js_response(include_str!("../../web/core/login.js"))
 }
 
 async fn markdown_js() -> Response {
-    js_response(include_str!("../web/markdown.js"))
+    js_response(include_str!("../../web/render/markdown.js"))
 }
 
 async fn transcript_js() -> Response {
-    js_response(include_str!("../web/transcript.js"))
+    js_response(include_str!("../../web/render/transcript.js"))
 }
 
 async fn panels_js() -> Response {
-    js_response(include_str!("../web/panels.js"))
+    js_response(include_str!("../../web/feature/panels.js"))
 }
 
 async fn sessions_js() -> Response {
-    js_response(include_str!("../web/sessions.js"))
+    js_response(include_str!("../../web/feature/sessions.js"))
 }
 
 async fn settings_js() -> Response {
-    js_response(include_str!("../web/settings.js"))
+    js_response(include_str!("../../web/feature/settings.js"))
 }
 
 async fn layout_js() -> Response {
-    js_response(include_str!("../web/layout.js"))
+    js_response(include_str!("../../web/feature/layout.js"))
 }
 
 async fn plugins_js() -> Response {
-    js_response(include_str!("../web/plugins.js"))
+    js_response(include_str!("../../web/feature/plugins.js"))
 }
 
 async fn app_css() -> Response {
     (
         [("content-type", "text/css; charset=utf-8")],
-        include_str!("../web/style.css"),
+        include_str!("../../web/core/style.css"),
     )
         .into_response()
 }
@@ -1133,7 +1133,7 @@ async fn app_css() -> Response {
 async fn mermaid_js() -> Response {
     (
         [("content-type", "application/javascript; charset=utf-8")],
-        include_str!("../web/vendor/mermaid.min.js"),
+        include_str!("../../web/vendor/mermaid.min.js"),
     )
         .into_response()
 }
