@@ -1659,6 +1659,75 @@ impl WorkspaceDb {
         Ok(())
     }
 
+    /// Fork a session in one transaction: copy the session row plus a prefix of
+    /// its event log and message transcript into a brand-new id.
+    ///
+    /// `event_seq` is the inclusive last source seq to copy (`None` = all);
+    /// `message_count` is how many leading messages to copy (`None` = all).
+    /// Both are computed by the caller from the same `agent_end` boundary so
+    /// replay and model context describe the same conversation. Event seqs are
+    /// preserved verbatim — the child's EventBus resumes from `last_seq`.
+    pub fn fork_session(
+        &self,
+        src_id: &str,
+        new_meta: &SessionMeta,
+        event_seq: Option<u64>,
+        message_count: Option<usize>,
+    ) -> Result<()> {
+        if src_id.trim().is_empty() || new_meta.id.trim().is_empty() {
+            bail!("invalid session id");
+        }
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO session (id,title,created_at,updated_at,provider,model,workspace_id,workspace,status)
+             VALUES (?1,?2,?3,?3,?4,?5,?6,?7,'idle')",
+            params![
+                new_meta.id, new_meta.title, new_meta.created_at,
+                new_meta.provider, new_meta.model,
+                new_meta.workspace_id, new_meta.workspace,
+            ],
+        )?;
+        match event_seq {
+            Some(seq) => {
+                tx.execute(
+                    "INSERT INTO events (session_id,seq,ts,type,payload)
+                     SELECT ?2,seq,ts,type,payload FROM events
+                     WHERE session_id=?1 AND seq<=?3 ORDER BY seq ASC",
+                    params![src_id, new_meta.id, seq as i64],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO events (session_id,seq,ts,type,payload)
+                     SELECT ?2,seq,ts,type,payload FROM events
+                     WHERE session_id=?1 ORDER BY seq ASC",
+                    params![src_id, new_meta.id],
+                )?;
+            }
+        }
+        match message_count {
+            Some(n) => {
+                tx.execute(
+                    "INSERT INTO messages (session_id,idx,json)
+                     SELECT ?2,idx,json FROM messages
+                     WHERE session_id=?1 AND idx<?3 ORDER BY idx ASC",
+                    params![src_id, new_meta.id, n as i64],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO messages (session_id,idx,json)
+                     SELECT ?2,idx,json FROM messages
+                     WHERE session_id=?1 ORDER BY idx ASC",
+                    params![src_id, new_meta.id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---- append-only event stream ----
 
     pub fn append_event(&self, id: &str, event: &WireEvent) -> Result<()> {

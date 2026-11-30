@@ -28,7 +28,8 @@ use crate::auth::{self, AuthConfig, AuthRuntime, AuthView, Principal};
 use crate::context_stats;
 use crate::events::EventBus;
 use crate::protocol::{
-    AnswerRequest, AppConfig, ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest, ModelView,
+    AnswerRequest, AppConfig, ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest,
+    ForkSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery,
     GrantBody, McpUpsertBody, PathBody, PathQuery, PromptRequest, PromptImage, RenameSessionRequest,
@@ -244,6 +245,7 @@ pub fn router(state: SharedState) -> Router {
             "/api/sessions/{id}",
             axum::routing::put(rename_session).delete(delete_session),
         )
+        .route("/api/sessions/{id}/fork", axum::routing::post(fork_session))
         .route("/api/sessions/{id}/events", get(sse_events))
         // Inline base64 images ride the JSON body; the 2 MiB default would
         // reject a single image, so raise the cap for this route only.
@@ -2090,6 +2092,115 @@ async fn create_session(
     session.bus.emit(
         "session_created",
         json!({ "title": meta.title, "workspace": meta.workspace }),
+    );
+    state
+        .sessions
+        .write()
+        .await
+        .insert(meta.id.clone(), session);
+    Ok(Json(json!(meta)))
+}
+
+/// Fork a session into an independent copy that keeps the selected history.
+///
+/// `at_seq` is the seq of an `agent_end` event — the END of a completed turn,
+/// never the question that started it. The child inherits every message the
+/// model saw up to and including that answer, so the next input in the child is
+/// a genuinely new question instead of a repeat. Omitting it selects the latest
+/// completed turn. `agent_end.message_count` is the single anchor that keeps
+/// the copied `events` prefix and `messages` prefix describing the same
+/// conversation — cutting one without the other would either replay a reply
+/// the model cannot see or feed it an orphan user turn.
+async fn fork_session(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<ForkSessionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let src = find_session(&state, &id, &user.0).await?;
+    let events = src.store.read_events(&id, 0)?;
+    let last_compaction = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "compaction")
+        .map(|e| e.seq)
+        .unwrap_or(0);
+
+    // Resolve the anchor to an `agent_end` (end of a completed turn). Both the
+    // default and the explicit path land on the same event kind, so an
+    // in-progress run — which has not emitted its `agent_end` yet — can never
+    // leak a half-written transcript into the child.
+    let end = match req.at_seq {
+        // No explicit anchor: the latest completed turn.
+        None => events.iter().rev().find(|e| e.kind == "agent_end"),
+        Some(at) => {
+            let event = events
+                .iter()
+                .find(|e| e.seq == at)
+                .ok_or_else(|| ApiError::bad(anyhow!("事件 {at} 不属于会话 {id}")))?;
+            if event.kind != "agent_end" {
+                return Err(ApiError::bad(anyhow!(
+                    "只能在一轮会话的结尾派生，请点击回答下方的「从此分支」"
+                )));
+            }
+            Some(event)
+        }
+    };
+    let (event_seq, message_count) = match end {
+        None => (None, None),
+        Some(end) => {
+            let count = end
+                .payload
+                .get("message_count")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| ApiError::bad(anyhow!("该轮次缺少上下文边界，无法派生")))?;
+            if end.seq < last_compaction {
+                return Err(ApiError::bad(anyhow!(
+                    "该轮次的历史已被上下文压缩合并，请从压缩之后的轮次派生"
+                )));
+            }
+            (Some(end.seq), Some(count as usize))
+        }
+    };
+
+    let title = req
+        .title
+        .map(|t| t.trim().chars().take(80).collect::<String>())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| format!("{} · 分支", src.meta.title).chars().take(80).collect());
+    let meta = SessionMeta {
+        id: format!("s-{}", Uuid::new_v4().simple()),
+        title,
+        created_at: now_ms(),
+        provider: src.meta.provider.clone(),
+        model: src.meta.model.clone(),
+        workspace_id: src.meta.workspace_id.clone(),
+        workspace: src.meta.workspace.clone(),
+    };
+
+    // Fork inside the source session's workspace: its transcript and file
+    // references only make sense there, and a regular user's sessions are
+    // already pinned to their own workspace.
+    let db = src.store.clone();
+    db.fork_session(&id, &meta, event_seq, message_count)?;
+    if state.auth.read().await.enabled {
+        state.global.claim_session(&meta.id, &user.0.username)?;
+    }
+
+    let session = Session::new(
+        db,
+        meta.clone(),
+        state.config.clone(),
+        state.auto_approve.clone(),
+    );
+    session.bus.emit(
+        "forked",
+        json!({
+            "from": id,
+            "title": src.meta.title,
+            "at_seq": req.at_seq,
+            "messages": message_count,
+        }),
     );
     state
         .sessions

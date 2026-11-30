@@ -15,6 +15,7 @@ const RUN_ICON = '<svg class="ico-run" viewBox="0 0 24 24" aria-hidden="true">' 
   '<path d="M17.3 6.7l-2.1 2.1" opacity=".7"/><path d="M8.8 15.2l-2.1 2.1" opacity=".45"/>' +
   '</g></svg>';
 const RENAME_ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
+const FORK_ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="12" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10M8 5h5a5 5 0 0 1 5 5"/></svg>';
 const DELETE_ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
 const FILE_ICON = '<svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>';
 const FOLDER_ICON = '<svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
@@ -125,6 +126,7 @@ function sessionItemHtml(s) {
       <span class="s-title">${esc(s.title)}</span>
       <span class="s-time">${fmtRelative(s.created_at)}</span>
       <span class="s-actions">
+        <button class="s-act" data-act="fork" title="从该会话派生分支">${FORK_ICON}</button>
         <button class="s-act" data-act="rename" title="重命名">${RENAME_ICON}</button>
         <button class="s-act delete" data-act="delete" title="删除会话">${DELETE_ICON}</button>
       </span>
@@ -172,7 +174,8 @@ function renderSessions() {
       btn.onclick = (e) => {
         e.stopPropagation();
         if (!meta) return;
-        if (btn.dataset.act === 'rename') startRename(el, meta);
+        if (btn.dataset.act === 'fork') forkSession(meta);
+        else if (btn.dataset.act === 'rename') startRename(el, meta);
         else deleteSession(meta);
       };
     });
@@ -253,6 +256,24 @@ async function createSession() {
   const meta = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ title: '新会话' }) });
   await loadSessions();
   return meta;
+}
+
+// Fork a session into an independent copy. `atSeq` is an agent_end event seq —
+// the END of a completed turn — so the child inherits through that answer and
+// the next input is a genuinely new question. Omitting it uses the latest
+// completed turn. On success, refresh the sidebar and open the child.
+async function forkSession(meta, atSeq) {
+  try {
+    const body = atSeq ? { at_seq: Number(atSeq) } : {};
+    const child = await api(`/api/sessions/${encodeURIComponent(meta.id)}/fork`, {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    await loadSessions();
+    await selectSession(child.id);
+    appendNote(`已从「${meta.title}」派生新会话：${child.title}`);
+  } catch (err) {
+    appendNote(`派生失败：${err.message}`, 'error');
+  }
 }
 
 async function selectSession(id) {

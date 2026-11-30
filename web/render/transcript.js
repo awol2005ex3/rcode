@@ -160,6 +160,15 @@ function applyEvent(event) {
     case 'session_created':
       appendNote(`会话已创建 · 工作区 ${p.workspace || ''}`);
       break;
+    case 'forked':
+      {
+        const from = p.from ? `「${esc(p.title || p.from)}」` : '另一会话';
+        const scope = p.messages == null
+          ? '完整历史'
+          : `截至第 ${Number(p.messages) || 0} 条消息`;
+        appendNote(`已从 ${from} 派生 · 继承${scope}，此后独立演进`);
+      }
+      break;
     case 'user_message':
       {
         endThinking();
@@ -319,6 +328,24 @@ function applyEvent(event) {
       // The run is over: close any trailing instantaneous step (a final diff /
       // context note) so nothing is left stuck at "进行中".
       traceClose();
+      // Fork anchor lives at the END of a completed turn, not on the question
+      // bubble: the child inherits this whole turn and the next input is a
+      // genuinely new question rather than a repeat of the one above it.
+      if (p.message_count != null) {
+        const tail = appendHtml(
+          `<span class="turn-rule"></span>` +
+          `<button class="turn-fork" title="从这一轮的结尾派生新会话">从此分支</button>` +
+          `<span class="turn-rule"></span>`,
+          'turn-tail');
+        const forkBtn = tail.querySelector('.turn-fork');
+        if (forkBtn) {
+          forkBtn.onclick = (e) => {
+            e.stopPropagation();
+            const meta = S.sessions.find((s) => s.id === S.currentId);
+            if (meta && typeof forkSession === 'function') forkSession(meta, event.seq);
+          };
+        }
+      }
       // A finished run may have added a model turn with real usage, so the
       // stats pane is now stale — refresh it when that tab is showing.
       if (S.tab === 'context') loadContextStats();

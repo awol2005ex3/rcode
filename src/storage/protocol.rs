@@ -522,6 +522,18 @@ pub struct RenameSessionRequest {
     pub title: String,
 }
 
+/// Request to fork a session into an independent copy. `at_seq` is the seq of
+/// an `agent_end` event — the END of a completed turn; the fork cuts after that
+/// event inclusively. When omitted the latest completed turn is used. Both
+/// cases truncate `messages` at that event's `message_count`, so the child's
+/// model context and replayed transcript stay in sync, and the next message in
+/// the child is a new question rather than a repeat of the inherited one.
+#[derive(Debug, Deserialize)]
+pub struct ForkSessionRequest {
+    pub at_seq: Option<u64>,
+    pub title: Option<String>,
+}
+
 /// One inline image attached to a prompt. `data` is raw base64 (no `data:` URL
 /// prefix) and `mime_type` is the browser-reported image type.
 #[derive(Debug, Clone, Serialize, Deserialize)]

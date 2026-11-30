@@ -11,7 +11,7 @@ const EVENT_KINDS = [
   'message_start', 'message_delta', 'thinking_delta', 'message_end',
   'tool_start', 'tool_update', 'tool_end',
   'approval_request', 'approval_resolved', 'diff', 'agent_end', 'error', 'cancelled',
-  'agents_loaded', 'replay_end', 'compaction',
+  'agents_loaded', 'replay_end', 'compaction', 'forked',
   'todo_update', 'question_request', 'question_resolved',
 ];
 
