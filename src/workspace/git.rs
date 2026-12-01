@@ -10,8 +10,9 @@
 //!     `discard` / `fetch` / `pull` / `checkout` / `create_branch`): everyday,
 //!     low-risk actions gated by the Web UI's own confirmation and by the
 //!     dsh-git NON_GOALS boundary — no force push, no history rewriting
-//!     (rebase / reset / cherry-pick), no bulk discard, no git config writes,
-//!     and credentials always come from the system store.
+//!     (rebase / reset / cherry-pick), no bulk discard, no arbitrary git config
+//!     writes (the only exception is the explicit `--local` user.name / user
+//!     .email dialog below), and credentials always come from the system store.
 
 use std::path::Path;
 use std::time::Duration;
@@ -106,6 +107,67 @@ fn finish_git(args: &[&str], output: std::process::Output) -> Result<String> {
         bail!("git {} 失败（退出码 {}）：{}", args.join(" "), output.status.code().unwrap_or(-1), detail);
     }
     Ok(stdout)
+}
+
+// ---------------------------------------------------------------------------
+// repo init & identity
+// ---------------------------------------------------------------------------
+
+/// `git init` for a workspace that is not yet a repository. Deliberate config
+///-adjacent feature: the Web git tab offers this explicitly on an empty pane.
+pub async fn init(cwd: &Path) -> Result<Value> {
+    if is_repo(cwd).await {
+        bail!("already-repo");
+    }
+    let out = git(cwd, &["init"]).await?;
+    Ok(json!({ "message": out.trim() }))
+}
+
+/// The git identity git would use for `commit` / `push` (any config scope),
+/// with empty values normalized to `null` so the UI can decide to ask.
+pub async fn get_identity(cwd: &Path) -> Value {
+    let name = git(cwd, &["config", "user.name"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let email = git(cwd, &["config", "user.email"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    json!({ "name": name, "email": email })
+}
+
+/// Write `user.name` / `user.email` into the repo-local config only
+/// (`--local`), never touching the global or system scope.
+pub async fn set_identity(cwd: &Path, name: &str, email: &str) -> Result<Value> {
+    let name = name.trim();
+    let email = email.trim();
+    if name.is_empty() || email.is_empty() {
+        bail!("用户名和邮箱都不能为空");
+    }
+    if name.contains('\n') || email.contains('\n') {
+        bail!("用户名和邮箱不能包含换行");
+    }
+    git(cwd, &["config", "--local", "user.name", name]).await?;
+    git(cwd, &["config", "--local", "user.email", email]).await?;
+    Ok(json!({ "message": "已写入仓库 git 用户信息（--local）" }))
+}
+
+/// True when the configured identity is missing or blank — push would fail
+/// (e.g. server-side hooks / credentials tied to the committer) or the client
+/// cannot answer git's username prompt.
+pub async fn identity_missing(cwd: &Path) -> bool {
+    let name_ok = git(cwd, &["config", "user.name"])
+        .await
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let email_ok = git(cwd, &["config", "user.email"])
+        .await
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    !name_ok || !email_ok
 }
 
 /// True when `cwd` (or an ancestor) is inside a git work tree.
@@ -513,6 +575,22 @@ pub async fn push(cwd: &Path, remotes: &[String]) -> Result<Value> {
     if head.is_err() {
         bail!("detached-head");
     }
+    // Identity check up front: without user.name / user.email many servers
+    // (and credential helpers) reject the push with a username prompt we can
+    // never answer headlessly. Bail with the `no-identity` code so the Web UI
+    // pops its identity dialog instead of showing raw git stderr.
+    if identity_missing(cwd).await {
+        bail!("no-identity");
+    }
+    // No remote configured at all: bail with the `no-remote` code so the Web
+    // UI pops its add-remote dialog instead of a confusing git stderr.
+    let any_remote = git(cwd, &["remote"])
+        .await
+        .map(|out| out.lines().any(|l| !l.trim().is_empty()))
+        .unwrap_or(false);
+    if !any_remote {
+        bail!("no-remote");
+    }
     let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
     let branch = branch.trim().to_string();
 
@@ -582,6 +660,61 @@ pub async fn push(cwd: &Path, remotes: &[String]) -> Result<Value> {
         git_with_timeout(cwd, &["push", "--set-upstream", &remote, &branch], GIT_NET_TIMEOUT).await?
     };
     Ok(json!({ "message": out.trim() }))
+}
+
+/// Remote management: list / add / remove. Names are validated so they can
+/// never be reinterpreted as git options (no whitespace, no leading `-`).
+fn valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(char::is_whitespace)
+        && !name.starts_with('-')
+        && name != "."
+        && !name.contains("..")
+        && !name.ends_with(".lock")
+}
+
+/// All push remotes with their URLs (`git remote -v`, push lines deduped).
+pub async fn remotes(cwd: &Path) -> Result<Value> {
+    let out = git(cwd, &["remote", "-v"]).await?;
+    let mut seen = std::collections::HashSet::new();
+    let list: Vec<Value> = out
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            // Format: "<name>\t<url> (fetch)" / "(push)".
+            let (name, rest) = line.split_once('\t')?;
+            if !rest.ends_with("(push)") || !seen.insert(name.to_string()) {
+                return None;
+            }
+            let url = rest.trim_end_matches("(push)").trim();
+            Some(json!({ "name": name, "url": url }))
+        })
+        .collect();
+    Ok(json!({ "remotes": list }))
+}
+
+/// `git remote add <name> <url>`.
+pub async fn add_remote(cwd: &Path, name: &str, url: &str) -> Result<Value> {
+    let name = name.trim();
+    let url = url.trim();
+    if !valid_remote_name(name) {
+        bail!("无效的 remote 名称（不能为空、含空白或以 - 开头）");
+    }
+    if url.is_empty() {
+        bail!("remote URL 不能为空");
+    }
+    let out = git(cwd, &["remote", "add", name, url]).await?;
+    Ok(json!({ "message": if out.trim().is_empty() { format!("已添加 remote {name}") } else { out.trim().to_string() } }))
+}
+
+/// `git remote remove <name>`.
+pub async fn remove_remote(cwd: &Path, name: &str) -> Result<Value> {
+    let name = name.trim();
+    if !valid_remote_name(name) {
+        bail!("无效的 remote 名称");
+    }
+    git(cwd, &["remote", "remove", name]).await?;
+    Ok(json!({ "message": format!("已删除 remote {name}") }))
 }
 
 /// `git stash push` — set tracked changes aside. Untracked files are excluded

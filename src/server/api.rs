@@ -286,6 +286,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/git/checkout", axum::routing::post(git_checkout))
         .route("/api/git/create-branch", axum::routing::post(git_create_branch))
         .route("/api/git/discard", axum::routing::post(git_discard))
+        .route("/api/git/init", axum::routing::post(git_init))
+        .route("/api/git/identity", get(git_get_identity).post(git_set_identity))
+        .route("/api/git/remotes", get(git_remotes).post(git_add_remote))
+        .route("/api/git/remote-remove", axum::routing::post(git_remove_remote))
         .route("/api/git/generate-message", axum::routing::post(git_generate_message))
         // auth: public session probe + login endpoints, CAS flow, logout
         .route("/api/auth/session", get(auth_session))
@@ -2711,6 +2715,63 @@ pub struct GitBranchBody {
 #[derive(Debug, Deserialize)]
 pub struct GitTargetBody {
     pub target: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitIdentityBody {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitRemoteBody {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitRemoteNameBody {
+    pub name: String,
+}
+
+async fn git_remotes(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
+    Ok(Json(crate::git::remotes(&workspace).await?))
+}
+
+async fn git_add_remote(
+    State(state): State<SharedState>, user: CurrentUser,
+    Json(body): Json<GitRemoteBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
+    Ok(Json(crate::git::add_remote(&workspace, &body.name, &body.url).await?))
+}
+
+async fn git_remove_remote(
+    State(state): State<SharedState>, user: CurrentUser,
+    Json(body): Json<GitRemoteNameBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
+    Ok(Json(crate::git::remove_remote(&workspace, &body.name).await?))
+}
+
+/// `git init` for a workspace that is not yet a repository.
+async fn git_init(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
+    Ok(Json(crate::git::init(&workspace).await?))
+}
+
+async fn git_get_identity(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
+    Ok(Json(crate::git::get_identity(&workspace).await))
+}
+
+async fn git_set_identity(
+    State(state): State<SharedState>, user: CurrentUser,
+    Json(body): Json<GitIdentityBody>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
+    Ok(Json(crate::git::set_identity(&workspace, &body.name, &body.email).await?))
 }
 
 async fn git_status(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {

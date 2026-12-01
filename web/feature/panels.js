@@ -1465,6 +1465,26 @@ async function loadGit() {
     if (badge) badge.textContent = status.dirty || 0;
     renderGit();
   } catch (err) {
+    // Not a repository yet: offer a one-click `git init` instead of a dead end.
+    if (err.message.includes('不是 git 仓库')) {
+      pane.innerHTML = `<div class="pane-empty">当前工作区还不是 git 仓库<br>
+        <button class="git-btn primary" id="git-init" title="在工作区根目录执行 git init">git init</button></div>`;
+      const badge = $('#badge-git');
+      if (badge) badge.textContent = '';
+      const initBtn = pane.querySelector('#git-init');
+      if (initBtn) initBtn.onclick = async () => {
+        gitBusy(initBtn, true);
+        try {
+          await api('/api/git/init', { method: 'POST', body: JSON.stringify({}) });
+          appendNote('git init 完成');
+        } catch (e) {
+          appendNote(`git init 失败：${e.message}`, 'error');
+        } finally {
+          await loadGit();
+        }
+      };
+      return;
+    }
     pane.innerHTML = `<div class="pane-empty">Git 不可用<br>${esc(err.message)}</div>`;
     const badge = $('#badge-git');
     if (badge) badge.textContent = '';
@@ -1542,6 +1562,7 @@ function renderGit() {
         <button class="git-btn" id="git-fetch">fetch</button>
         <button class="git-btn" id="git-pull" ${st.upstream ? '' : 'disabled'}>pull</button>
         <button class="git-btn" id="git-push">push</button>
+        <button class="git-btn" id="git-remotes" title="管理 remote（查看 / 添加 / 删除）">remote</button>
         <button class="git-btn" id="git-switch">切分支</button>
       </div>
       <textarea id="git-message" class="git-message" rows="3"
@@ -1620,11 +1641,240 @@ async function gitAct(label, path, body, { confirmText, btn } = {}) {
     await api(path, { method: 'POST', body: JSON.stringify(body || {}) });
     appendNote(`${label}完成`);
   } catch (err) {
-    appendNote(`${label}失败：${err.message}`, 'error');
+    // Missing git identity (push precheck `no-identity`, commit precheck
+    // `missing-author`): ask the user once, then transparently retry.
+    if (err.message === 'no-identity' || err.message === 'missing-author') {
+      const saved = await openGitIdentityModal();
+      if (saved) return gitAct(label, path, body, { btn });
+      appendNote(`${label}已取消：未填写 git 用户信息`, 'error');
+    } else if (err.message === 'no-remote') {
+      // Push with nothing to push to: let the user add a remote, then retry.
+      const added = await openAddRemoteDialog();
+      if (added) return gitAct(label, path, body, { btn });
+      appendNote(`${label}已取消：未添加 remote`, 'error');
+    } else {
+      appendNote(`${label}失败：${err.message}`, 'error');
+    }
   } finally {
     gitBusy(btn, false);
     await loadGit();
   }
+}
+
+// Identity dialog: prefill from any existing config; writing is repo-local
+// (`git config --local`), never global/system. Resolves true when saved.
+function openGitIdentityModal() {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal';
+    overlay.innerHTML = `
+      <div class="modal-card" style="width:min(420px,92vw);">
+        <div class="modal-head">
+          <div>
+            <h2>填写 git 用户信息</h2>
+            <p>当前仓库没有配置 user.name / user.email，提交与推送需要它。仅写入本仓库（--local）。</p>
+          </div>
+          <button class="icon-btn" title="关闭">✕</button>
+        </div>
+        <div class="modal-body">
+          <label class="git-remote-row" title="user.name">
+            <span class="git-remote-name">用户名</span>
+            <input type="text" id="git-identity-name" class="git-select" placeholder="例如 your-name" style="flex:1;" />
+          </label>
+          <label class="git-remote-row" title="user.email">
+            <span class="git-remote-name">邮箱</span>
+            <input type="text" id="git-identity-email" class="git-select" placeholder="例如 you@example.com" style="flex:1;" />
+          </label>
+          <div class="git-remote-hint">两项都会保存到当前仓库的本地 git 配置。</div>
+        </div>
+        <div class="modal-foot">
+          <div style="display:flex;gap:8px;">
+            <button class="git-btn" id="git-identity-cancel">取消</button>
+            <button class="git-btn primary" id="git-identity-save">保存并继续</button>
+          </div>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const nameEl = overlay.querySelector('#git-identity-name');
+    const emailEl = overlay.querySelector('#git-identity-email');
+    const saveBtn = overlay.querySelector('#git-identity-save');
+    const close = (ok) => { overlay.remove(); resolve(ok); };
+    overlay.querySelector('.icon-btn').onclick = () => close(false);
+    overlay.querySelector('#git-identity-cancel').onclick = () => close(false);
+    overlay.onclick = (e) => { if (e.target === overlay) close(false); };
+    api('/api/git/identity').then((id) => {
+      if (id.name) nameEl.value = id.name;
+      if (id.email) emailEl.value = id.email;
+    }).catch(() => {});
+    saveBtn.onclick = async () => {
+      const name = nameEl.value.trim();
+      const email = emailEl.value.trim();
+      if (!name || !email) { appendNote('用户名和邮箱都不能为空', 'error'); return; }
+      saveBtn.disabled = true;
+      saveBtn.textContent = '保存中…';
+      try {
+        await api('/api/git/identity', { method: 'POST', body: JSON.stringify({ name, email }) });
+        appendNote('git 用户信息已保存（--local）');
+        close(true);
+      } catch (err) {
+        appendNote(`保存失败：${err.message}`, 'error');
+        saveBtn.disabled = false;
+        saveBtn.textContent = '保存并继续';
+      }
+    };
+  });
+}
+
+// Add-remote dialog: name + URL. Resolves {name, url} on success, null on
+// cancel. Used both standalone (push without any remote) and inside the
+// remote manager.
+function openAddRemoteDialog() {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal';
+    overlay.innerHTML = `
+      <div class="modal-card" style="width:min(460px,92vw);">
+        <div class="modal-head">
+          <div>
+            <h2>添加 remote</h2>
+            <p>例如 name 填 origin，URL 填 https://github.com/user/repo.git</p>
+          </div>
+          <button class="icon-btn" title="关闭">✕</button>
+        </div>
+        <div class="modal-body">
+          <label class="git-remote-row" title="remote 名称">
+            <span class="git-remote-name">名称</span>
+            <input type="text" id="git-remote-new-name" class="git-select" placeholder="origin" style="flex:1;" />
+          </label>
+          <label class="git-remote-row" title="remote URL">
+            <span class="git-remote-name">URL</span>
+            <input type="text" id="git-remote-new-url" class="git-select" placeholder="https://… 或 git@…" style="flex:1;" />
+          </label>
+        </div>
+        <div class="modal-foot">
+          <div style="display:flex;gap:8px;">
+            <button class="git-btn" id="git-remote-new-cancel">取消</button>
+            <button class="git-btn primary" id="git-remote-new-save">添加</button>
+          </div>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const nameEl = overlay.querySelector('#git-remote-new-name');
+    const urlEl = overlay.querySelector('#git-remote-new-url');
+    const saveBtn = overlay.querySelector('#git-remote-new-save');
+    const close = (val) => { overlay.remove(); resolve(val); };
+    overlay.querySelector('.icon-btn').onclick = () => close(null);
+    overlay.querySelector('#git-remote-new-cancel').onclick = () => close(null);
+    overlay.onclick = (e) => { if (e.target === overlay) close(null); };
+    saveBtn.onclick = async () => {
+      const name = nameEl.value.trim();
+      const url = urlEl.value.trim();
+      if (!name || !url) { appendNote('remote 名称和 URL 都不能为空', 'error'); return; }
+      saveBtn.disabled = true;
+      saveBtn.textContent = '添加中…';
+      try {
+        await api('/api/git/remotes', { method: 'POST', body: JSON.stringify({ name, url }) });
+        appendNote(`已添加 remote ${name}`);
+        close({ name, url });
+      } catch (err) {
+        appendNote(`添加 remote 失败：${err.message}`, 'error');
+        saveBtn.disabled = false;
+        saveBtn.textContent = '添加';
+      }
+    };
+  });
+}
+
+// Remote manager: list all remotes with per-row delete, plus an add form.
+// Refreshes in place; the surrounding git panel reloads after close.
+async function openRemoteManager() {
+  const overlay = document.createElement('div');
+  overlay.className = 'modal';
+  overlay.innerHTML = `
+    <div class="modal-card" style="width:min(520px,92vw);">
+      <div class="modal-head">
+        <div>
+          <h2>管理 remote</h2>
+          <p>查看、添加或删除本仓库的远程仓库配置</p>
+        </div>
+        <button class="icon-btn" title="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="git-remote-list" id="git-remote-mgr-list"></div>
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          <input type="text" id="git-remote-mgr-name" class="git-select" placeholder="名称（如 origin）" style="flex:1;" />
+          <input type="text" id="git-remote-mgr-url" class="git-select" placeholder="URL（https://… 或 git@…）" style="flex:2;" />
+          <button class="git-btn primary" id="git-remote-mgr-add">添加</button>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="git-btn" id="git-remote-mgr-close">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => { overlay.remove(); loadGit(); };
+  overlay.querySelector('.icon-btn').onclick = close;
+  overlay.querySelector('#git-remote-mgr-close').onclick = close;
+  const listEl = overlay.querySelector('#git-remote-mgr-list');
+  const nameEl = overlay.querySelector('#git-remote-mgr-name');
+  const urlEl = overlay.querySelector('#git-remote-mgr-url');
+  const addBtn = overlay.querySelector('#git-remote-mgr-add');
+
+  const refresh = async () => {
+    let remotes = [];
+    try {
+      remotes = (await api('/api/git/remotes')).remotes || [];
+    } catch (err) {
+      listEl.innerHTML = `<div class="pane-empty">读取 remote 失败：${esc(err.message)}</div>`;
+      return;
+    }
+    if (!remotes.length) {
+      listEl.innerHTML = '<div class="pane-empty">还没有 remote，在下方添加一个</div>';
+      return;
+    }
+    listEl.innerHTML = remotes.map((r) => `
+      <div class="git-remote-row">
+        <span class="git-remote-name">${esc(r.name)}</span>
+        <span class="git-remote-url" title="${esc(r.url)}" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.8;">${esc(r.url)}</span>
+        <button class="git-btn git-remote-del" data-name="${esc(r.name)}" title="删除此 remote">删除</button>
+      </div>`).join('');
+    listEl.querySelectorAll('.git-remote-del').forEach((btn) => {
+      btn.onclick = async () => {
+        const name = btn.dataset.name;
+        if (!window.confirm(`删除 remote「${name}」？此操作只移除本地配置，不影响远端仓库。`)) return;
+        btn.disabled = true;
+        try {
+          await api('/api/git/remote-remove', { method: 'POST', body: JSON.stringify({ name }) });
+          appendNote(`已删除 remote ${name}`);
+        } catch (err) {
+          appendNote(`删除 remote 失败：${err.message}`, 'error');
+        }
+        await refresh();
+      };
+    });
+  };
+
+  addBtn.onclick = async () => {
+    const name = nameEl.value.trim();
+    const url = urlEl.value.trim();
+    if (!name || !url) { appendNote('remote 名称和 URL 都不能为空', 'error'); return; }
+    addBtn.disabled = true;
+    addBtn.textContent = '添加中…';
+    try {
+      await api('/api/git/remotes', { method: 'POST', body: JSON.stringify({ name, url }) });
+      appendNote(`已添加 remote ${name}`);
+      nameEl.value = '';
+      urlEl.value = '';
+    } catch (err) {
+      appendNote(`添加 remote 失败：${err.message}`, 'error');
+    } finally {
+      addBtn.disabled = false;
+      addBtn.textContent = '添加';
+      await refresh();
+    }
+  };
+
+  await refresh();
 }
 
 function bindGitActions(pane) {
@@ -1676,6 +1926,8 @@ function bindGitActions(pane) {
   };
 
   $id('git-fetch').onclick = (e) => gitAct('fetch', '/api/git/fetch', {}, { btn: e.target });
+  const remotesBtn = $id('git-remotes');
+  if (remotesBtn) remotesBtn.onclick = () => openRemoteManager();
   $id('git-pull').onclick = (e) => gitAct('pull', '/api/git/pull', {}, {
     confirmText: 'pull 使用 --ff-only，不会产生合并提交。继续？',
     btn: e.target,
@@ -1819,9 +2071,21 @@ function openRemotePushPicker() {
       }
       close();
     } catch (err) {
-      appendNote(`推送失败：${err.message}`, 'error');
-      goBtn.disabled = false;
-      goBtn.textContent = '推送';
+      if (err.message === 'no-identity') {
+        const saved = await openGitIdentityModal();
+        if (saved) {
+          goBtn.disabled = false;
+          goBtn.textContent = '推送';
+          goBtn.onclick(); // auto-retry with the same remotes
+          return;
+        }
+        appendNote('推送已取消：未填写 git 用户信息', 'error');
+        close();
+      } else {
+        appendNote(`推送失败：${err.message}`, 'error');
+        goBtn.disabled = false;
+        goBtn.textContent = '推送';
+      }
     } finally {
       await loadGit();
     }
