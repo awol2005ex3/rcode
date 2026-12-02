@@ -1398,6 +1398,9 @@ async fn put_settings(
             clamp_compaction_ratio(ratio, DEFAULT_COMPACTION_RETAIN_RATIO).to_string(),
         );
     }
+    if let Some(value) = patch.memory_enabled {
+        kv.insert("memory_enabled".to_string(), value.to_string());
+    }
     if let Some(title) = patch.site_title {
         kv.insert("site_title".to_string(), title.trim().to_string());
     }
@@ -1455,6 +1458,7 @@ async fn put_settings(
                         meta.id.clone(),
                         Session::new(
                             db.clone(),
+                            state.global.clone(),
                             meta,
                             state.config.clone(),
                             state.auto_approve.clone(),
@@ -2089,6 +2093,7 @@ async fn create_session(
     }
     let session = Session::new(
         db,
+        state.global.clone(),
         meta.clone(),
         state.config.clone(),
         state.auto_approve.clone(),
@@ -2193,6 +2198,7 @@ async fn fork_session(
 
     let session = Session::new(
         db,
+        state.global.clone(),
         meta.clone(),
         state.config.clone(),
         state.auto_approve.clone(),

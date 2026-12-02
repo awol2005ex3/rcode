@@ -49,6 +49,39 @@ pub struct SessionMeta {
     pub workspace: String,
 }
 
+/// A reusable experience / pitfall remembered from a past task. Stored in the
+/// per-workspace `memory` table (scope="workspace") or the global config DB
+/// (scope="global"); matched by keyword on later prompts and injected into the
+/// agent's system prompt so it can avoid repeating a known pitfall.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub id: String,
+    /// "global" (all workspaces) or "workspace" (this workspace only).
+    pub scope: String,
+    /// "experience" (a reusable trick) or "pitfall" (a trap to avoid).
+    pub kind: String,
+    pub title: String,
+    /// The actual reusable knowledge, usually 1-3 sentences of markdown.
+    pub content: String,
+    /// Comma-separated trigger keywords.
+    pub keywords: String,
+    /// Source session id, for traceability.
+    pub session_id: String,
+    pub created_at: i64,
+    /// Absolute unix-ms expiry; `None` means "never expires".
+    pub expires_at: Option<i64>,
+    /// How many times this memory was matched and injected.
+    pub hits: i64,
+}
+
+pub const MEMORY_SCOPE_GLOBAL: &str = "global";
+pub const MEMORY_SCOPE_WORKSPACE: &str = "workspace";
+pub const MEMORY_KIND_EXPERIENCE: &str = "experience";
+pub const MEMORY_KIND_PITFALL: &str = "pitfall";
+
+/// Default lifetime for a memory that carries an explicit expiry: 90 days.
+pub const DEFAULT_MEMORY_TTL_DAYS: i64 = 90;
+
 /// Effective runtime config, resolved from the global SQLite DB: the currently
 /// selected row of `models` + `workspaces` + the misc `config` KV table.
 /// It is an in-memory projection, never persisted as a whole.
@@ -91,6 +124,9 @@ pub struct AppConfig {
     /// HTTPS proxy for OpenAI-compatible endpoints, e.g. `https://proxy:8443`.
     /// Empty means fall back to `proxy_url` (or environment default).
     pub https_proxy: String,
+    /// Master switch for the memory system: when false the agent's memory tools
+    /// are disabled and no memories are injected into the system prompt.
+    pub memory_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -114,6 +150,7 @@ impl Default for AppConfig {
             compaction_retain_ratio: DEFAULT_COMPACTION_RETAIN_RATIO,
             supports_vision: false,
             https_proxy: String::new(),
+            memory_enabled: true,
         }
     }
 }
@@ -225,6 +262,7 @@ pub const BASELINE_SYSTEM_PROMPT: &str = r##"# Environment & tools
 - Writes, edits, and command execution require user approval. If a call is rejected, accept the rejection, explain the impact, and adapt the plan instead of retrying blindly.
 - For multi-step work, use `todo_write` to keep a visible checklist (complete list each call, mark one item in_progress as you work, then completed). It helps the user follow progress on tasks with 3 or more steps.
 - When a decision is truly the user's to make — picking between approaches, resolving an ambiguous requirement, or confirming a risky step — call `ask_user_question` and WAIT for the returned answers before proceeding. Do not fabricate the user's preference; let them answer. For simple choices you can decide yourself, just proceed.
+- The `memory` tool lets you persist reusable knowledge across tasks: when you discover a trap to avoid or a trick that worked, call `memory_save` (scope: workspace for this project, global for all; kind: pitfall or experience; set expires_in_days if it will become stale). Past memories matching the current task are injected ahead of your prompt as a reminder, so `memory_search` helps you recall them.
 - Check the exit status of every command result; investigate failures before moving on.
 
 # Honesty & safety
@@ -510,6 +548,8 @@ pub struct ConfigPatch {
     pub site_title: Option<String>,
     #[serde(default)]
     pub site_icon: Option<String>,
+    #[serde(default)]
+    pub memory_enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -843,6 +883,8 @@ pub struct SettingsView {
     /// Brand favicon: an uploaded image as a data URL, or a short glyph if none
     /// is uploaded ("r" by default).
     pub site_icon: String,
+    /// Master switch for the memory system (default on).
+    pub memory_enabled: bool,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -882,4 +924,6 @@ pub struct SettingsPatch {
     pub site_title: Option<String>,
     #[serde(default)]
     pub site_icon: Option<String>,
+    #[serde(default)]
+    pub memory_enabled: Option<bool>,
 }

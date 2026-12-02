@@ -7,6 +7,7 @@ pub mod edit_tool;
 pub mod faux;
 pub mod interaction;
 pub mod mcp;
+pub mod memory;
 pub mod session;
 pub mod skills;
 pub mod tools;

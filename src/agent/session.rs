@@ -29,7 +29,7 @@ use crate::events::{
 };
 use crate::faux::demo_steps;
 use crate::protocol::{AppConfig, BASELINE_SYSTEM_PROMPT, PromptImage, SessionMeta, now_ms};
-use crate::store::WorkspaceDb;
+use crate::store::{GlobalDb, WorkspaceDb};
 use crate::tools::{ToolRuntime, build_tools, shell_kind};
 
 pub type SharedConfig = Arc<AsyncRwLock<AppConfig>>;
@@ -65,6 +65,9 @@ pub struct Session {
     pub timings: Arc<ToolTimings>,
     /// Per-workspace SQLite handle; also tells the API where to delete/rename.
     pub store: Arc<WorkspaceDb>,
+    /// User-global config DB (memories + settings). Needed so the memory tools
+    /// can read/write the "global" scope shared across all workspaces.
+    pub global: Arc<GlobalDb>,
     /// This session's own workspace root (not the globally active one).
     pub workspace_path: PathBuf,
     agent: AsyncMutex<Option<Arc<Agent>>>,
@@ -104,6 +107,7 @@ pub struct Session {
 impl Session {
     pub fn new(
         store: Arc<WorkspaceDb>,
+        global: Arc<GlobalDb>,
         meta: SessionMeta,
         config: SharedConfig,
         auto_approve: SharedFlag,
@@ -118,6 +122,7 @@ impl Session {
             questions: Arc::new(QuestionBroker::default()),
             timings: Arc::new(ToolTimings::default()),
             store,
+            global,
             workspace_path,
             agent: AsyncMutex::new(None),
             run_handle: std::sync::Mutex::new(None),
@@ -291,6 +296,37 @@ impl Session {
         self.config.read().await.clone()
     }
 
+    /// Recall unexpired memories whose keywords match the current prompt, from
+    /// both the global store (all workspaces) and this workspace's store.
+    /// Returns `None` when nothing matches, else a short "past experience"
+    /// reminder to inject ahead of the user message.
+    fn recall_memory_hint(&self, text: &str) -> Option<String> {
+        let mut found = Vec::new();
+        if let Ok(rows) = self.global.search_global_memory(text, 8) {
+            found.extend(rows);
+        }
+        if let Ok(rows) = self.store.search_workspace_memory(text, 8) {
+            found.extend(rows);
+        }
+        if found.is_empty() {
+            return None;
+        }
+        found.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        found.truncate(5);
+        let mut hint = String::from(
+            "以下是与本次任务相关的历史记忆（可复用的经验/坑），请参考并避免重蹈覆辙：",
+        );
+        for m in &found {
+            hint.push_str(&format!(
+                "\n- [{}] {}：{}",
+                if m.kind == "experience" { "经验" } else { "坑" },
+                m.title,
+                m.content
+            ));
+        }
+        Some(hint)
+    }
+
     async fn do_run(self: &Arc<Self>, text: String, images: Vec<PromptImage>) -> Result<()> {
         let cfg = self.effective_cfg().await;
         self.first_event_deadline_ms.store(0, Ordering::SeqCst);
@@ -404,8 +440,22 @@ impl Session {
 
         let runner = agent.clone();
         let prompt_message = build_user_message(text.clone(), &images);
+        // Memory recall: when enabled, look up unexpired memories whose keywords
+        // match this prompt and inject them as a leading context reminder. This
+        // runs per-prompt (not baked into the cached system prompt) so a new
+        // question can trigger a different memory on the same session.
+        let mut msgs = Vec::new();
+        if cfg.memory_enabled {
+            if let Some(hint) = self.recall_memory_hint(&text) {
+                msgs.push(AgentMessage::User(UserMessage::new(
+                    UserContent::Text(hint),
+                    now_ms(),
+                )));
+            }
+        }
+        msgs.push(prompt_message);
         let mut handle = Box::pin(tokio::spawn(async move {
-            runner.prompt_message(prompt_message).await
+            runner.prompt_messages(msgs).await
         }));
         let mut prompt_finished = false;
 
@@ -573,6 +623,18 @@ impl Session {
             self.bus.clone(),
             self.questions.clone(),
         )));
+        // Memory tools: let the agent persist/recall reusable experiences and
+        // pitfalls. Always present (the master switch is checked at recall time
+        // in `do_run`); they are data-only, so no approval gate is needed.
+        if cfg.memory_enabled {
+            tools.push(Arc::new(crate::agent::memory::MemoryTool::new(
+                crate::agent::memory::MemoryTools {
+                    global: self.global.clone(),
+                    workspace: self.store.clone(),
+                    session_id: self.meta.id.clone(),
+                },
+            )));
+        }
         tools.extend(caps.extra_tools);
         self.bus.emit("agents_loaded", caps.event);
         let messages = self

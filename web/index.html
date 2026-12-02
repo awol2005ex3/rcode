@@ -439,13 +439,17 @@
               </label>
             </div>
             <label class="switch-row">
+              <input id="cfg-memory" type="checkbox" />
+              <span><strong>记忆</strong><em>Agent 可主动把可复用的经验/坑存入 memory 表，后续任务按关键词自动触发未过期记忆（过期的忽略）；关闭后不再保存/触发</em></span>
+            </label>
+            <label class="switch-row">
               <input id="cfg-auto" type="checkbox" />
               <span><strong>自动批准工具调用</strong><em>关闭时，写文件与执行命令会先弹出确认卡片</em></span>
             </label>
           </div>
           <div class="about">
             <strong>存储位置</strong>
-            <p>全局配置：<code>&lt;用户目录&gt;/.rcode/config.sqlite</code>（<code>models</code> / <code>workspaces</code> / <code>config</code> 表）；会话与事件流：<code>&lt;工作区&gt;/.rcode/workspace.sqlite</code>（<code>session</code> / <code>events</code> / <code>messages</code> 表）。</p>
+            <p>全局配置：<code>&lt;用户目录&gt;/.rcode/config.sqlite</code>（<code>models</code> / <code>workspaces</code> / <code>config</code> / <code>memory</code> 表）；会话与事件流：<code>&lt;工作区&gt;/.rcode/workspace.sqlite</code>（<code>session</code> / <code>events</code> / <code>messages</code> / <code>memory</code> 表）。</p>
             <p>环境变量：<code>RCODE_ADDR</code>、<code>RCODE_WORKSPACE</code>、<code>RCODE_SHELL</code>；<code>OPENAI_*</code> 只在首次创建配置库时作为初始数据。</p>
             <p>技能与 MCP：读取工作区与用户目录下的 <code>.agents/skills</code>、<code>.agents/mcp.json</code>，工作区同名项覆盖用户级。改动后在右侧「能力」面板点「重新加载」，下一次提问生效；技能与 MCP 配置均不入库。</p>
             <p>前端插件：读取 <code>&lt;用户目录&gt;/.rcode/plugins/&lt;名称&gt;/plugin.yaml</code>（也可启动时用 <code>--plugins-dir &lt;目录&gt;</code> 追加插件根目录）。每个插件是一组 JS/CSS，通过 <code>tools:</code> 指定要重新渲染输出的工具；改动需重启服务生效。示例见仓库 <code>examples/plugins/plugin-test1</code>。</p>

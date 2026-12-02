@@ -147,6 +147,7 @@ pub fn build_app_state() -> Result<Arc<AppState>> {
                 meta.id.clone(),
                 Session::new(
                     db.clone(),
+                    global.clone(),
                     meta,
                     shared_config.clone(),
                     auto_approve.clone(),

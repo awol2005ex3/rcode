@@ -30,9 +30,10 @@ use crate::protocol::{
     AppConfig, CapabilityVersion, DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_TOKENS, DEFAULT_RETRY_INTERVAL_SECS,
     DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_ROLE_ID, DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
-    DEFAULT_SYSTEM_PROMPT, LEGACY_SYSTEM_PROMPT, ModelConfig, ModelView, RoleConfig, SessionMeta,
-    WorkspaceConfig, WireEvent, builtin_roles, clamp_compaction_ratio, clamp_max_tokens,
-    clamp_retry_attempts, clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
+    DEFAULT_SYSTEM_PROMPT, LEGACY_SYSTEM_PROMPT, MEMORY_SCOPE_GLOBAL, MEMORY_SCOPE_WORKSPACE,
+    MemoryRecord, ModelConfig, ModelView, RoleConfig, SessionMeta, WorkspaceConfig, WireEvent,
+    builtin_roles, clamp_compaction_ratio, clamp_max_tokens, clamp_retry_attempts,
+    clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
 };
 
 /// Read a timeout from the `config` KV table, falling back on a missing or
@@ -81,6 +82,15 @@ fn compaction_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
     }
 }
 
+/// Read the master memory switch from the global `config` KV table. Absent key
+/// defaults to enabled so existing installs upgrade silently.
+fn memory_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
+    match kv.get("memory_enabled") {
+        None => true,
+        Some(v) => v == "true" || v == "1",
+    }
+}
+
 pub fn user_config_dir() -> Result<PathBuf> {
     // RCODE_HOME (set by the Tauri desktop/mobile entry) takes precedence so
     // Android uses its app-private data dir instead of the non-existent $HOME.
@@ -97,6 +107,103 @@ fn lock<'a>(conn: &'a Arc<Mutex<Connection>>) -> MutexGuard<'a, Connection> {
 
 fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
+}
+
+/// Insert a memory row. `scope` is enforced by the caller (GlobalDb always
+/// writes "global", WorkspaceDb always "workspace"); the id is generated here
+/// if the record does not carry one yet.
+fn memory_save_conn(conn: &Connection, rec: &MemoryRecord) -> Result<()> {
+    let id = if rec.id.trim().is_empty() {
+        new_id("mem")
+    } else {
+        rec.id.clone()
+    };
+    conn.execute(
+        "INSERT INTO memory (id,scope,kind,title,content,keywords,session_id,created_at,expires_at,hits)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(id) DO UPDATE SET
+           scope=excluded.scope, kind=excluded.kind, title=excluded.title,
+           content=excluded.content, keywords=excluded.keywords,
+           session_id=excluded.session_id, expires_at=excluded.expires_at",
+        params![
+            id,
+            rec.scope,
+            rec.kind,
+            rec.title,
+            rec.content,
+            rec.keywords,
+            rec.session_id,
+            rec.created_at,
+            rec.expires_at,
+            rec.hits,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Map a `memory` row into a `MemoryRecord`.
+fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
+    Ok(MemoryRecord {
+        id: r.get(0)?,
+        scope: r.get(1)?,
+        kind: r.get(2)?,
+        title: r.get(3)?,
+        content: r.get(4)?,
+        keywords: r.get(5)?,
+        session_id: r.get(6)?,
+        created_at: r.get(7)?,
+        expires_at: r.get(8)?,
+        hits: r.get(9)?,
+    })
+}
+
+const MEMORY_COLUMNS: &str = "id,scope,kind,title,content,keywords,session_id,created_at,expires_at,hits";
+
+/// Search unexpired memories whose keywords overlap the query text, most
+/// recently created first. `limit` caps the result size; expired rows are
+/// always excluded regardless of `include_expired`.
+fn memory_search_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MemoryRecord>> {
+    let now = now_ms();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MEMORY_COLUMNS} FROM memory
+         WHERE (expires_at IS NULL OR expires_at > ?1)
+         ORDER BY created_at DESC
+         LIMIT ?2"
+    ))?;
+    let rows = stmt.query_map(params![now, limit as i64], |r| row_to_memory(r))?;
+    let mut out: Vec<MemoryRecord> = Vec::new();
+    for row in rows {
+        let rec = row?;
+        // Keyword match: any comma-separated keyword appearing in the query text.
+        if keyword_matches(&rec.keywords, query) {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether any of the comma-separated `keywords` appears in `query` (case-
+/// insensitive, trimmed). An empty keyword list never matches.
+fn keyword_matches(keywords: &str, query: &str) -> bool {
+    if keywords.trim().is_empty() || query.trim().is_empty() {
+        return false;
+    }
+    let q = query.to_lowercase();
+    keywords
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .any(|k| q.contains(&k.to_lowercase()))
+}
+
+/// Delete a memory by id; returns whether a row was actually removed.
+fn memory_delete_conn(conn: &Connection, id: &str) -> Result<bool> {
+    let n = conn.execute("DELETE FROM memory WHERE id=?1", params![id])?;
+    Ok(n > 0)
 }
 
 /// Merge an incoming MCP config over the stored one, honouring the `"-keep"`
@@ -245,6 +352,20 @@ CREATE TABLE IF NOT EXISTS user_capability (
   allowed  INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (username, kind, cap_id)
 );
+CREATE TABLE IF NOT EXISTS memory (
+  id          TEXT PRIMARY KEY,
+  scope       TEXT NOT NULL DEFAULT 'workspace',
+  kind        TEXT NOT NULL DEFAULT 'pitfall',
+  title       TEXT NOT NULL,
+  content     TEXT NOT NULL,
+  keywords    TEXT NOT NULL DEFAULT '',
+  session_id  TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER,
+  hits        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory(scope);
+CREATE INDEX IF NOT EXISTS idx_memory_expires ON memory(expires_at);
 "#;
 
 #[derive(Clone)]
@@ -478,6 +599,10 @@ impl GlobalDb {
         conn.execute(
             "INSERT OR IGNORE INTO config (key,value) VALUES ('compaction_retain_ratio',?1)",
             params![DEFAULT_COMPACTION_RETAIN_RATIO.to_string()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('memory_enabled','true')",
+            [],
         )?;
         // Auth is off by default so existing installs keep working unchanged.
         let auth = AuthConfig::default();
@@ -845,6 +970,7 @@ impl GlobalDb {
             "compaction_retain_ratio",
             DEFAULT_COMPACTION_RETAIN_RATIO,
         );
+        out.memory_enabled = memory_enabled_from_kv(&kv);
         Ok(out)
     }
 
@@ -921,6 +1047,7 @@ impl GlobalDb {
                 .filter(|v| !v.trim().is_empty())
                 .cloned()
                 .unwrap_or_else(|| "r".to_string()),
+            memory_enabled: memory_enabled_from_kv(&kv),
         })
     }
 
@@ -1548,6 +1675,43 @@ impl GlobalDb {
             )
             .optional()?)
     }
+
+    /// Master memory switch (default on).
+    pub fn memory_enabled(&self) -> Result<bool> {
+        let kv = self.config_map()?;
+        Ok(memory_enabled_from_kv(&kv))
+    }
+
+    /// Save a global memory (scope forced to "global"). A record with no id
+    /// gets a generated one; the stored record is returned for the caller.
+    pub fn save_global_memory(&self, rec: &MemoryRecord) -> Result<MemoryRecord> {
+        let mut rec = rec.clone();
+        rec.scope = MEMORY_SCOPE_GLOBAL.to_string();
+        if rec.id.trim().is_empty() {
+            rec.id = new_id("mem");
+        }
+        if rec.created_at <= 0 {
+            rec.created_at = now_ms();
+        }
+        let conn = lock(&self.conn);
+        memory_save_conn(&conn, &rec)?;
+        Ok(rec)
+    }
+
+    /// Search global (scope="global") memories by keyword, unexpired only.
+    pub fn search_global_memory(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>> {
+        let conn = lock(&self.conn);
+        let mut found = memory_search_conn(&conn, query, limit)?;
+        // The shared helper returns any scope; keep only global rows here.
+        found.retain(|m| m.scope == MEMORY_SCOPE_GLOBAL);
+        Ok(found)
+    }
+
+    /// Delete a global memory by id.
+    pub fn delete_global_memory(&self, id: &str) -> Result<bool> {
+        let conn = lock(&self.conn);
+        memory_delete_conn(&conn, id)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1580,6 +1744,20 @@ CREATE TABLE IF NOT EXISTS messages (
   json        TEXT NOT NULL,
   PRIMARY KEY (session_id, idx)
 );
+CREATE TABLE IF NOT EXISTS memory (
+  id          TEXT PRIMARY KEY,
+  scope       TEXT NOT NULL DEFAULT 'workspace',
+  kind        TEXT NOT NULL DEFAULT 'pitfall',
+  title       TEXT NOT NULL,
+  content     TEXT NOT NULL,
+  keywords    TEXT NOT NULL DEFAULT '',
+  session_id  TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL,
+  expires_at  INTEGER,
+  hits        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory(scope);
+CREATE INDEX IF NOT EXISTS idx_memory_expires ON memory(expires_at);
 "#;
 
 #[derive(Clone)]
@@ -1802,5 +1980,141 @@ impl WorkspaceDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Save a workspace memory (scope forced to "workspace"). A record with no
+    /// id gets a generated one; the stored record is returned for the caller.
+    pub fn save_workspace_memory(&self, rec: &MemoryRecord) -> Result<MemoryRecord> {
+        let mut rec = rec.clone();
+        rec.scope = MEMORY_SCOPE_WORKSPACE.to_string();
+        if rec.id.trim().is_empty() {
+            rec.id = new_id("mem");
+        }
+        if rec.created_at <= 0 {
+            rec.created_at = now_ms();
+        }
+        let conn = lock(&self.conn);
+        memory_save_conn(&conn, &rec)?;
+        Ok(rec)
+    }
+
+    /// Search workspace (scope="workspace") memories by keyword, unexpired only.
+    pub fn search_workspace_memory(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>> {
+        let conn = lock(&self.conn);
+        let mut found = memory_search_conn(&conn, query, limit)?;
+        found.retain(|m| m.scope == MEMORY_SCOPE_WORKSPACE);
+        Ok(found)
+    }
+
+    /// Delete a workspace memory by id.
+    pub fn delete_workspace_memory(&self, id: &str) -> Result<bool> {
+        let conn = lock(&self.conn);
+        memory_delete_conn(&conn, id)
+    }
+}
+
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory (
+                id TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'workspace',
+                kind TEXT NOT NULL DEFAULT 'pitfall', title TEXT NOT NULL,
+                content TEXT NOT NULL, keywords TEXT NOT NULL DEFAULT '',
+                session_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                expires_at INTEGER, hits INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn rec(id: &str, title: &str, kw: &str, expires: Option<i64>) -> MemoryRecord {
+        MemoryRecord {
+            id: id.into(),
+            scope: "workspace".into(),
+            kind: "pitfall".into(),
+            title: title.into(),
+            content: "不要依赖 Git Bash".into(),
+            keywords: kw.into(),
+            session_id: "s1".into(),
+            created_at: 1000,
+            expires_at: expires,
+            hits: 0,
+        }
+    }
+
+    #[test]
+    fn save_and_search_by_keyword() {
+        let conn = test_conn();
+        memory_save_conn(&conn, &rec("m1", "bash坑", "bash,windows", None)).unwrap();
+        let found = memory_search_conn(&conn, "如何在bash里跑", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "bash坑");
+        // 不匹配的关键词
+        assert!(memory_search_conn(&conn, "写rust", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn expired_memory_is_excluded() {
+        let conn = test_conn();
+        let now = now_ms();
+        // 已过期
+        memory_save_conn(&conn, &rec("old", "旧坑", "bash", Some(now - 1000))).unwrap();
+        // 未过期
+        memory_save_conn(&conn, &rec("new", "新坑", "bash", Some(now + 86400000))).unwrap();
+        // 永不过期
+        memory_save_conn(&conn, &rec("forever", "永久坑", "bash", None)).unwrap();
+        let found = memory_search_conn(&conn, "bash", 10).unwrap();
+        let titles: Vec<&str> = found.iter().map(|m| m.title.as_str()).collect();
+        assert!(titles.contains(&"新坑"));
+        assert!(titles.contains(&"永久坑"));
+        assert!(!titles.contains(&"旧坑"));
+    }
+
+    #[test]
+    fn delete_removes_row() {
+        let conn = test_conn();
+        memory_save_conn(&conn, &rec("m1", "坑", "bash", None)).unwrap();
+        assert!(memory_delete_conn(&conn, "m1").unwrap());
+        assert!(!memory_delete_conn(&conn, "m1").unwrap());
+        assert!(memory_search_conn(&conn, "bash", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_keyword_never_matches() {
+        let conn = test_conn();
+        memory_save_conn(&conn, &rec("m1", "无关键词", "", None)).unwrap();
+        assert!(memory_search_conn(&conn, "bash", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn memory_switch_defaults_on() {
+        // 缺省 = 开
+        let kv: HashMap<String, String> = HashMap::new();
+        assert!(memory_enabled_from_kv(&kv));
+        // 显式关
+        let mut kv = HashMap::new();
+        kv.insert("memory_enabled".into(), "false".into());
+        assert!(!memory_enabled_from_kv(&kv));
+        // 显式开
+        kv.insert("memory_enabled".into(), "true".into());
+        assert!(memory_enabled_from_kv(&kv));
+    }
+
+    #[test]
+    fn global_scope_is_forced() {
+        // GlobalDb::save_global_memory 强制 scope=global；
+        // 这里直接验证 memory_save_conn 不改 scope（scope 由调用方负责）。
+        let conn = test_conn();
+        let mut r = rec("m1", "全局坑", "bash", None);
+        r.scope = "global".into();
+        memory_save_conn(&conn, &r).unwrap();
+        let found = memory_search_conn(&conn, "bash", 10).unwrap();
+        assert_eq!(found[0].scope, "global");
     }
 }
