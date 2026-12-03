@@ -318,6 +318,21 @@ function applyEvent(event) {
       if (S.tab === 'context') loadContextStats();
       break;
     }
+    case 'memory_recalled': {
+      const titles = (p.titles || []).map((t) => `「${t}」`).join('、');
+      const text = `触发了 ${Number(p.count) || 0} 条历史记忆：${titles}`;
+      appendNote(text);
+      traceEnd(tracePush('memory', { text: text + '（已注入本次上下文供参考）' }));
+      break;
+    }
+    case 'memory_saved': {
+      const saved = p.saved || [];
+      const names = saved.map((m) => `「${m.title || ''}」${m.kind === 'experience' ? '（经验）' : '（坑）'}`).join('、');
+      const text = `已保存记忆：${names}`;
+      appendNote(text);
+      traceEnd(tracePush('memory', { text }));
+      break;
+    }
     case 'agent_end':
       endThinking();
       if (S.streaming) {

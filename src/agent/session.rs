@@ -298,9 +298,9 @@ impl Session {
 
     /// Recall unexpired memories whose keywords match the current prompt, from
     /// both the global store (all workspaces) and this workspace's store.
-    /// Returns `None` when nothing matches, else a short "past experience"
-    /// reminder to inject ahead of the user message.
-    fn recall_memory_hint(&self, text: &str) -> Option<String> {
+    /// Returns `None` when nothing matches, else the reminder text plus the
+    /// matched titles (for a visible `memory_recalled` timeline event).
+    fn recall_memory_hint(&self, text: &str) -> Option<(String, Vec<String>)> {
         let mut found = Vec::new();
         if let Ok(rows) = self.global.search_global_memory(text, 8) {
             found.extend(rows);
@@ -313,6 +313,7 @@ impl Session {
         }
         found.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         found.truncate(5);
+        let titles = found.iter().map(|m| m.title.clone()).collect::<Vec<_>>();
         let mut hint = String::from(
             "以下是与本次任务相关的历史记忆（可复用的经验/坑），请参考并避免重蹈覆辙：",
         );
@@ -324,7 +325,7 @@ impl Session {
                 m.content
             ));
         }
-        Some(hint)
+        Some((hint, titles))
     }
 
     async fn do_run(self: &Arc<Self>, text: String, images: Vec<PromptImage>) -> Result<()> {
@@ -446,7 +447,16 @@ impl Session {
         // question can trigger a different memory on the same session.
         let mut msgs = Vec::new();
         if cfg.memory_enabled {
-            if let Some(hint) = self.recall_memory_hint(&text) {
+            if let Some((hint, titles)) = self.recall_memory_hint(&text) {
+                // Visible timeline event so the user sees which past memories
+                // were triggered by this prompt.
+                self.bus.emit(
+                    "memory_recalled",
+                    json!({
+                        "count": titles.len(),
+                        "titles": titles,
+                    }),
+                );
                 msgs.push(AgentMessage::User(UserMessage::new(
                     UserContent::Text(hint),
                     now_ms(),
@@ -562,6 +572,127 @@ impl Session {
             let messages = agent.state().messages;
             self.store.save_messages(&self.meta.id, &messages)?;
             self.bus.emit("status", json!({ "state": "idle", "text": "空闲" }));
+            // Post-run memory summary: run in the background so it never blocks
+            // returning to idle. It reuses a silent agent (no event persist /
+            // broadcast) and only stores a memory when the model reports one.
+            if self.cfg_memory_enabled_now().await {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = this.auto_save_memory_summary().await {
+                        tracing::debug!("memory summary skipped: {err:#}");
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Quick check of the master memory switch without a full config load.
+    async fn cfg_memory_enabled_now(&self) -> bool {
+        self.effective_cfg().await.memory_enabled
+    }
+
+    /// After a task completes, ask a silent agent whether this run produced a
+    /// reusable experience or pitfall worth persisting, and let it call
+    /// `memory_save` if so. Runs on a silent bus (no event persistence or
+    /// broadcast) so the user never sees a second agent turn in the transcript.
+    ///
+    /// Failures are non-fatal: the summarizer is best-effort and must never
+    /// block or corrupt the main run's completion.
+    async fn auto_save_memory_summary(&self) -> Result<()> {
+        // The user cancelled or the session was deleted: do not record.
+        if self.cancel_requested.load(Ordering::SeqCst) || self.bus.is_deleted() {
+            return Ok(());
+        }
+        let messages = self.store.read_messages(&self.meta.id)?;
+        // Walk the transcript to find the last real user request and the final
+        // assistant reply, skipping the injected memory-recall reminder.
+        let mut last_user = String::new();
+        let mut last_assistant = String::new();
+        for m in &messages {
+            match m {
+                AgentMessage::User(u) => {
+                    if let Some(text) = u.content.as_text() {
+                        let t = text.trim();
+                        // Ignore the leading memory-recall reminder we injected.
+                        if t.starts_with("以下是与本次任务相关的历史记忆") {
+                            continue;
+                        }
+                        if !t.is_empty() {
+                            last_user = t.to_string();
+                        }
+                    }
+                }
+                AgentMessage::Assistant(a) => {
+                    let mut text = String::new();
+                    for block in &a.content {
+                        if let rpi_ai::types::Content::Text(t) = block {
+                            text.push_str(&t.text);
+                        }
+                    }
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        last_assistant = t.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if last_assistant.trim().is_empty() {
+            return Ok(()); // nothing to summarise
+        }
+        // Bound the context we feed the summarizer so a long task does not
+        // balloon the summarization call.
+        let user_brief: String = last_user.chars().take(800).collect();
+        let reply_brief: String = last_assistant.chars().take(4000).collect();
+        let prompt = format!(
+            "任务已结束，请做一次收尾记忆判断。\n\n本次用户请求：\n{user_brief}\n\n你的最终回复：\n{reply_brief}\n\n\
+             判断本次是否产生了值得跨任务复用的经验或坑（例如：某个命令/API 在 Windows 上会失败、某个项目约定、某个工具的正确用法、某个需要避免的陷阱）。\
+             如果有，调用 memory_save 保存（scope 用默认 workspace，kind 用 pitfall 或 experience，设置能反映主题的 keywords，若该知识会随时间过时则设 expires_in_days）；\
+             如果没有值得保存的，不要调用任何工具，直接回复“无”。只做判断，不要执行其他操作。"
+        );
+
+        // Build a dedicated silent agent (empty history) so its transcript and
+        // events stay out of the visible session. memory_save is data-only and
+        // needs no approval, so the summarizer can persist without a prompt.
+        // Snapshot the existing workspace-memory ids so we can detect what the
+        // summarizer added and surface it as a visible `memory_saved` event.
+        let before_ids: std::collections::HashSet<String> = self
+            .store
+            .list_workspace_memory()
+            .map(|v| v.into_iter().map(|m| m.id).collect())
+            .unwrap_or_default();
+        let silent_bus: SharedBus = Arc::new(EventBus::open_silent(&self.meta.id));
+        let agent = self.build_agent_on(silent_bus, Vec::new()).await?;
+        let prompt_msg = AgentMessage::User(UserMessage::new(
+            UserContent::Text(prompt),
+            now_ms(),
+        ));
+        // Bound the whole summarization so a slow model cannot hang the session
+        // teardown (it runs detached, but still hold a sane ceiling).
+        let _ = tokio::time::timeout(
+            Duration::from_secs(120),
+            agent.prompt_messages(vec![prompt_msg]),
+        )
+        .await;
+        // Emit a visible timeline event for any memory the summarizer saved, so
+        // the user sees the memory was recorded (not just silently persisted).
+        if let Ok(after) = self.store.list_workspace_memory() {
+            let added: Vec<_> = after
+                .into_iter()
+                .filter(|m| !before_ids.contains(&m.id))
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "title": m.title,
+                        "kind": m.kind,
+                        "content": m.content,
+                    })
+                })
+                .collect();
+            if !added.is_empty() {
+                self.bus.emit("memory_saved", json!({ "saved": added }));
+            }
         }
         Ok(())
     }
@@ -583,6 +714,19 @@ impl Session {
     }
 
     async fn build_agent(&self) -> Result<Arc<Agent>> {
+        let messages = self.store.read_messages(&self.meta.id).unwrap_or_default();
+        self.build_agent_on(self.bus.clone(), messages).await
+    }
+
+    /// Build an agent on a specific event bus. `build_agent()` uses the
+    /// session's real bus and its persisted transcript; the post-run memory
+    /// summary passes a silent bus and a compact context so its events never
+    /// persist or reach the visible session stream.
+    async fn build_agent_on(
+        &self,
+        bus: SharedBus,
+        messages: Vec<AgentMessage>,
+    ) -> Result<Arc<Agent>> {
         let cfg = self.effective_cfg().await;
         // Tools always run in the workspace this session belongs to, even when
         // the globally active workspace points somewhere else.
@@ -597,7 +741,7 @@ impl Session {
         };
 
         let runtime = ToolRuntime {
-            bus: self.bus.clone(),
+            bus: bus.clone(),
             approvals: self.approvals.clone(),
             workspace,
             auto_approve: self.auto_approve.clone(),
@@ -618,29 +762,27 @@ impl Session {
         // Built-in interaction tools (task list + ask user) are always present,
         // independent of `.agents` discovery. They are local/data-only and need
         // no approval gate, so they are not wrapped.
-        tools.push(Arc::new(crate::interaction::TodoTool::new(self.bus.clone())));
+        tools.push(Arc::new(crate::interaction::TodoTool::new(bus.clone())));
         tools.push(Arc::new(crate::interaction::AskUserTool::new(
-            self.bus.clone(),
+            bus.clone(),
             self.questions.clone(),
         )));
         // Memory tools: let the agent persist/recall reusable experiences and
         // pitfalls. Always present (the master switch is checked at recall time
         // in `do_run`); they are data-only, so no approval gate is needed.
         if cfg.memory_enabled {
-            tools.push(Arc::new(crate::agent::memory::MemoryTool::new(
-                crate::agent::memory::MemoryTools {
-                    global: self.global.clone(),
-                    workspace: self.store.clone(),
-                    session_id: self.meta.id.clone(),
-                },
-            )));
+            let mt = crate::agent::memory::MemoryTools {
+                global: self.global.clone(),
+                workspace: self.store.clone(),
+                session_id: self.meta.id.clone(),
+                embedding: cfg.embedding.clone(),
+                proxy_url: cfg.proxy_url.clone(),
+                https_proxy: cfg.https_proxy.clone(),
+            };
+            tools.extend(crate::agent::memory::build_memory_tools(mt));
         }
         tools.extend(caps.extra_tools);
-        self.bus.emit("agents_loaded", caps.event);
-        let messages = self
-            .store
-            .read_messages(&self.meta.id)
-            .unwrap_or_default();
+        bus.emit("agents_loaded", caps.event);
 
         let agent = AgentBuilder::new()
             .model(model)
@@ -666,7 +808,7 @@ impl Session {
                     interval: Duration::from_secs(cfg.retry_interval_secs),
                     connect_timeout_secs: cfg.connect_timeout_secs,
                 },
-                self.bus.clone(),
+                bus.clone(),
                 self.first_event_deadline_ms.clone(),
             ))
             .session_id(self.meta.id.clone())

@@ -202,6 +202,7 @@ const TRACE_KIND = {
   thinking:  { label: '思考',   cls: 'thinking' },
   tool:      { label: '工具',   cls: 'tool' },
   context:   { label: '上下文', cls: 'context' },
+  memory:    { label: '记忆',   cls: 'memory' },
 };
 
 /// Append a new trace entry (or update an existing one addressed by `key`).

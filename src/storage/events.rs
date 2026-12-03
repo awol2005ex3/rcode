@@ -23,6 +23,10 @@ pub struct EventBus {
     /// Once a session is deleted, its still-running task must not write new
     /// `events` / `messages` rows for the removed session id.
     deleted: AtomicBool,
+    /// Silent mode: `emit` returns the event but does not persist it to the
+    /// store nor broadcast it. Used by the post-run memory-summary agent so a
+    /// background summarization never pollutes the visible session stream.
+    silent: AtomicBool,
 }
 
 impl EventBus {
@@ -35,7 +39,30 @@ impl EventBus {
             store,
             session_id: session_id.to_string(),
             deleted: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
         }
+    }
+
+    /// A bus that never persists or broadcasts events (memory-summary runs).
+    pub fn open_silent(session_id: &str) -> Self {
+        let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
+        // A silent bus has no store handle; emit() short-circuits on `silent`.
+        Self {
+            tx,
+            seq: AtomicU64::new(0),
+            store: Arc::new(WorkspaceDb::inert()),
+            session_id: session_id.to_string(),
+            deleted: AtomicBool::new(false),
+            silent: AtomicBool::new(true),
+        }
+    }
+
+    pub fn set_silent(&self, value: bool) {
+        self.silent.store(value, Ordering::SeqCst);
+    }
+
+    pub fn is_silent(&self) -> bool {
+        self.silent.load(Ordering::SeqCst)
     }
 
     /// The session this bus writes to — used by context-stats to read the
@@ -55,7 +82,7 @@ impl EventBus {
     pub fn emit(&self, kind: impl Into<String>, payload: Value) -> WireEvent {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let event = WireEvent::new(seq, kind, payload);
-        if self.is_deleted() {
+        if self.is_deleted() || self.is_silent() {
             return event;
         }
         // Writes are serialized by the DB connection mutex; the row key

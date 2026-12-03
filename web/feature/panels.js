@@ -1056,6 +1056,7 @@ const INSPECTOR_TABS = [
   { key: 'git', label: 'Git' },
   { key: 'context', label: '统计' },
   { key: 'agents', label: '能力' },
+  { key: 'memory', label: '记忆' },
 ];
 
 function defaultTabVisibility() {
@@ -1152,6 +1153,7 @@ function switchTab(tab) {
   if (tab === 'agents') loadCapabilities();
   if (tab === 'context') loadContextStats();
   if (tab === 'git') loadGit();
+  if (tab === 'memory') loadMemory();
   // The timeline is only rebuilt lazily while hidden (see renderTimeline), so a
   // long session that just finished replaying has stale rows here. Refresh once
   // on show instead of paying for hundreds of rebuilds during load.
@@ -1175,6 +1177,73 @@ async function loadContextStats() {
   } catch (err) {
     pane.innerHTML = `<div class="pane-empty">统计加载失败：${esc(err.message)}</div>`;
   }
+}
+
+// ── memory pane: list stored memories (workspace + global scopes) ──────────
+async function loadMemory() {
+  const pane = $('#pane-memory');
+  if (!pane) return;
+  try {
+    const data = await api(`/api/memory?session=${encodeURIComponent(S.currentId || '')}`);
+    S.memories = data;
+    renderMemory(data);
+  } catch (err) {
+    pane.innerHTML = `<div class="pane-empty">记忆加载失败：${esc(err.message)}</div>`;
+  }
+}
+
+function memoryBadge(kind) {
+  return kind === 'experience'
+    ? '<span class="mem-badge exp">经验</span>'
+    : '<span class="mem-badge pit">坑</span>';
+}
+
+function memoryCard(m, scope) {
+  const exp = m.expires_at ? ` · 过期 ${new Date(m.expires_at).toLocaleDateString('zh-CN')}` : '';
+  const kw = (m.keywords || '').split(',').map((k) => k.trim()).filter(Boolean)
+    .map((k) => `<span class="mem-kw">${esc(k)}</span>`).join('');
+  return `
+    <div class="mem-card" data-id="${esc(m.id)}" data-scope="${scope}">
+      <div class="mem-head">
+        ${memoryBadge(m.kind)}
+        <span class="mem-title">${esc(m.title || '')}</span>
+        <button class="mem-del" title="删除这条记忆" data-id="${esc(m.id)}" data-scope="${scope}">✕</button>
+      </div>
+      <div class="mem-content">${esc(m.content || '')}</div>
+      <div class="mem-meta">${kw}${exp}</div>
+    </div>`;
+}
+
+function renderMemory(data) {
+  const pane = $('#pane-memory');
+  if (!pane) return;
+  const ws = data.workspace || [];
+  const gl = data.global || [];
+  const total = ws.length + gl.length;
+  const badge = $('#badge-memory');
+  if (badge) badge.textContent = total;
+  if (!total) {
+    pane.innerHTML = '<div class="pane-empty">还没有记忆<br>任务完成后 agent 会把可复用的经验/坑存到这里；过期的不会显示</div>';
+    return;
+  }
+  const section = (title, list, scope) => `
+    <div class="pane-title">${title} · ${list.length}</div>
+    ${list.length ? list.map((m) => memoryCard(m, scope)).join('') : '<div class="pane-empty small">（空）</div>'}`;
+  pane.innerHTML =
+    section('本工作区记忆', ws, 'workspace') +
+    section('全局记忆', gl, 'global');
+  // Delete binding (delegated).
+  pane.querySelectorAll('.mem-del').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('删除这条记忆？')) return;
+      try {
+        await api(`/api/memory/${encodeURIComponent(btn.dataset.id)}?scope=${btn.dataset.scope}&session=${encodeURIComponent(S.currentId || '')}`, { method: 'DELETE' });
+        await loadMemory();
+      } catch (err) {
+        alert(`删除失败：${err.message}`);
+      }
+    };
+  });
 }
 
 function fmtNum(n) {

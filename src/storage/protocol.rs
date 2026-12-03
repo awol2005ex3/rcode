@@ -72,6 +72,20 @@ pub struct MemoryRecord {
     pub expires_at: Option<i64>,
     /// How many times this memory was matched and injected.
     pub hits: i64,
+    /// Semantic vector for RAG retrieval, stored as raw f32 bytes. `None` when
+    /// the memory has not been embedded (or its embedding was produced by a
+    /// model that is no longer active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Vec<f32>>,
+    /// Id of the embedding model that produced `embedding` (see
+    /// `EmbeddingModelConfig::id`). Used to avoid comparing vectors from
+    /// different models, which may have different lengths.
+    #[serde(default)]
+    pub embedding_model: String,
+    /// Length of `embedding`. Different embedding models return different
+    /// vector lengths, so this lets us reject a stale vector after a switch.
+    #[serde(default)]
+    pub embedding_dim: usize,
 }
 
 pub const MEMORY_SCOPE_GLOBAL: &str = "global";
@@ -127,6 +141,67 @@ pub struct AppConfig {
     /// Master switch for the memory system: when false the agent's memory tools
     /// are disabled and no memories are injected into the system prompt.
     pub memory_enabled: bool,
+    /// Semantic-embedding config for memory retrieval. Holds a list of models
+    /// (so the user can switch between different embedding backends) and the
+    /// active one. Designed to be reused by future RAG features, not just memory.
+    pub embedding: EmbeddingConfig,
+}
+
+/// A single embedding backend. Different models may return different vector
+/// lengths, so `dimensions` records the expected size (used to reject stale
+/// vectors after a model switch); `None` means "accept whatever the API returns".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EmbeddingModelConfig {
+    /// Internal id, e.g. "qwen3-vl-8b". Stored alongside each memory vector so
+    /// vectors from another model are never compared.
+    pub id: String,
+    /// Human label shown in the settings UI, e.g. "Qwen3-VL-Embedding-8B".
+    pub label: String,
+    /// OpenAI-compatible base URL, e.g. "https://ai.gitee.com/v1".
+    pub base_url: String,
+    /// Bearer token for the embedding endpoint.
+    pub api_key: String,
+    /// Model id sent to the API, e.g. "Qwen3-VL-Embedding-8B".
+    pub model: String,
+    /// Known vector length; `None` = let the response tell us.
+    #[serde(default)]
+    pub dimensions: Option<usize>,
+}
+
+/// Whole embedding subsystem config: master switch, active model, model list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EmbeddingConfig {
+    /// Master switch; when false the lexer fallback is used and no embedding
+    /// requests are made.
+    pub enabled: bool,
+    /// Id of the currently selected model (must exist in `models`).
+    pub active_model: String,
+    /// Available embedding backends.
+    pub models: Vec<EmbeddingModelConfig>,
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            active_model: "qwen3-vl-8b".into(),
+            models: vec![EmbeddingModelConfig {
+                id: "qwen3-vl-8b".into(),
+                label: "Qwen3-VL-Embedding-8B".into(),
+                base_url: "https://ai.gitee.com/v1".into(),
+                api_key: String::new(),
+                model: "Qwen3-VL-Embedding-8B".into(),
+                dimensions: None,
+            }],
+        }
+    }
+}
+
+impl EmbeddingConfig {
+    /// The active model, if it exists in the list.
+    pub fn active(&self) -> Option<&EmbeddingModelConfig> {
+        self.models.iter().find(|m| m.id == self.active_model)
+    }
 }
 
 impl Default for AppConfig {
@@ -151,6 +226,7 @@ impl Default for AppConfig {
             supports_vision: false,
             https_proxy: String::new(),
             memory_enabled: true,
+            embedding: EmbeddingConfig::default(),
         }
     }
 }
@@ -550,6 +626,10 @@ pub struct ConfigPatch {
     pub site_icon: Option<String>,
     #[serde(default)]
     pub memory_enabled: Option<bool>,
+    /// `None` keeps the existing embedding config; `Some` replaces it
+    /// wholesale (model list, active model, master switch).
+    #[serde(default)]
+    pub embedding: Option<EmbeddingConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -885,6 +965,8 @@ pub struct SettingsView {
     pub site_icon: String,
     /// Master switch for the memory system (default on).
     pub memory_enabled: bool,
+    /// Embedding subsystem config (models, active model, master switch).
+    pub embedding: EmbeddingConfig,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -926,4 +1008,8 @@ pub struct SettingsPatch {
     pub site_icon: Option<String>,
     #[serde(default)]
     pub memory_enabled: Option<bool>,
+    /// `None` keeps the existing embedding config; `Some` replaces it
+    /// wholesale (model list, active model, master switch).
+    #[serde(default)]
+    pub embedding: Option<EmbeddingConfig>,
 }

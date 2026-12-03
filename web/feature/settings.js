@@ -476,6 +476,91 @@ function bindIconUpload() {
   }
 }
 
+// ---- Memory embedding config (semantic retrieval) ----
+// The embedding block edits `S.settings.embedding` in place; saveSettings()
+// serialises it back via collectEmbeddingConfig(). Each model row edits the
+// array directly, so the UI has no separate temp state to reconcile.
+
+function renderEmbeddingConfig() {
+  const emb = S.settings.embedding
+    || { enabled: false, active_model: '', models: [] };
+  if (!S.settings.embedding) S.settings.embedding = emb;
+  const wrap = $('#cfg-embedding-models');
+  if (!wrap) return;
+  $('#cfg-embedding-enabled').checked = emb.enabled !== false;
+  $('#cfg-embedding-enabled').onchange = () => {
+    emb.enabled = $('#cfg-embedding-enabled').checked;
+  };
+  const sel = $('#cfg-embedding-active');
+  sel.innerHTML = '';
+  (emb.models || []).forEach((m) => {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label || m.id;
+    sel.appendChild(opt);
+  });
+  sel.value = emb.active_model || '';
+  sel.onchange = () => { emb.active_model = sel.value; };
+
+  wrap.innerHTML = '';
+  (emb.models || []).forEach((m, i) => {
+    const row = document.createElement('div');
+    row.className = 'emb-model-row';
+    row.innerHTML = `
+      <div class="emb-grid">
+        <label class="field"><span>名称</span><input data-f="label" value="${esc(m.label || '')}" placeholder="Qwen3-VL-Embedding-8B" /></label>
+        <label class="field"><span>接口地址 (base_url)</span><input data-f="base_url" value="${esc(m.base_url || '')}" placeholder="https://ai.gitee.com/v1" /></label>
+        <label class="field"><span>模型 ID</span><input data-f="model" value="${esc(m.model || '')}" placeholder="Qwen3-VL-Embedding-8B" /></label>
+        <label class="field"><span>API Key</span><input data-f="api_key" type="password" value="${esc(m.api_key || '')}" placeholder="留空沿用已存 Key" /></label>
+        <label class="field"><span>向量维度 (可选)</span><input data-f="dimensions" type="number" min="0" value="${m.dimensions ?? ''}" placeholder="自动" /></label>
+      </div>
+      <button type="button" class="btn btn-sm emb-del">移除</button>`;
+    row.querySelectorAll('[data-f]').forEach((inp) => {
+      inp.oninput = () => {
+        const f = inp.dataset.f;
+        if (f === 'dimensions') {
+          const v = Number(inp.value);
+          m.dimensions = inp.value === '' ? null : (v > 0 ? v : null);
+        } else {
+          m[f] = inp.value;
+        }
+      };
+    });
+    row.querySelector('.emb-del').onclick = () => {
+      emb.models.splice(i, 1);
+      if (emb.active_model === m.id) emb.active_model = emb.models[0]?.id || '';
+      renderEmbeddingConfig();
+    };
+    wrap.appendChild(row);
+  });
+  const add = $('#btn-add-embedding');
+  if (add) {
+    add.onclick = () => {
+      const id = 'emb-' + Math.random().toString(36).slice(2, 8);
+      emb.models.push({
+        id, label: '', base_url: 'https://ai.gitee.com/v1',
+        api_key: '', model: '', dimensions: null,
+      });
+      if (!emb.active_model) emb.active_model = id;
+      renderEmbeddingConfig();
+    };
+  }
+}
+
+function collectEmbeddingConfig() {
+  const emb = S.settings.embedding;
+  if (!emb) return undefined;
+  return {
+    enabled: emb.enabled !== false,
+    active_model: emb.active_model || '',
+    models: (emb.models || []).map((m) => ({
+      id: m.id, label: m.label || '', base_url: m.base_url || '',
+      api_key: m.api_key || '', model: m.model || '',
+      dimensions: m.dimensions ?? null,
+    })),
+  };
+}
+
 async function openSettings() {
   if (!isAdmin()) return; // settings are admin-only; regular users never see them
   try {
@@ -493,6 +578,7 @@ async function openSettings() {
     $('#cfg-compaction-threshold').value = S.settings.compaction_threshold_ratio ?? 0.8;
     $('#cfg-compaction-retain').value = S.settings.compaction_retain_ratio ?? 0.16;
     $('#cfg-memory').checked = S.settings.memory_enabled !== false;
+    renderEmbeddingConfig();
     $('#cfg-site-title').value = S.settings.site_title || 'rcode';
     $('#cfg-site-icon').value = S.settings.site_icon && S.settings.site_icon.startsWith('data:') ? '' : (S.settings.site_icon || 'r');
     renderIconPreview(S.settings.site_icon);
@@ -539,6 +625,7 @@ async function saveSettings() {
     compaction_threshold_ratio: Number($('#cfg-compaction-threshold').value) || 0.8,
     compaction_retain_ratio: Number($('#cfg-compaction-retain').value) || 0.16,
     memory_enabled: $('#cfg-memory').checked,
+    embedding: collectEmbeddingConfig(),
     site_title: $('#cfg-site-title').value.trim() || 'rcode',
     site_icon: S.settings.site_icon || 'r',
   };

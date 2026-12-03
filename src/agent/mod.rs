@@ -8,6 +8,7 @@ pub mod faux;
 pub mod interaction;
 pub mod mcp;
 pub mod memory;
+pub mod memory_embedding;
 pub mod session;
 pub mod skills;
 pub mod tools;

@@ -261,6 +261,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/{id}/export", get(export_session))
         .route("/api/sessions/{id}/diffs", get(get_diffs))
         .route("/api/sessions/{id}/context-stats", get(get_context_stats))
+        .route("/api/memory", get(get_memory))
+        .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         .route("/api/workspace/tree", get(get_tree))
         .route("/api/workspace/file", get(get_file))
         .route("/api/workspace/download", get(download_file))
@@ -1401,6 +1403,12 @@ async fn put_settings(
     if let Some(value) = patch.memory_enabled {
         kv.insert("memory_enabled".to_string(), value.to_string());
     }
+    if let Some(embedding) = patch.embedding {
+        match serde_json::to_string(&embedding) {
+            Ok(s) => kv.insert("embedding_config".to_string(), s),
+            Err(e) => return Err(ApiError::bad(e)),
+        };
+    }
     if let Some(title) = patch.site_title {
         kv.insert("site_title".to_string(), title.trim().to_string());
     }
@@ -2438,6 +2446,66 @@ async fn get_context_stats(
     let cfg = state.config.read().await.clone();
     let stats = context_stats::compute(&session.store, &session.bus, &cfg)?;
     Ok(Json(stats))
+}
+
+// ---------------------------------------------------------------------------
+// memory: list / delete stored memories (workspace + global scopes)
+// ---------------------------------------------------------------------------
+
+/// Query params for the memory endpoints. `session` locates the workspace store
+/// (falling back to the active workspace); `scope` selects which store a delete
+/// targets ("workspace" or "global").
+#[derive(Debug, Deserialize)]
+struct MemoryQuery {
+    session: Option<String>,
+    scope: Option<String>,
+}
+
+/// List unexpired memories for a session's workspace + the global store.
+/// Without a `session` param it falls back to the globally active workspace.
+async fn get_memory(
+    State(state): State<SharedState>, user: CurrentUser,
+    Query(query): Query<MemoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = memory_workspace_store(&state, &user.0, query.session.as_deref()).await?;
+    let ws_mem = workspace.list_workspace_memory()?;
+    let global_mem = state.global.list_global_memory()?;
+    Ok(Json(json!({ "workspace": ws_mem, "global": global_mem })))
+}
+
+/// Delete one memory by id from the targeted scope.
+async fn delete_memory(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+    Query(query): Query<MemoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let scope = query.scope.as_deref().unwrap_or("workspace");
+    let deleted = if scope == "global" {
+        state.global.delete_global_memory(&id)?
+    } else {
+        let workspace = memory_workspace_store(&state, &user.0, query.session.as_deref()).await?;
+        workspace.delete_workspace_memory(&id)?
+    };
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+/// Resolve the WorkspaceDb to read/write workspace-scope memories. Prefers the
+/// given session's store; falls back to the globally active workspace.
+async fn memory_workspace_store(
+    state: &SharedState,
+    user: &Principal,
+    session_id: Option<&str>,
+) -> Result<Arc<WorkspaceDb>, ApiError> {
+    if let Some(id) = session_id {
+        if !id.trim().is_empty() {
+            return Ok(find_session(state, id, user).await?.store.clone());
+        }
+    }
+    let (_, ws_id) = state.global.active_ids()?;
+    state
+        .workspace_db(&ws_id)
+        .await
+        .ok_or_else(|| ApiError::bad(anyhow!("当前工作区数据库不可用")))
 }
 
 // ---------------------------------------------------------------------------

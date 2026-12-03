@@ -150,6 +150,7 @@ pub fn report(workspace: &Path, managed_skills: &[crate::skills::Skill]) -> Valu
     let agents_md_bytes = read_workspace_agents_md(workspace).len() as u64;
     let mut builtin_tools = crate::tools::builtin_tool_views(workspace);
     builtin_tools.extend(crate::interaction::tool_views());
+    builtin_tools.extend(crate::agent::memory::tool_views());
     json!({
         "workspace": workspace.to_string_lossy(),
         "roots": roots,

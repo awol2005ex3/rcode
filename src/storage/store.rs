@@ -91,6 +91,67 @@ fn memory_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
     }
 }
 
+/// Read the embedding subsystem config from the global `config` KV table.
+/// Absent / invalid JSON falls back to the default (enabled, one model).
+fn embedding_config_from_kv(kv: &HashMap<String, String>) -> crate::protocol::EmbeddingConfig {
+    match kv.get("embedding_config") {
+        Some(v) => serde_json::from_str(v).unwrap_or_default(),
+        None => crate::protocol::EmbeddingConfig::default(),
+    }
+}
+
+/// Serialise an f32 slice to little-endian bytes for the `embedding` BLOB.
+fn f32s_to_blob(vec: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vec.len() * 4);
+    for f in vec {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    bytes
+}
+
+/// Decode a stored `embedding` BLOB back into `Option<Vec<f32>>`. Returns
+/// `None` for a NULL / empty column, and `None` (dropping a stale vector) when
+/// the stored byte length disagrees with `dim` — a corrupt or truncated vector
+/// must never be compared as if it were valid.
+fn embedding_from_blob(blob: Option<Vec<u8>>, dim: usize) -> Option<Vec<f32>> {
+    let bytes = blob?;
+    if bytes.is_empty() || dim == 0 || bytes.len() != dim * 4 {
+        return None;
+    }
+    let mut vec = Vec::with_capacity(dim);
+    for chunk in bytes.chunks_exact(4) {
+        vec.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Some(vec)
+}
+
+/// An older install predates semantic embeddings on memories; add the three
+/// columns in place (defaulting to no vector) without touching existing rows.
+/// `embedding` holds the raw little-endian f32 bytes, with the producing model
+/// id and dimension stored alongside so a later model switch can reject a
+/// stale vector instead of mis-comparing vectors of different lengths.
+fn ensure_memory_embedding_columns(conn: &Connection) -> Result<()> {
+    let has_embedding: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('memory') WHERE name='embedding'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_embedding == 0 {
+        conn.execute("ALTER TABLE memory ADD COLUMN embedding BLOB", [])?;
+        conn.execute(
+            "ALTER TABLE memory ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+        conn.execute(
+            "ALTER TABLE memory ADD COLUMN embedding_dim INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn user_config_dir() -> Result<PathBuf> {
     // RCODE_HOME (set by the Tauri desktop/mobile entry) takes precedence so
     // Android uses its app-private data dir instead of the non-existent $HOME.
@@ -118,13 +179,22 @@ fn memory_save_conn(conn: &Connection, rec: &MemoryRecord) -> Result<()> {
     } else {
         rec.id.clone()
     };
+    // Store the vector as raw little-endian f32 bytes; `None` -> NULL. The
+    // model id + dim travel alongside so a later switch can reject a stale
+    // vector of a different length instead of mis-comparing it.
+    let embedding_blob: Option<Vec<u8>> = rec
+        .embedding
+        .as_ref()
+        .map(|v| f32s_to_blob(v));
     conn.execute(
-        "INSERT INTO memory (id,scope,kind,title,content,keywords,session_id,created_at,expires_at,hits)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        "INSERT INTO memory (id,scope,kind,title,content,keywords,session_id,created_at,expires_at,hits,embedding,embedding_model,embedding_dim)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
          ON CONFLICT(id) DO UPDATE SET
            scope=excluded.scope, kind=excluded.kind, title=excluded.title,
            content=excluded.content, keywords=excluded.keywords,
-           session_id=excluded.session_id, expires_at=excluded.expires_at",
+           session_id=excluded.session_id, expires_at=excluded.expires_at,
+           embedding=excluded.embedding, embedding_model=excluded.embedding_model,
+           embedding_dim=excluded.embedding_dim",
         params![
             id,
             rec.scope,
@@ -136,6 +206,9 @@ fn memory_save_conn(conn: &Connection, rec: &MemoryRecord) -> Result<()> {
             rec.created_at,
             rec.expires_at,
             rec.hits,
+            embedding_blob,
+            rec.embedding_model,
+            rec.embedding_dim as i64,
         ],
     )?;
     Ok(())
@@ -143,6 +216,7 @@ fn memory_save_conn(conn: &Connection, rec: &MemoryRecord) -> Result<()> {
 
 /// Map a `memory` row into a `MemoryRecord`.
 fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
+    let embedding_dim: i64 = r.get(12)?;
     Ok(MemoryRecord {
         id: r.get(0)?,
         scope: r.get(1)?,
@@ -154,56 +228,244 @@ fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         created_at: r.get(7)?,
         expires_at: r.get(8)?,
         hits: r.get(9)?,
+        embedding: embedding_from_blob(r.get(10)?, embedding_dim as usize),
+        embedding_model: r.get(11)?,
+        embedding_dim: embedding_dim as usize,
     })
 }
 
-const MEMORY_COLUMNS: &str = "id,scope,kind,title,content,keywords,session_id,created_at,expires_at,hits";
+const MEMORY_COLUMNS: &str = "id,scope,kind,title,content,keywords,session_id,created_at,expires_at,hits,embedding,embedding_model,embedding_dim";
 
-/// Search unexpired memories whose keywords overlap the query text, most
-/// recently created first. `limit` caps the result size; expired rows are
-/// always excluded regardless of `include_expired`.
+/// RAG-style keyword relevance: score a memory against a user prompt.
+///
+/// Relevance is scored (not a boolean match) so results can be ranked by how
+/// strongly they relate to the prompt:
+///   * each stored keyword appearing in the prompt text is a strong hit (+10);
+///   * each prompt token also found in the memory title is a medium hit (+3);
+///   * each prompt token also found in the memory body is a weak hit (+1).
+/// A score of 0 means the memory shares nothing with the prompt and is dropped.
+const SCORE_KEYWORD_HIT: i32 = 10;
+const SCORE_TITLE_HIT: i32 = 3;
+const SCORE_BODY_HIT: i32 = 1;
+/// Minimum relevance to recall a memory. A lone body hit (+1) is too weak to
+/// prove relevance on its own (a common word like "bash" can appear in many
+/// bodies); only a title hit or a keyword hit clears this bar. This keeps the
+/// recall precise instead of flooding context with coincidental substring hits.
+const MIN_RELEVANCE_SCORE: i32 = SCORE_TITLE_HIT;
+
+/// Split text into lowercase tokens: runs of letters/digits (keeps CJK words
+/// whole) separated by whitespace and punctuation. This is a light, dependency-
+/// free tokenizer that works for both English words and Chinese keyword phrases.
+fn memory_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Score how relevant `rec` is to the prompt. `query_tokens` is the tokenized
+/// prompt; `query_lower` is the lowercased raw prompt for substring keyword hits.
+fn memory_relevance(rec: &MemoryRecord, query_tokens: &[String], query_lower: &str) -> i32 {
+    if query_lower.is_empty() {
+        return 0;
+    }
+    let mut score = 0i32;
+    // Strong hits: a stored keyword appearing verbatim in the prompt.
+    for kw in rec.keywords.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+        let kw = kw.to_lowercase();
+        if !kw.is_empty() && query_lower.contains(&kw) {
+            score += SCORE_KEYWORD_HIT;
+        }
+    }
+    let title = rec.title.to_lowercase();
+    let body = rec.content.to_lowercase();
+    // Medium / weak hits: prompt tokens found in the title or body.
+    for tok in query_tokens {
+        if tok.len() < 2 {
+            continue; // single-char tokens are too noisy to weight
+        }
+        if title.contains(tok.as_str()) {
+            score += SCORE_TITLE_HIT;
+        }
+        if body.contains(tok.as_str()) {
+            score += SCORE_BODY_HIT;
+        }
+    }
+    score
+}
+
+/// Search unexpired memories, ranked by RAG-style relevance to the prompt.
+/// `limit` caps how many of the top-scoring memories are returned; expired rows
+/// are always excluded. Results are ordered by relevance (desc) then by newest
+/// creation (desc) as a tie-break.
+/// Cosine similarity of two equal-length vectors; `None` when lengths differ
+/// or either is empty (not comparable). Kept local to the store so the storage
+/// layer never depends on the agent layer.
+pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for i in 0..a.len() {
+        let x = a[i] as f64;
+        let y = b[i] as f64;
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return Some(0.0);
+    }
+    Some(dot / (na.sqrt() * nb.sqrt()))
+}
+
+/// Semantic floor for recalling a vector-ranked memory. Cosine similarity of a
+/// truly unrelated pair of dense text vectors is typically near 0.0–0.2, while
+/// a related pair lands well above ~0.3; 0.25 is a conservative cut that keeps
+/// loosely-related memories without flooding context with coincidental hits.
+const MIN_SEMANTIC_SIMILARITY: f64 = 0.25;
+
+/// Core retrieval used by both the agent's `memory_search` tool and the
+/// automatic pre-prompt recall. Returns memories ranked by relevance to
+/// `query`:
+///
+/// * When `query_vector` is `Some` and contains a comparable (same model +
+///   dimension) vector, memories are ranked semantically by cosine similarity.
+///   A memory whose stored vector came from a different model, or is absent,
+///   is skipped in semantic mode (never mis-compared) — but is still recalled
+///   by the lexical fallback below when that runs.
+/// * When `query_vector` is `None`, or nothing clears the semantic floor, the
+///   keyword scorer runs as a fallback so recall stays usable offline.
+fn memory_search_conn_with_vector(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    query_vector: Option<(&str, usize, &[f32])>, // (model id, dim, vector)
+) -> Result<Vec<MemoryRecord>> {
+    let now = now_ms();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MEMORY_COLUMNS} FROM memory
+         WHERE (expires_at IS NULL OR expires_at > ?1)"
+    ))?;
+    // Materialise once so both the semantic pass and the lexical fallback can
+    // iterate the same unexpired rows.
+    let all: Vec<MemoryRecord> = stmt
+        .query_map(params![now], |r| row_to_memory(r))?
+        .filter_map(Result::ok)
+        .collect();
+
+    if let Some((q_model, q_dim, q_vec)) = query_vector {
+        // Semantic mode: cosine-rank every memory that carries a comparable
+        // vector (same model + same length). Vectors from another model or a
+        // stale dimension are ignored, never mis-compared.
+        let mut sem: Vec<(f64, MemoryRecord)> = Vec::new();
+        for rec in &all {
+            let comparable = rec.embedding_model == q_model
+                && rec.embedding_dim == q_dim
+                && rec.embedding.is_some();
+            if !comparable {
+                continue;
+            }
+            let sim = cosine_similarity(q_vec, rec.embedding.as_deref().unwrap_or(&[]))
+                .unwrap_or(0.0);
+            if sim >= MIN_SEMANTIC_SIMILARITY {
+                sem.push((sim, rec.clone()));
+            }
+        }
+        sem.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.1.created_at.cmp(&a.1.created_at))
+        });
+        sem.truncate(limit);
+        if !sem.is_empty() {
+            return Ok(sem.into_iter().map(|(_, rec)| rec).collect());
+        }
+        // Nothing cleared the semantic floor -> fall through to lexical so a
+        // temporarily-broken embedding backend still recalls by keyword.
+    }
+
+    // Lexical fallback.
+    let query_tokens = memory_tokens(query);
+    let query_lower = query.to_lowercase();
+    let mut scored: Vec<(i32, MemoryRecord)> = Vec::new();
+    for rec in &all {
+        let score = memory_relevance(rec, &query_tokens, &query_lower);
+        if score >= MIN_RELEVANCE_SCORE {
+            scored.push((score, rec.clone()));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.created_at.cmp(&a.1.created_at)));
+    scored.truncate(limit);
+    Ok(scored.into_iter().map(|(_, rec)| rec).collect())
+}
+
 fn memory_search_conn(
     conn: &Connection,
     query: &str,
     limit: usize,
 ) -> Result<Vec<MemoryRecord>> {
+    memory_search_conn_with_vector(conn, query, limit, None)
+}
+
+/// List unexpired memories (no keyword filter), most recently created first.
+/// `scope` restricts to one scope ("global" / "workspace"); `None` returns all.
+fn memory_list_conn(conn: &Connection, scope: Option<&str>) -> Result<Vec<MemoryRecord>> {
     let now = now_ms();
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {MEMORY_COLUMNS} FROM memory
-         WHERE (expires_at IS NULL OR expires_at > ?1)
-         ORDER BY created_at DESC
-         LIMIT ?2"
-    ))?;
-    let rows = stmt.query_map(params![now, limit as i64], |r| row_to_memory(r))?;
-    let mut out: Vec<MemoryRecord> = Vec::new();
-    for row in rows {
-        let rec = row?;
-        // Keyword match: any comma-separated keyword appearing in the query text.
-        if keyword_matches(&rec.keywords, query) {
-            out.push(rec);
+    let mut out = Vec::new();
+    match scope {
+        Some(s) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MEMORY_COLUMNS} FROM memory
+                 WHERE scope=?1 AND (expires_at IS NULL OR expires_at > ?2)
+                 ORDER BY created_at DESC"
+            ))?;
+            let rows = stmt.query_map(params![s, now], |r| row_to_memory(r))?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MEMORY_COLUMNS} FROM memory
+                 WHERE (expires_at IS NULL OR expires_at > ?1)
+                 ORDER BY created_at DESC"
+            ))?;
+            let rows = stmt.query_map(params![now], |r| row_to_memory(r))?;
+            for row in rows {
+                out.push(row?);
+            }
         }
     }
     Ok(out)
-}
-
-/// Whether any of the comma-separated `keywords` appears in `query` (case-
-/// insensitive, trimmed). An empty keyword list never matches.
-fn keyword_matches(keywords: &str, query: &str) -> bool {
-    if keywords.trim().is_empty() || query.trim().is_empty() {
-        return false;
-    }
-    let q = query.to_lowercase();
-    keywords
-        .split(',')
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .any(|k| q.contains(&k.to_lowercase()))
 }
 
 /// Delete a memory by id; returns whether a row was actually removed.
 fn memory_delete_conn(conn: &Connection, id: &str) -> Result<bool> {
     let n = conn.execute("DELETE FROM memory WHERE id=?1", params![id])?;
     Ok(n > 0)
+}
+
+/// Physically delete every expired memory row (expires_at is set and <= now).
+/// Returns how many rows were removed. Called opportunistically before any
+/// memory read/write so stale rows never accumulate or get resurrected.
+fn memory_purge_expired_conn(conn: &Connection) -> Result<usize> {
+    let now = now_ms();
+    let n = conn.execute(
+        "DELETE FROM memory WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+        params![now],
+    )?;
+    Ok(n)
 }
 
 /// Merge an incoming MCP config over the stored one, honouring the `"-keep"`
@@ -362,7 +624,10 @@ CREATE TABLE IF NOT EXISTS memory (
   session_id  TEXT NOT NULL DEFAULT '',
   created_at  INTEGER NOT NULL,
   expires_at  INTEGER,
-  hits        INTEGER NOT NULL DEFAULT 0
+  hits        INTEGER NOT NULL DEFAULT 0,
+  embedding   BLOB,
+  embedding_model TEXT NOT NULL DEFAULT '',
+  embedding_dim   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory(scope);
 CREATE INDEX IF NOT EXISTS idx_memory_expires ON memory(expires_at);
@@ -423,6 +688,7 @@ impl GlobalDb {
                 [],
             )?;
         }
+        ensure_memory_embedding_columns(&conn)?;
         let model_count: i64 = conn.query_row("SELECT COUNT(*) FROM models", [], |r| r.get(0))?;
         let ws_count: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))?;
 
@@ -971,6 +1237,7 @@ impl GlobalDb {
             DEFAULT_COMPACTION_RETAIN_RATIO,
         );
         out.memory_enabled = memory_enabled_from_kv(&kv);
+        out.embedding = embedding_config_from_kv(&kv);
         Ok(out)
     }
 
@@ -1048,6 +1315,7 @@ impl GlobalDb {
                 .cloned()
                 .unwrap_or_else(|| "r".to_string()),
             memory_enabled: memory_enabled_from_kv(&kv),
+            embedding: embedding_config_from_kv(&kv),
         })
     }
 
@@ -1694,6 +1962,8 @@ impl GlobalDb {
             rec.created_at = now_ms();
         }
         let conn = lock(&self.conn);
+        // Opportunistically drop already-expired rows before touching memory.
+        let _ = memory_purge_expired_conn(&conn);
         memory_save_conn(&conn, &rec)?;
         Ok(rec)
     }
@@ -1701,16 +1971,47 @@ impl GlobalDb {
     /// Search global (scope="global") memories by keyword, unexpired only.
     pub fn search_global_memory(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>> {
         let conn = lock(&self.conn);
+        let _ = memory_purge_expired_conn(&conn);
         let mut found = memory_search_conn(&conn, query, limit)?;
         // The shared helper returns any scope; keep only global rows here.
         found.retain(|m| m.scope == MEMORY_SCOPE_GLOBAL);
         Ok(found)
     }
 
+    /// Semantic search over global memories using the caller-supplied query
+    /// vector (model id + dimension + values), with lexical fallback. Same
+    /// scope filtering as `search_global_memory`.
+    pub fn search_global_memory_with_vector(
+        &self,
+        query: &str,
+        limit: usize,
+        vector: Option<(&str, usize, &[f32])>,
+    ) -> Result<Vec<MemoryRecord>> {
+        let conn = lock(&self.conn);
+        let _ = memory_purge_expired_conn(&conn);
+        let mut found = memory_search_conn_with_vector(&conn, query, limit, vector)?;
+        found.retain(|m| m.scope == MEMORY_SCOPE_GLOBAL);
+        Ok(found)
+    }
+
+    /// List all unexpired global-scope memories (no keyword filter).
+    pub fn list_global_memory(&self) -> Result<Vec<MemoryRecord>> {
+        let conn = lock(&self.conn);
+        let _ = memory_purge_expired_conn(&conn);
+        memory_list_conn(&conn, Some(MEMORY_SCOPE_GLOBAL))
+    }
+
     /// Delete a global memory by id.
     pub fn delete_global_memory(&self, id: &str) -> Result<bool> {
         let conn = lock(&self.conn);
         memory_delete_conn(&conn, id)
+    }
+
+    /// Physically delete every expired global-scope memory row. Returns the
+    /// number of rows removed (0 when nothing was stale).
+    pub fn purge_expired_global_memory(&self) -> Result<usize> {
+        let conn = lock(&self.conn);
+        memory_purge_expired_conn(&conn)
     }
 }
 
@@ -1754,7 +2055,10 @@ CREATE TABLE IF NOT EXISTS memory (
   session_id  TEXT NOT NULL DEFAULT '',
   created_at  INTEGER NOT NULL,
   expires_at  INTEGER,
-  hits        INTEGER NOT NULL DEFAULT 0
+  hits        INTEGER NOT NULL DEFAULT 0,
+  embedding   BLOB,
+  embedding_model TEXT NOT NULL DEFAULT '',
+  embedding_dim   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory(scope);
 CREATE INDEX IF NOT EXISTS idx_memory_expires ON memory(expires_at);
@@ -1773,9 +2077,21 @@ impl WorkspaceDb {
         let conn = Connection::open(&db_path)
             .with_context(|| format!("open {}", db_path.display()))?;
         conn.execute_batch(SCHEMA_WORKSPACE)?;
+        ensure_memory_embedding_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// A detached handle with no backing database. Used only by silent
+    /// `EventBus` instances that must not touch the store (memory-summary runs).
+    pub fn inert() -> Self {
+        // A private in-memory SQLite connection satisfies the type without any
+        // filesystem or schema side effects. All reads/writes on it go nowhere.
+        let conn = Connection::open_in_memory().expect("open inert sqlite");
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+        }
     }
 
     pub fn list_sessions(&self) -> Result<Vec<SessionMeta>> {
@@ -1994,6 +2310,8 @@ impl WorkspaceDb {
             rec.created_at = now_ms();
         }
         let conn = lock(&self.conn);
+        // Opportunistically drop already-expired rows before touching memory.
+        let _ = memory_purge_expired_conn(&conn);
         memory_save_conn(&conn, &rec)?;
         Ok(rec)
     }
@@ -2001,15 +2319,45 @@ impl WorkspaceDb {
     /// Search workspace (scope="workspace") memories by keyword, unexpired only.
     pub fn search_workspace_memory(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>> {
         let conn = lock(&self.conn);
+        let _ = memory_purge_expired_conn(&conn);
         let mut found = memory_search_conn(&conn, query, limit)?;
         found.retain(|m| m.scope == MEMORY_SCOPE_WORKSPACE);
         Ok(found)
+    }
+
+    /// Semantic search over workspace memories using the caller-supplied query
+    /// vector, with lexical fallback. Same scope filtering as above.
+    pub fn search_workspace_memory_with_vector(
+        &self,
+        query: &str,
+        limit: usize,
+        vector: Option<(&str, usize, &[f32])>,
+    ) -> Result<Vec<MemoryRecord>> {
+        let conn = lock(&self.conn);
+        let _ = memory_purge_expired_conn(&conn);
+        let mut found = memory_search_conn_with_vector(&conn, query, limit, vector)?;
+        found.retain(|m| m.scope == MEMORY_SCOPE_WORKSPACE);
+        Ok(found)
+    }
+
+    /// List all unexpired workspace-scope memories (no keyword filter).
+    pub fn list_workspace_memory(&self) -> Result<Vec<MemoryRecord>> {
+        let conn = lock(&self.conn);
+        let _ = memory_purge_expired_conn(&conn);
+        memory_list_conn(&conn, Some(MEMORY_SCOPE_WORKSPACE))
     }
 
     /// Delete a workspace memory by id.
     pub fn delete_workspace_memory(&self, id: &str) -> Result<bool> {
         let conn = lock(&self.conn);
         memory_delete_conn(&conn, id)
+    }
+
+    /// Physically delete every expired workspace-scope memory row. Returns the
+    /// number of rows removed (0 when nothing was stale).
+    pub fn purge_expired_workspace_memory(&self) -> Result<usize> {
+        let conn = lock(&self.conn);
+        memory_purge_expired_conn(&conn)
     }
 }
 
@@ -2030,6 +2378,9 @@ mod memory_tests {
             );",
         )
         .unwrap();
+        // Same in-place migration the real stores run, so the tests exercise
+        // the actual row layout (embedding BLOB + model + dim).
+        ensure_memory_embedding_columns(&conn).unwrap();
         conn
     }
 
@@ -2045,6 +2396,9 @@ mod memory_tests {
             created_at: 1000,
             expires_at: expires,
             hits: 0,
+            embedding: None,
+            embedding_model: String::new(),
+            embedding_dim: 0,
         }
     }
 
@@ -2116,5 +2470,134 @@ mod memory_tests {
         memory_save_conn(&conn, &r).unwrap();
         let found = memory_search_conn(&conn, "bash", 10).unwrap();
         assert_eq!(found[0].scope, "global");
+    }
+
+    #[test]
+    fn purge_physically_removes_expired_rows() {
+        let conn = test_conn();
+        let now = now_ms();
+        memory_save_conn(&conn, &rec("expired", "过期坑", "bash", Some(now - 1))).unwrap();
+        memory_save_conn(&conn, &rec("alive", "有效坑", "bash", Some(now + 86400000))).unwrap();
+        memory_save_conn(&conn, &rec("forever", "永久坑", "bash", None)).unwrap();
+
+        // 过期行被物理删除，未过期/永久保留。
+        let removed = memory_purge_expired_conn(&conn).unwrap();
+        assert_eq!(removed, 1);
+        let titles: Vec<String> = memory_list_conn(&conn, None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.title)
+            .collect();
+        assert!(titles.contains(&"有效坑".to_string()));
+        assert!(titles.contains(&"永久坑".to_string()));
+        assert!(!titles.contains(&"过期坑".to_string()));
+    }
+
+    #[test]
+    fn search_ranks_by_relevance() {
+        let conn = test_conn();
+        // 强相关：keyword "bash" 命中 prompt。
+        memory_save_conn(&conn, &rec("strong", "bash坑", "bash", None)).unwrap();
+        // 弱相关：keyword 不命中，但 title/body 含 prompt 词 "pip"。
+        let mut weak = rec("weak", "pip 安装慢", "python", None);
+        weak.content = "用 pip 下载包很慢".into();
+        memory_save_conn(&conn, &weak).unwrap();
+        // 无关：无任何重叠。
+        memory_save_conn(&conn, &rec("none", "写rust", "rust", None)).unwrap();
+
+        let found = memory_search_conn(&conn, "bash 和 pip 的坑", 10).unwrap();
+        let titles: Vec<&str> = found.iter().map(|m| m.title.as_str()).collect();
+        // 强相关排最前，弱相关次之，无关的不出现。
+        assert_eq!(titles[0], "bash坑");
+        assert!(titles.contains(&"pip 安装慢"));
+        assert!(!titles.contains(&"写rust"));
+    }
+
+    // A stable fake embedding: three dims, each text maps to a fixed vector so
+    // cosine similarity is deterministic across runs.
+    fn fake_vec(a: f32, b: f32, c: f32) -> Vec<f32> {
+        vec![a, b, c]
+    }
+
+    fn rec_with_vec(id: &str, title: &str, kw: &str, model: &str, dim: usize, v: Vec<f32>) -> MemoryRecord {
+        let mut r = rec(id, title, kw, None);
+        r.embedding = Some(v);
+        r.embedding_model = model.into();
+        r.embedding_dim = dim;
+        r
+    }
+
+    #[test]
+    fn embedding_blob_roundtrips() {
+        let conn = test_conn();
+        let v = fake_vec(0.1, -0.2, 0.3);
+        memory_save_conn(&conn, &rec_with_vec("m1", "坑", "bash", "qwen3-vl-8b", 3, v.clone())).unwrap();
+        let rows = memory_list_conn(&conn, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].embedding_model, "qwen3-vl-8b");
+        assert_eq!(rows[0].embedding_dim, 3);
+        let got = rows[0].embedding.as_ref().unwrap();
+        for i in 0..3 {
+            assert!((got[i] - v[i]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn vector_search_ranks_semantically() {
+        let conn = test_conn();
+        // Query vector points at "bash" memory; "rust" memory is orthogonal.
+        memory_save_conn(&conn, &rec_with_vec("bash", "bash坑", "bash", "m", 3, fake_vec(1.0, 0.0, 0.0))).unwrap();
+        memory_save_conn(&conn, &rec_with_vec("rust", "rust记忆", "rust", "m", 3, fake_vec(0.0, 1.0, 0.0))).unwrap();
+
+        let q = fake_vec(1.0, 0.0, 0.0);
+        let found = memory_search_conn_with_vector(&conn, "任意", 10, Some(("m", 3, &q))).unwrap();
+        let titles: Vec<&str> = found.iter().map(|m| m.title.as_str()).collect();
+        assert_eq!(titles[0], "bash坑");
+        assert!(!titles.contains(&"rust记忆"), "正交向量不应召回");
+    }
+
+    #[test]
+    fn vector_from_other_model_is_ignored() {
+        let conn = test_conn();
+        // Same geometry but stored under a different model id -> never compared.
+        memory_save_conn(&conn, &rec_with_vec("m1", "其他模型", "x", "model-b", 3, fake_vec(1.0, 0.0, 0.0))).unwrap();
+        let q = fake_vec(1.0, 0.0, 0.0);
+        // Semantic pass finds nothing comparable -> falls back to lexical;
+        // "任意" shares no keyword so nothing is recalled.
+        let found = memory_search_conn_with_vector(&conn, "完全无关词", 10, Some(("model-a", 3, &q))).unwrap();
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn vector_from_other_dimension_is_ignored() {
+        let conn = test_conn();
+        // Stored as dim-3, query is dim-2 -> not comparable, no mis-comparison.
+        memory_save_conn(&conn, &rec_with_vec("m1", "三维记忆", "x", "m", 3, fake_vec(1.0, 0.0, 0.0))).unwrap();
+        let q = vec![1.0, 0.0];
+        let found = memory_search_conn_with_vector(&conn, "完全无关词", 10, Some(("m", 2, &q))).unwrap();
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn corrupt_blob_drops_vector() {
+        let conn = test_conn();
+        // Manually insert a blob whose length disagrees with embedding_dim.
+        conn.execute(
+            "INSERT INTO memory (id,scope,kind,title,content,keywords,session_id,created_at,expires_at,hits,embedding,embedding_model,embedding_dim)
+             VALUES ('bad','workspace','pitfall','坏向量','c','bash','s',1000,NULL,0,X'0102','m',3)",
+            [],
+        ).unwrap();
+        let rows = memory_list_conn(&conn, None).unwrap();
+        assert!(rows[0].embedding.is_none(), "长度不符应丢弃向量");
+    }
+
+    #[test]
+    fn lexical_fallback_when_no_vector_matches() {
+        let conn = test_conn();
+        // Memories have no vectors at all; keyword scorer must still work.
+        memory_save_conn(&conn, &rec("m1", "bash坑", "bash,windows", None)).unwrap();
+        let q = vec![0.0, 0.0, 0.0];
+        let found = memory_search_conn_with_vector(&conn, "bash", 10, Some(("m", 3, &q))).unwrap();
+        assert_eq!(found[0].title, "bash坑");
     }
 }
