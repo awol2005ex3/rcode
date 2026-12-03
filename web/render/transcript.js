@@ -52,14 +52,32 @@ function streamingMd() {
 /// Live reasoning block in the chat stream. <details> keeps long thinking
 /// collapsible once it finishes; while streaming it stays open and grows in
 /// place (textContent only, so reasoning text is never parsed as HTML).
+///
+/// Interleaving guard: a reasoning model may alternate thinking and prose within
+/// one turn (think → talk → think again), so thinking_delta can arrive again
+/// AFTER a reply block is already on screen. Because the chat appends strictly
+/// top-to-bottom, the previous thinking card now sits ABOVE that prose; blindly
+/// reusing it (the old `isConnected` check) would append the new thinking into
+/// that stale card and make the reasoning appear BELOW the answer it precedes.
+/// So every thinking card is pinned to a "thinking segment" number that
+/// `message_start` advances. Deltas within one segment reuse the card; once the
+/// segment advances, a fresh card is opened at the bottom.
+function assistantProseSeq() {
+  if (typeof S.assistantStreamCount !== 'number') S.assistantStreamCount = 0;
+  return S.assistantStreamCount;
+}
+
 function showThinking(delta) {
-  if (!S.thinkingCard || !S.thinkingCard.isConnected) {
-    const node = appendHtml(
+  const proseSeq = assistantProseSeq();
+  if (!(S.thinkingCard && S.thinkingCard._seg === proseSeq)) {
+    // First delta of a new segment (or a segment newer than the open card):
+    // open a fresh card so it lands after any prose already on screen.
+    S.thinkingCard = appendHtml(
       `<details class="think-card" open>
         <summary><span class="think-who">RCODE · 思考过程</span><span class="think-state">进行中…</span></summary>
         <div class="think-body"><pre></pre></div>
       </details>`, 'msg msg-thinking');
-    S.thinkingCard = node;
+    S.thinkingCard._seg = proseSeq;
   }
   const pre = S.thinkingCard.querySelector('pre');
   if (pre) pre.textContent = (pre.textContent || '') + delta;
@@ -204,6 +222,11 @@ function applyEvent(event) {
       if (p.kind === 'assistant') {
         // A reasoning block, if any, is complete once prose starts.
         endThinking();
+        // Advance the prose-stream counter so a later thinking block in this
+        // same turn (think → talk → think again) opens a NEW card below this
+        // reply instead of reusing the card that sits above it.
+        if (typeof S.assistantStreamCount !== 'number') S.assistantStreamCount = 0;
+        S.assistantStreamCount += 1;
         const node = appendHtml(
           `<div class="who">rcode</div><div class="md"><span class="caret"></span></div>`,
           'msg msg-assistant');

@@ -305,6 +305,7 @@ async function selectSession(id) {
   S.todos = []; S.todoCard = null; S.questions = new Map();
   renderTodosPane();
   S.trace = []; S.traceIndex = new Map(); S.thinkingEntry = null; S.thinkingCard = null;
+  S.assistantStreamCount = 0;
   S.traceRendered = 0;
   S.buildServers = new Map(); S.buildErrors = []; S.buildAt = 0;
   S.contextStats = null;
