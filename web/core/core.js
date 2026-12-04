@@ -13,6 +13,11 @@ const EVENT_KINDS = [
   'approval_request', 'approval_resolved', 'diff', 'agent_end', 'error', 'cancelled',
   'agents_loaded', 'replay_end', 'compaction', 'forked',
   'todo_update', 'question_request', 'question_resolved',
+  // Memory lifecycle: save / recall / delete are surfaced as timeline rows.
+  // They must be listed here or the SSE subscription never forwards them to
+  // applyEvent(), leaving the timeline silent even though the backend logged
+  // the event to the `events` table.
+  'memory_saved', 'memory_recalled', 'memory_deleted',
 ];
 
 const EMPTY_HTML = `
