@@ -370,6 +370,26 @@ function bindImageAttach() {
     stageImages(input.files);
     input.value = '';
   };
+  // Clipboard screenshots (Win+Shift+S / "Copy Image") arrive as file items on
+  // the textarea's paste event — a <input type=file> can never receive them.
+  // Reuse the same staging path as the picker/drop so previews and payloads stay
+  // identical. Deliberately don't preventDefault: if the clipboard also carries
+  // text, let the browser paste it normally; an image-only paste is a no-op for
+  // a plain textarea anyway.
+  const prompt = $('#prompt');
+  if (prompt) {
+    prompt.addEventListener('paste', (e) => {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const files = [];
+      Array.from(items).forEach((item) => {
+        if (item.kind !== 'file' || !item.type.startsWith('image/')) return;
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      });
+      if (files.length) stageImages(files);
+    });
+  }
 }
 
 async function sendPrompt() {
