@@ -184,6 +184,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - **普通用户的工作区锁定在 `<系统临时目录>/<用户名>/workspace`**，忽略全局 active workspace，首次访问自动建目录并注册到工作区表；admin 仍用配置的活动工作区。
 - **会话按 owner 隔离，admin 也不例外**：`session_owner` 表记录每个会话的创建者，列表、重命名、删除、发消息、SSE、导出、diff、统计等全部校验归属；跨用户访问返回 `403`。开启登录前创建的无主会话在开启后对所有人都不可见。
 - **`~/.agents` / 工作区 `.agents` 下的技能与 MCP server 对所有人生效**（不可按用户授权）：普通用户在「能力」面板也能看到 `/root/.agents/mcp.json` 的 server，并可展开列出其工具（`GET /api/agents`、`POST /api/agents/mcp-tools` 均可调用）。只有管理面板录入（config.sqlite）的 MCP / 技能需要按用户授权后才对普通用户生效。
+- **工作区库里的 MCP / 技能对该工作区的所有会话生效**，普通用户只读可见；仅 admin 能把卡片转入版本管理、启用/禁用、回滚（接口挂在 `/api/capabilities/workspace/` 下，由 admin-only 中间件保护）。卡片转入后工作区库条目会遮蔽同名 `.agents` 文件条目；全局托管库仍低于 `.agents` 文件。
 - 未登录访问受保护 API 返回 `401`，前端自动弹出登录遮罩。
 
 后端实现在 `src/auth.rs`（票据 / 密码 / CAS 客户端）与 `src/api.rs`（`auth_gate` 中间件 + `/api/auth/*` 路由），前端在 `web/login.js` + 设置面板「登录」标签。
@@ -242,11 +243,30 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 > MCP server 以宿主用户权限运行、没有沙箱，只连接可信来源。stdio 首轮握手最多等 `max(connect_timeout_secs, 60)` 秒，`tools/call` 单次 120 秒。每个会话各自建立连接。
 
+## 工作区 MCP / 技能（工作区库，管理员）
+
+除了全局 `config.sqlite` 的托管登记，每个工作区还能在自己的 `<工作区>/.rcode/workspace.sqlite` 里保存一套 MCP / 技能定义。表结构与全局托管库同构并且**同样做版本管理**：
+
+| 表 | 关键列 |
+| --- | --- |
+| `mcp` | `id`, `name`(唯一), `config`, `enabled`, `active_version`, `source`, `created_at`, `updated_at` |
+| `mcp_versions` / `mcp_version_config` | `mcp_id`, `version`, `note`, `created_at`, `created_by` / `config` |
+| `skills` | `id`, `name`(唯一), `description`, `body`, `dir`, `enabled`, `active_version`, `source`, 时间戳 |
+| `skill_versions` / `skill_version_body` | `skill_id`, `version`, `note`, `created_at`, `created_by` / `body` |
+
+只有**内容变更**（卡片转入、导入、编辑、回滚）才生成新版本快照；**启用/禁用只翻转 `enabled` 标记，不递增版本号**。回滚会**再创建一个指向旧内容的新版本**，历史记录不丢失。技能正文存进 `body`，`dir` 指向工作区库自己的 `<工作区>/.rcode/capabilities/skills/<name>/` —— 转入/导入时会把原技能目录（深度 2、最多 40 个文件、单文件 ≤256 KiB，跳过 `.git`/`node_modules`/`target`）复制过去，再从 `.agents/skills` 删除原目录或 `<name>.md`。所以多文件技能转入后仍可用 `load_skill {"name":"...","file":"..."}` 读取附带文件，且这些副本在文件树中不可见（`.rcode` 是忽略目录）。
+
+管理员在右侧「能力」面板里**直接点击某张技能 / MCP 卡片上的「转入版本管理」**，就能把这一个条目复制进工作区库并生成 v1 快照；转入后该卡片的来源显示为「工作区数据库」，出现 `vN` 版本号，并提供「版本 / 禁用」按钮，可以在同一面板里看历史、预览对比并回滚。顶部只保留一条细状态栏和两个「导入全部」按钮，不再有单独的窄列表。普通用户看不到这些管理操作，但只读卡片会显示工作区库来源与禁用状态。
+
+优先级：工作区库条目（转入后）> `.agents` 文件 > 全局托管库。也就是说转入后由数据库版本接管，同名文件不再覆盖它；禁用工作区库条目会同时遮蔽同名文件条目。MCP 转入/导入成功后会**把该条目从 `.agents/mcp.json` 中删除**，并且不把文件里的 `disabled` 带进数据库——启停完全由工作区库的 `enabled` 控制，不会出现文件里 `disabled: true` 导致永远无法启用的情况。技能转入/导入同样会删除 `.agents/skills` 里的源目录或 `<name>.md`，但先把附带文件复制到 `.rcode` 下。批量导入仍按名称去重、不覆盖已有条目。
+
+> 工作区能力的变更只让**该工作区**的缓存 Agent 失效；其他工作区的会话不受影响。
+
 ## 数据与存储
 
 ```
-<用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / config
-<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages
+<用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / config / mcp / mcp_versions / skills / skill_versions
+<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / mcp(+版本) / skills(+版本)
 <工作区 B>/.rcode/workspace.sqlite
 ```
 
@@ -276,6 +296,13 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | GET | `/api/agents` | 静态发现：两个 `.agents` 根目录、内置工具清单（名称 / 描述 / 是否需审批）、技能清单、MCP server 配置（脱敏）与解析错误；**不启动** MCP 进程 |
 | POST | `/api/agents` | 使所有会话的缓存 Agent 失效，下一次提问重新扫描 `.agents` 并连接 MCP |
 | POST | `/api/agents/mcp-tools` | 按需列出单个 MCP server 的工具 `{"name":"..."}`；**会实际连接**（stdio 起子进程 / HTTP 建会话），列出后立即断开。能力面板展开 MCP 行时调用 |
+| GET | `/api/capabilities/workspace/mcp` / `/skills` | 仅 admin：列出当前工作区的 MCP / 技能定义（`env`/`headers` 脱敏，技能正文不回显） |
+| POST | `/api/capabilities/workspace/import-one` | 仅 admin：`{"kind":"mcp"\|"skills","name":"...","path":"<SKILL.md 路径>"}`；把能力面板上点击的单个条目转入工作区库并生成 v1，卡片随后显示「工作区数据库 · v1」 |
+| POST | `/api/capabilities/workspace/import` | 仅 admin：`{"kind":"mcp"\|"skills"}`，把工作区 `.agents` 定义批量导入工作区库（按名去重），返回 `{added, skipped, errors}` |
+| POST | `/api/capabilities/workspace/toggle` | 仅 admin：`{"kind","id","enabled"}`；切换生成新版本并让该工作区缓存失效 |
+| DELETE | `/api/capabilities/workspace/{kind}/{id}` | 仅 admin：删除工作区能力及其全部版本 |
+| GET | `/api/capabilities/workspace/{kind}/{id}/versions[/{version}]` | 仅 admin：版本列表 / 单个快照（MCP 配置脱敏，技能返回 `body`） |
+| POST | `/api/capabilities/workspace/{kind}/{id}/rollback` | 仅 admin：`{"version":N}`；创建新版本指向旧内容，历史保留 |
 | POST | `/api/workspaces/{id}/activate` | 切换当前工作区 |
 | GET | `/api/sessions` | 按工作区分组的会话列表 `{ groups, active_workspace_id }`；每个会话额外带 `running` 标志（当前 Agent 是否正在运行，来自内存状态） |
 | POST | `/api/sessions` | 在**当前工作区**新建会话，body 可选 `{"title":"..."}` |

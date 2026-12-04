@@ -984,13 +984,27 @@ async function saveManagedCard(kind, idx) {
   }
 }
 
-async function openVersionPanel(kind, idx) {
-  const list = kind === 'mcp' ? S.managed.mcp : S.managed.skills;
+/// Base path for a capability's version endpoints. Workspace entries live in
+/// workspace.sqlite under /api/capabilities/workspace; global entries in
+/// config.sqlite under /api/capabilities. Both expose the same version shape.
+function versionBase(p) {
+  const prefix = p.scope === 'workspace' ? '/api/capabilities/workspace' : '/api/capabilities';
+  // The global settings list calls the skill kind "skill" (singular) while the
+  // REST segment is "skills"; workspace lists already use the plural form.
+  const seg = p.scope === 'workspace' ? p.kind : (p.kind === 'mcp' ? 'mcp' : 'skills');
+  return `${prefix}/${seg}/${p.item.id}`;
+}
+
+async function openVersionPanel(kind, idx, scope = 'global') {
+  const list = scope === 'workspace'
+    ? ((S.workspaceCaps || {})[kind] || [])
+    : (kind === 'mcp' ? S.managed.mcp : S.managed.skills);
   const item = list[idx];
   if (!item || !item.id) return;
   try {
-    const r = await api(`/api/capabilities/${kind}/${item.id}/versions`);
-    S.versionPanel = { kind, item, versions: r.versions || [] };
+    const p = { kind, item, scope };
+    const r = await api(`${versionBase(p)}/versions`);
+    S.versionPanel = { kind, item, scope, versions: r.versions || [] };
     renderVersionPanel();
   } catch (err) {
     appendNote(`读取版本历史失败：${err.message}`, 'error');
@@ -1035,19 +1049,25 @@ function renderVersionPanel() {
     renderVersionPanel();
   };
   el.querySelectorAll('[data-act=preview]').forEach((btn) => {
-    btn.onclick = () => previewVersion(p.kind, p.item.id, Number(btn.dataset.v));
+    btn.onclick = () => previewVersion(p, Number(btn.dataset.v));
   });
   el.querySelectorAll('[data-act=rollback]').forEach((btn) => {
     btn.onclick = async () => {
       const v = Number(btn.dataset.v);
       if (!confirm(`回滚到 v${v}？将创建一个指向该版本内容的新版本，历史保留`)) return;
       try {
-        await api(`/api/capabilities/${p.kind}/${p.item.id}/rollback`, {
+        await api(`${versionBase(p)}/rollback`, {
           method: 'POST',
           body: JSON.stringify({ version: v }),
         });
         appendNote(`已回滚到 v${v}`);
-        if (p.kind === 'mcp') await loadManagedMcp(); else await loadManagedSkills();
+        if (p.scope === 'workspace') {
+          await loadWorkspaceCapabilities();
+        } else if (p.kind === 'mcp') {
+          await loadManagedMcp();
+        } else {
+          await loadManagedSkills();
+        }
         await loadCapabilities();
         S.versionPanel = null;
         renderVersionPanel();
@@ -1059,12 +1079,12 @@ function renderVersionPanel() {
   $('#vp-diff').onclick = () => diffVersions(p);
 }
 
-async function previewVersion(kind, id, v) {
+async function previewVersion(p, v) {
   try {
-    const r = await api(`/api/capabilities/${kind}/${id}/versions/${v}`);
+    const r = await api(`${versionBase(p)}/versions/${v}`);
     const el = $('#vp-diff-out');
     if (!el) return;
-    if (kind === 'mcp') {
+    if (p.kind === 'mcp') {
       el.innerHTML = `<h4>v${v} 配置</h4><pre>${esc(JSON.stringify(r.config || {}, null, 2))}</pre>`;
     } else {
       el.innerHTML = `<h4>v${v} SKILL.md</h4><pre>${esc(r.body || '')}</pre>`;
@@ -1087,8 +1107,8 @@ async function diffVersions(p) {
   }
   try {
     const [a, b] = await Promise.all([
-      api(`/api/capabilities/${p.kind}/${p.item.id}/versions/${base}`),
-      api(`/api/capabilities/${p.kind}/${p.item.id}/versions/${cmp}`),
+      api(`${versionBase(p)}/versions/${base}`),
+      api(`${versionBase(p)}/versions/${cmp}`),
     ]);
     const textA = p.kind === 'mcp' ? JSON.stringify(a.config || {}, null, 2) : (a.body || '');
     const textB = p.kind === 'mcp' ? JSON.stringify(b.config || {}, null, 2) : (b.body || '');

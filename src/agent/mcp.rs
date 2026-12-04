@@ -140,13 +140,36 @@ pub fn load_configs_with_managed(
             configs.into_iter().map(|c| (c.name.clone(), c)).collect();
         (map, errs)
     };
-    for entry in managed {
+    // Workspace-DB entries shadow `.agents` files of the same name: once an
+    // admin "converts" a card, the DB becomes authoritative for that server.
+    // The global config.sqlite registry still stays below `.agents` files.
+    for entry in managed.iter().filter(|e| e.source == "ws-db") {
         if !entry.enabled {
+            by_name.remove(&entry.name);
             continue;
         }
-        // Managed rows are only reachable when the same name isn't already
-        // provided by a `.agents` file (those win, matching invariant 23).
-        if by_name.contains_key(&entry.name) {
+        let mut entry_errors = Vec::new();
+        match parse_server_object(&entry.name, "ws-db", &entry.config, &mut entry_errors) {
+            Some(transport) => {
+                by_name.insert(
+                    entry.name.clone(),
+                    ServerConfig {
+                        name: entry.name.clone(),
+                        source: "ws-db",
+                        // The DB's `enabled` column is the only on/off switch.
+                        // Ignore a stale `disabled` flag from an early import.
+                        disabled: false,
+                        transport,
+                    },
+                );
+            }
+            None => {
+                errors.push(format!("MCP `{}` 配置缺少 command 或 url，已跳过", entry.name));
+            }
+        }
+    }
+    for entry in managed.iter().filter(|e| e.source != "ws-db") {
+        if !entry.enabled || by_name.contains_key(&entry.name) {
             continue;
         }
         let mut entry_errors = Vec::new();
@@ -929,13 +952,16 @@ pub async fn connect_servers_with_managed(
 pub async fn list_server_tools(
     workspace: &Path,
     server: &str,
+    managed: &[crate::protocol::McpEntry],
     timeout: Duration,
 ) -> Result<Vec<Value>, String> {
-    let (configs, _) = load_configs(workspace);
+    // Include DB-backed servers: a card converted into the workspace DB no
+    // longer has a `.agents/mcp.json` entry to probe.
+    let (configs, _) = load_configs_with_managed(workspace, managed);
     let config = configs
-        .into_iter()
-        .find(|config| config.name == server)
-        .ok_or_else(|| format!("MCP `{server}` 未在 mcp.json 中配置"))?;
+        .get(server)
+        .cloned()
+        .ok_or_else(|| format!("MCP `{server}` 未在 mcp.json 或工作区数据库中配置"))?;
     if config.disabled {
         return Err(format!("MCP `{server}` 已禁用，启用后再试"));
     }

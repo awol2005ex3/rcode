@@ -32,7 +32,9 @@ use crate::protocol::{
     ForkSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery,
-    GrantBody, McpUpsertBody, PathBody, PathQuery, PromptRequest, PromptImage, RenameSessionRequest,
+    CapabilityImportBody, CapabilityImportOneBody, CapabilityToggleBody, GrantBody, McpUpsertBody,
+    PathBody, PathQuery,
+    PromptRequest, PromptImage, RenameSessionRequest,
     RollbackBody, SessionMeta, SettingsPatch, SettingsView, SinceQuery, SkillUpsertBody, UploadIdBody,
     UploadInitBody, WireEvent, clamp_compaction_ratio, clamp_max_tokens, clamp_retry_attempts,
     clamp_retry_interval_secs, clamp_timeout_secs, now_ms,
@@ -75,6 +77,31 @@ impl AppState {
 
     pub async fn workspace_db(&self, id: &str) -> Option<Arc<WorkspaceDb>> {
         self.workspaces.read().await.get(id).cloned()
+    }
+
+    /// Workspace root together with its DB handle. Used by workspace-scoped
+    /// capability handlers: admin manages the active workspace, while a regular
+    /// user is pinned to the temp workspace created by `workspace_for`.
+    pub async fn workspace_db_for(&self, user: &Principal) -> anyhow::Result<(PathBuf, Arc<WorkspaceDb>)> {
+        let path = self.workspace_for(user).await?;
+        let enforced = self.auth.read().await.enabled;
+        let id = if !enforced || user.is_admin() {
+            // Admin runs on the active workspace; taking its id avoids false
+            // negatives from path spellings (separators, trailing slash, ...).
+            self.global.active_ids()?.1
+        } else {
+            self.global
+                .workspaces()?
+                .into_iter()
+                .find(|w| PathBuf::from(&w.path) == path)
+                .map(|w| w.id)
+                .ok_or_else(|| anyhow!("工作区未在配置中注册：{}", path.display()))?
+        };
+        let db = self
+            .workspace_db(&id)
+            .await
+            .ok_or_else(|| anyhow!("工作区数据库未打开：{}", id))?;
+        Ok((path, db))
     }
 
     /// Admin runs on the globally active model/role; a CAS user runs on the
@@ -234,6 +261,17 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/capabilities/skills/{id}/versions/{version}", axum::routing::get(get_skill_version))
         .route("/api/capabilities/skills/{id}/rollback", axum::routing::post(rollback_managed_skill))
         .route("/api/capabilities/grants", axum::routing::get(list_grants).post(set_grant))
+        // Workspace-scoped capabilities. Kept under /api/capabilities/ so the
+        // existing admin-only auth_gate rule covers them automatically.
+        .route("/api/capabilities/workspace/mcp", axum::routing::get(list_workspace_mcp))
+        .route("/api/capabilities/workspace/skills", axum::routing::get(list_workspace_skills))
+        .route("/api/capabilities/workspace/toggle", axum::routing::post(toggle_workspace_capability))
+        .route("/api/capabilities/workspace/import", axum::routing::post(import_workspace_capabilities))
+        .route("/api/capabilities/workspace/import-one", axum::routing::post(import_one_workspace_capability))
+        .route("/api/capabilities/workspace/{kind}/{id}", axum::routing::delete(delete_workspace_capability))
+        .route("/api/capabilities/workspace/{kind}/{id}/versions", axum::routing::get(workspace_cap_versions))
+        .route("/api/capabilities/workspace/{kind}/{id}/versions/{version}", axum::routing::get(workspace_cap_version))
+        .route("/api/capabilities/workspace/{kind}/{id}/rollback", axum::routing::post(workspace_cap_rollback))
         .route("/api/plugins", get(get_plugins))
         .route("/api/plugins/asset", get(get_plugin_asset))
         .route(
@@ -1543,15 +1581,113 @@ async fn get_plugin_asset(
 
 async fn get_agents(State(state): State<SharedState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     let workspace = state.workspace_for(&user.0).await?;
+    // A missing workspace DB is not fatal to the read-only panel: fall back to
+    // the file-based picture rather than blanking the whole capabilities view.
+    let (ws_mcp, ws_skills) = match state.workspace_db_for(&user.0).await {
+        Ok((_, db)) => (
+            db.ws_mcp_list().unwrap_or_default(),
+            db.ws_skill_list().unwrap_or_default(),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
     // Managed (config.sqlite) skills this identity may see: admins / auth-off
-    // see every enabled one, regular users only those granted. They are merged
-    // into the capabilities report so an imported-and-authorised skill shows up
-    // in the panel (mirrors what the Agent actually loads).
-    let visible_skills = visible_managed_skills(&state, &user.0).await;
+    // see every enabled one, regular users only those granted. Workspace-DB
+    // skills apply to every session in that workspace, so they are always
+    // merged in — mirroring what the Agent actually loads.
+    let mut visible_skills = visible_managed_skills(&state, &user.0).await;
+    for entry in ws_skills.iter().filter(|e| e.enabled) {
+        let dir = PathBuf::from(&entry.dir);
+        visible_skills.push(crate::skills::Skill {
+            name: entry.name.clone(),
+            description: entry.description.clone(),
+            body: entry.body.clone(),
+            dir: dir.clone(),
+            file: dir.join("SKILL.md"),
+            source: "ws-db",
+        });
+    }
+    let enforced = state.auth.read().await.enabled;
+    let is_admin = !enforced || user.0.is_admin();
     let mut report = crate::capabilities::report(&workspace, &visible_skills);
+
+    // Annotate workspace-DB cards with their version so the skills/MCP cards
+    // can show "工作区数据库 · vN" after an item is converted from a card.
+    if let Some(list) = report.get_mut("skills").and_then(Value::as_array_mut) {
+        for card in list.iter_mut() {
+            if let Some(entry) = ws_skills
+                .iter()
+                .find(|e| e.name == card.get("name").and_then(Value::as_str).unwrap_or_default())
+            {
+                card["source"] = json!("ws-db");
+                if is_admin {
+                    card["id"] = json!(entry.id);
+                    card["version"] = json!(entry.active_version);
+                }
+            }
+        }
+        // Disabled rows are not merged into the catalogue; append them so the
+        // panel still shows them as "已禁用" rather than hiding their existence.
+        for entry in ws_skills.iter().filter(|e| !e.enabled) {
+            if list.iter().any(|c| {
+                c.get("name").and_then(Value::as_str) == Some(entry.name.as_str())
+            }) {
+                continue;
+            }
+            let mut card = json!({
+                "name": entry.name,
+                "description": entry.description,
+                "source": "ws-db",
+                "path": entry.dir,
+                "disabled": true,
+            });
+            if is_admin {
+                card["id"] = json!(entry.id);
+                card["version"] = json!(entry.active_version);
+            }
+            list.push(card);
+        }
+    }
+
+    // Workspace-DB servers shadow same-named `.agents` ones. Drop the file card
+    // before appending the DB row so the admin sees one authoritative card.
+    if let Some(list) = report.get_mut("mcp_servers").and_then(Value::as_array_mut) {
+        list.retain(|card| {
+            let name = card.get("name").and_then(Value::as_str).unwrap_or_default();
+            !ws_mcp.iter().any(|e| e.name == name)
+        });
+        for entry in &ws_mcp {
+            let transport = if entry.config.get("url").and_then(Value::as_str).is_some() {
+                "HTTP"
+            } else if entry.config.get("command").and_then(Value::as_str).is_some() {
+                "STDIO"
+            } else {
+                "?"
+            };
+            let mut card = json!({
+                "name": entry.name,
+                "source": "ws-db",
+                "transport": transport,
+                "disabled": !entry.enabled,
+                "enabled": entry.enabled,
+            });
+            if is_admin {
+                card["id"] = json!(entry.id);
+                card["version"] = json!(entry.active_version);
+            }
+            list.push(card);
+        }
+    }
+
     // Filter the report for regular users: only the managed MCP servers they've
     // been granted show up (managed skills were already scoped above).
     filter_report_for_user(&state, &user.0, &mut report).await;
+    // Management payload is admin-only; regular users never see ids/flags.
+    if is_admin {
+        report["workspace_capabilities"] = json!({
+            "mcp": ws_mcp.iter().map(workspace_cap_view).collect::<Vec<_>>(),
+            "skills": ws_skills.iter().map(workspace_skill_view).collect::<Vec<_>>(),
+        });
+    }
     Ok(Json(report))
 }
 
@@ -1608,10 +1744,43 @@ async fn list_mcp_tools(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("缺少 name 参数"))?
         .to_string();
-    let workspace = state.workspace_for(&user.0).await?;
+    let (workspace, db) = state.workspace_db_for(&user.0).await?;
+    let ws_entries = db.ws_mcp_list().unwrap_or_default();
+    if ws_entries.iter().any(|e| e.name == name && !e.enabled) {
+        return Err(ApiError::bad(anyhow!("MCP `{name}` 已禁用，启用后再试")));
+    }
+    // Reuse the same merge as an Agent build: workspace DB first, then the
+    // global registry entries this identity is allowed to use.
+    let mut managed: Vec<crate::protocol::McpEntry> = ws_entries
+        .into_iter()
+        .filter(|e| e.enabled)
+        .map(|e| crate::protocol::McpEntry {
+            id: e.id,
+            name: e.name,
+            config: e.config,
+            source: "ws-db".to_string(),
+            enabled: true,
+            active_version: e.active_version,
+            updated_at: e.updated_at,
+        })
+        .collect();
+    let enforced = state.auth.read().await.enabled;
+    let is_admin = !enforced || user.0.is_admin();
+    let allowed = state
+        .global
+        .grants_for_user(&user.0.username, "mcp")
+        .unwrap_or_default();
+    managed.extend(
+        state
+            .global
+            .mcp_list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.enabled && (is_admin || allowed.iter().any(|id| id == &m.id))),
+    );
     let cfg = state.config.read().await.clone();
     let timeout = Duration::from_secs(cfg.connect_timeout_secs.max(60));
-    let tools = crate::mcp::list_server_tools(&workspace, &name, timeout)
+    let tools = crate::mcp::list_server_tools(&workspace, &name, &managed, timeout)
         .await
         .map_err(anyhow::Error::msg)?;
     Ok(Json(json!({ "name": name, "tools": tools })))
@@ -1641,7 +1810,7 @@ async fn filter_report_for_user(state: &SharedState, user: &Principal, report: &
             // server, hiding mcp.json tools (e.g. ~/.agents/mcp.json) from
             // non-admin users in the capabilities panel.
             let source = v.get("source").and_then(Value::as_str).unwrap_or_default();
-            if source == "user" || source == "workspace" {
+            if source == "user" || source == "workspace" || source == "ws-db" {
                 return true;
             }
             let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -1946,6 +2115,625 @@ async fn set_grant(
     for session in sessions.values() {
         session.invalidate().await;
     }
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
+// workspace-scoped capabilities (workspace.sqlite `mcp` / `skills`)
+// ---------------------------------------------------------------------------
+
+/// Drop cached Agents belonging to one workspace only. Agents in other
+/// workspaces keep their tool set (invariant 18: a session is pinned to the
+/// workspace it was created in).
+async fn invalidate_workspace_sessions(state: &SharedState, workspace: &std::path::Path) {
+    let sessions = state.sessions.read().await;
+    for session in sessions.values() {
+        if session.workspace_path == workspace {
+            session.invalidate().await;
+        }
+    }
+}
+
+fn workspace_cap_view(entry: &crate::protocol::WorkspaceMcpEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "name": entry.name,
+        "config": redact_mcp_config(&entry.config),
+        "enabled": entry.enabled,
+        "active_version": entry.active_version,
+        "source": entry.source,
+        "updated_at": entry.updated_at,
+    })
+}
+
+fn workspace_skill_view(entry: &crate::protocol::WorkspaceSkillEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "name": entry.name,
+        "description": entry.description,
+        "dir": entry.dir,
+        "enabled": entry.enabled,
+        "active_version": entry.active_version,
+        "source": entry.source,
+        "updated_at": entry.updated_at,
+    })
+}
+
+async fn list_workspace_mcp(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let items: Vec<Value> = db.ws_mcp_list()?.iter().map(workspace_cap_view).collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn list_workspace_skills(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let items: Vec<Value> = db.ws_skill_list()?.iter().map(workspace_skill_view).collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn toggle_workspace_capability(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Json(body): Json<CapabilityToggleBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(body.kind.as_str(), "mcp" | "skills") {
+        return Err(ApiError::bad(anyhow!("kind 必须是 mcp 或 skills")));
+    }
+    let (workspace, db) = state.workspace_db_for(&user.0).await?;
+    let changed = if body.kind == "mcp" {
+        db.ws_mcp_set_enabled(&body.id, body.enabled)?
+    } else {
+        db.ws_skill_set_enabled(&body.id, body.enabled)?
+    };
+    if !changed {
+        return Err(ApiError::bad(anyhow!("工作区能力 {} 不存在", body.id)));
+    }
+    invalidate_workspace_sessions(&state, &workspace).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_workspace_capability(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Path((kind, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(kind.as_str(), "mcp" | "skills") {
+        return Err(ApiError::bad(anyhow!("kind 必须是 mcp 或 skills")));
+    }
+    let (workspace, db) = state.workspace_db_for(&user.0).await?;
+    let changed = if kind == "mcp" {
+        db.ws_mcp_delete(&id)?
+    } else {
+        db.ws_skill_delete(&id)?
+    };
+    if !changed {
+        return Err(ApiError::bad(anyhow!("工作区能力 {id} 不存在")));
+    }
+    invalidate_workspace_sessions(&state, &workspace).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The DB owns the runtime on/off state via its `enabled` column, so a `disabled`
+/// flag copied from `.agents/mcp.json` would pin the server off forever.
+fn mcp_config_for_db(config: &Value) -> Value {
+    let mut out = config.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("disabled");
+    }
+    out
+}
+
+/// After a server is moved into the workspace DB, delete it from every
+/// `.agents/mcp.json` root. Keeping the file copy would leave a second source
+/// of truth (and its stale `disabled` flag) alongside the versioned row.
+fn remove_mcp_definition(workspace: &std::path::Path, name: &str) -> anyhow::Result<()> {
+    for (root, _kind) in crate::skills::roots(workspace) {
+        let path = root.join("mcp.json");
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(mut doc) = serde_json::from_str::<Value>(&text) else { continue };
+        let mut changed = false;
+        if let Some(obj) = doc.as_object_mut() {
+            if let Some(servers) = obj.get_mut("mcpServers").and_then(Value::as_object_mut) {
+                changed = servers.remove(name).is_some();
+            } else {
+                changed = obj.remove(name).is_some();
+            }
+        }
+        if changed {
+            let pretty = serde_json::to_string_pretty(&doc)?;
+            std::fs::write(&path, pretty)
+                .map_err(|err| anyhow!("写回 {} 失败：{err}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Skill names come from frontmatter; keep them to one safe path component
+/// when used as a directory name under `.rcode/capabilities/skills`.
+fn safe_skill_dir_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c.is_alphabetic() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "skill".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Copy a skill's bundled files next to its DB row. `load_skill` lists files
+/// from `Skill.dir`, so before removing the `.agents/skills` source we need an
+/// owned copy (same limits as `skills::bundled_files`: depth 2, 40 files,
+/// 256 KiB each, skipping .git / node_modules / target).
+fn stage_skill_bundle(skill: &crate::skills::Skill, target: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(target)
+        .map_err(|err| anyhow!("创建 {} 失败：{err}", target.display()))?;
+    let bare_md = skill.file.file_name().map(|n| n != "SKILL.md").unwrap_or(true);
+    if bare_md {
+        // `<name>.md` skills have no bundle: their `dir` is the skills root.
+        std::fs::copy(&skill.file, target.join("SKILL.md"))
+            .map_err(|err| anyhow!("复制 {} 失败：{err}", skill.file.display()))?;
+        return Ok(());
+    }
+    let mut copied = 0usize;
+    for entry in walkdir::WalkDir::new(&skill.dir)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !matches!(name.as_ref(), ".git" | "node_modules" | "target")
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if copied >= 40 {
+            break;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&skill.dir) else { continue };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > 256 * 1024 {
+            continue;
+        }
+        let dest = target.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| anyhow!("创建 {} 失败：{err}", parent.display()))?;
+        }
+        std::fs::copy(entry.path(), &dest)
+            .map_err(|err| anyhow!("复制 {} 失败：{err}", entry.path().display()))?;
+        copied += 1;
+    }
+    Ok(())
+}
+
+/// Remove one skill definition from every `.agents/skills` root after it has
+/// been staged into `.rcode` and recorded in the workspace DB.
+fn remove_skill_definition(
+    workspace: &std::path::Path,
+    name: &str,
+    source: Option<&crate::skills::Skill>,
+) -> anyhow::Result<()> {
+    let dir_name = safe_skill_dir_name(name);
+    if !dir_name.contains("..") && !dir_name.contains('/') && !dir_name.contains('\\') {
+        for (root, _kind) in crate::skills::roots(workspace) {
+            let base = root.join("skills");
+            let dir = base.join(&dir_name);
+            if dir.is_dir() {
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|err| anyhow!("删除 {} 失败：{err}", dir.display()))?;
+            }
+            let bare = base.join(format!("{dir_name}.md"));
+            if bare.is_file() {
+                std::fs::remove_file(&bare)
+                    .map_err(|err| anyhow!("删除 {} 失败：{err}", bare.display()))?;
+            }
+        }
+    }
+    // Frontmatter `name` need not match the folder / bare file name. Remove
+    // the exact source too, but only when it really sits under a skills root.
+    if let Some(skill) = source {
+        let is_dir_skill = skill.file.file_name().map(|n| n == "SKILL.md").unwrap_or(false);
+        let target = if is_dir_skill { &skill.dir } else { &skill.file };
+        for (root, _kind) in crate::skills::roots(workspace) {
+            let base = root.join("skills");
+            let Ok(rel) = target.strip_prefix(&base) else { continue };
+            if rel.as_os_str().is_empty() || rel.to_string_lossy().contains("..") {
+                continue;
+            }
+            let path = base.join(rel);
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+                    .map_err(|err| anyhow!("删除 {} 失败：{err}", path.display()))?;
+            } else if path.is_file() {
+                std::fs::remove_file(&path)
+                    .map_err(|err| anyhow!("删除 {} 失败：{err}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy the workspace's own `.agents` definitions into the workspace DB.
+/// Missing files are a normal no-op; malformed entries are reported and the
+/// rest still import (discovery failures must not block, invariant 24).
+async fn import_workspace_capabilities(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Json(body): Json<CapabilityImportBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(body.kind.as_str(), "mcp" | "skills") {
+        return Err(ApiError::bad(anyhow!("kind 必须是 mcp 或 skills")));
+    }
+    let (workspace, db) = state.workspace_db_for(&user.0).await?;
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut converted_mcp: Vec<String> = Vec::new();
+    let mut converted_skills: Vec<(String, crate::skills::Skill)> = Vec::new();
+
+    if body.kind == "mcp" {
+        let existing: std::collections::HashSet<String> = db
+            .ws_mcp_list()?
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        let path = workspace.join(".agents").join("mcp.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                errors.push(format!("读取 {} 失败：{err}", path.display()));
+                String::new()
+            }
+        };
+        if !text.trim().is_empty() {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(root) => {
+                    let servers = root
+                        .get("mcpServers")
+                        .and_then(Value::as_object)
+                        .or_else(|| root.as_object());
+                    match servers {
+                        Some(servers) => {
+                            for (name, config) in servers {
+                                if !config.is_object() {
+                                    errors.push(format!("MCP `{name}` 配置不是对象，已跳过"));
+                                    continue;
+                                }
+                                if existing.contains(name) {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                match db.ws_mcp_upsert(
+                                    None,
+                                    name,
+                                    &mcp_config_for_db(config),
+                                    true,
+                                    "import",
+                                    "从 .agents/mcp.json 导入",
+                                    &user.0.username,
+                                ) {
+                                    Ok(_) => {
+                                        added += 1;
+                                        converted_mcp.push(name.clone());
+                                    }
+                                    Err(err) => errors.push(format!("导入 MCP `{name}` 失败：{err}")),
+                                }
+                            }
+                        }
+                        None => errors.push(format!("{} 不是 JSON 对象，已跳过", path.display())),
+                    }
+                }
+                Err(err) => errors.push(format!("解析 {} 失败：{err}", path.display())),
+            }
+        }
+    } else {
+        let existing: std::collections::HashSet<String> = db
+            .ws_skill_list()?
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        let dir = workspace.join(".agents").join("skills");
+        let mut files: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        let skill_md = path.join("SKILL.md");
+                        if skill_md.is_file() {
+                            files.push((skill_md, path.clone(), name));
+                        }
+                    } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                        files.push((path.clone(), dir.clone(), name.trim_end_matches(".md").to_string()));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => errors.push(format!("读取 {} 失败：{err}", dir.display())),
+        }
+        for (file, skill_dir, fallback) in files {
+            match crate::skills::parse_skill(&file, &skill_dir, &fallback, "ws-db") {
+                Some(skill) => {
+                    if existing.contains(&skill.name) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let managed_dir = workspace
+                        .join(".rcode")
+                        .join("capabilities")
+                        .join("skills")
+                        .join(safe_skill_dir_name(&skill.name));
+                    match stage_skill_bundle(&skill, &managed_dir)
+                        .and_then(|_| {
+                            db.ws_skill_upsert(
+                                None,
+                                &skill.name,
+                                &skill.description,
+                                &skill.body,
+                                &managed_dir.to_string_lossy(),
+                                true,
+                                "import",
+                                "从 .agents/skills 导入",
+                                &user.0.username,
+                            )
+                            .map_err(anyhow::Error::msg)
+                        }) {
+                        Ok(_) => {
+                            added += 1;
+                            converted_skills.push((skill.name.clone(), skill.clone()));
+                        }
+                        Err(err) => errors.push(format!("导入技能 `{}` 失败：{err}", skill.name)),
+                    }
+                }
+                None => errors.push(format!("技能 {} 解析失败，已跳过", file.display())),
+            }
+        }
+    }
+
+    for name in &converted_mcp {
+        if let Err(err) = remove_mcp_definition(&workspace, name) {
+            errors.push(format!("从 .agents/mcp.json 移除 `{name}` 失败：{err}"));
+        }
+    }
+    for (name, skill) in &converted_skills {
+        if let Err(err) = remove_skill_definition(&workspace, name, Some(skill)) {
+            errors.push(format!("从 .agents/skills 移除 `{name}` 失败：{err}"));
+        }
+    }
+    if added > 0 {
+        invalidate_workspace_sessions(&state, &workspace).await;
+    }
+    Ok(Json(json!({ "ok": true, "added": added, "skipped": skipped, "errors": errors })))
+}
+
+/// Locate one server definition by name in the `.agents/mcp.json` files.
+/// `skills::roots` yields user root first and workspace root last, and each
+/// later file overwrites the earlier one — so keeping the last match gives the
+/// same precedence as `mcp::load_configs`.
+fn find_mcp_config(workspace: &std::path::Path, name: &str) -> Option<Value> {
+    let mut found = None;
+    for (root, _kind) in crate::skills::roots(workspace) {
+        let Ok(text) = std::fs::read_to_string(root.join("mcp.json")) else { continue };
+        let Ok(parsed) = serde_json::from_str::<Value>(&text) else { continue };
+        let servers = parsed
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .or_else(|| parsed.as_object());
+        if let Some(config) = servers.and_then(|map| map.get(name)).cloned() {
+            found = Some(config);
+        }
+    }
+    found
+}
+
+/// Convert the single item an admin clicked on into a version-managed row.
+/// Idempotent by name: if it is already managed the existing id is returned
+/// without creating a new version.
+async fn import_one_workspace_capability(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Json(body): Json<CapabilityImportOneBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(body.kind.as_str(), "mcp" | "skills") {
+        return Err(ApiError::bad(anyhow!("kind 必须是 mcp 或 skills")));
+    }
+    if body.name.trim().is_empty() {
+        return Err(ApiError::bad(anyhow!("name 不能为空")));
+    }
+    let (workspace, db) = state.workspace_db_for(&user.0).await?;
+    let id = if body.kind == "mcp" {
+        if db.ws_mcp_list()?.iter().any(|e| e.name == body.name) {
+            return Ok(Json(json!({ "ok": true, "already_managed": true })));
+        }
+        let config = find_mcp_config(&workspace, &body.name)
+            .or_else(|| {
+                // Cards sourced from the global registry have no .agents file;
+                // copy their stored config instead.
+                state
+                    .global
+                    .mcp_list()
+                    .ok()?
+                    .into_iter()
+                    .find(|m| m.name == body.name)
+                    .map(|m| m.config)
+            })
+            .ok_or_else(|| {
+                ApiError::bad(anyhow!("找不到 MCP `{}` 的文件或全局配置", body.name))
+            })?;
+        let id = db.ws_mcp_upsert(
+            None,
+            &body.name,
+            &mcp_config_for_db(&config),
+            true,
+            "card",
+            "从卡片转入版本管理",
+            &user.0.username,
+        )?;
+        // The DB is now authoritative; drop the file copy so its `disabled`
+        // flag can no longer keep the server off.
+        remove_mcp_definition(&workspace, &body.name)?;
+        id
+    } else {
+        if db.ws_skill_list()?.iter().any(|e| e.name == body.name) {
+            return Ok(Json(json!({ "ok": true, "already_managed": true })));
+        }
+        // The card carries the SKILL.md path when available (file-based
+        // skills), otherwise fall back to scanning the workspace `.agents`.
+        let resolved = match body.path.as_ref().map(PathBuf::from) {
+            Some(path) if path.is_file() => {
+                let dir = path.parent().map(PathBuf::from).unwrap_or_default();
+                crate::skills::parse_skill(&path, &dir, &body.name, "ws-db")
+            }
+            _ => None,
+        };
+        let skill = match resolved {
+            Some(skill) => skill,
+            None => {
+                // No usable path on the card (e.g. a DB-backed skill): look
+                // the name up in the workspace `.agents/skills` directory.
+                let root = workspace.join(".agents").join("skills");
+                let mut found = None;
+                if let Ok(entries) = std::fs::read_dir(&root) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let (candidate, dir) = if path.is_dir() {
+                            (path.join("SKILL.md"), path.clone())
+                        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                            (path.clone(), root.clone())
+                        } else {
+                            continue;
+                        };
+                        if !candidate.is_file() {
+                            continue;
+                        }
+                        if let Some(skill) =
+                            crate::skills::parse_skill(&candidate, &dir, &body.name, "ws-db")
+                        {
+                            if skill.name == body.name {
+                                found = Some(skill);
+                                break;
+                            }
+                        }
+                    }
+                }
+                found.ok_or_else(|| {
+                    ApiError::bad(anyhow!("找不到技能 `{}` 的 SKILL.md", body.name))
+                })?
+            }
+        };
+        // Copy bundled files into .rcode before deleting the .agents source.
+        let managed_dir = workspace
+            .join(".rcode")
+            .join("capabilities")
+            .join("skills")
+            .join(safe_skill_dir_name(&skill.name));
+        stage_skill_bundle(&skill, &managed_dir)?;
+        let id = db.ws_skill_upsert(
+            None,
+            &skill.name,
+            &skill.description,
+            &skill.body,
+            &managed_dir.to_string_lossy(),
+            true,
+            "card",
+            "从卡片转入版本管理",
+            &user.0.username,
+        )?;
+        remove_skill_definition(&workspace, &body.name, Some(&skill))?;
+        id
+    };
+    invalidate_workspace_sessions(&state, &workspace).await;
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+/// Version history of one workspace capability. Mirrors the global
+/// `/api/capabilities/{kind}/{id}/versions` shape so the browser can reuse the
+/// same preview / diff / rollback panel.
+async fn workspace_cap_versions(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Path((kind, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(kind.as_str(), "mcp" | "skills") {
+        return Err(ApiError::bad(anyhow!("kind 必须是 mcp 或 skills")));
+    }
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let versions = if kind == "mcp" {
+        db.ws_mcp_versions(&id)?
+    } else {
+        db.ws_skill_versions(&id)?
+    };
+    Ok(Json(json!({ "versions": versions })))
+}
+
+/// One historical snapshot. MCP configs get the same secret redaction as the
+/// live view; skills return the authoritative SKILL.md body.
+async fn workspace_cap_version(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Path((kind, id, version)): Path<(String, String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(kind.as_str(), "mcp" | "skills") {
+        return Err(ApiError::bad(anyhow!("kind 必须是 mcp 或 skills")));
+    }
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    if kind == "mcp" {
+        let config = db
+            .ws_mcp_version_config(&id, version)?
+            .ok_or_else(|| ApiError::bad(anyhow!("版本 {version} 不存在")))?;
+        Ok(Json(json!({ "version": version, "config": redact_mcp_config(&config) })))
+    } else {
+        let body = db
+            .ws_skill_version_body(&id, version)?
+            .ok_or_else(|| ApiError::bad(anyhow!("版本 {version} 不存在")))?;
+        Ok(Json(json!({ "version": version, "body": body })))
+    }
+}
+
+async fn workspace_cap_rollback(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Path((kind, id)): Path<(String, String)>,
+    Json(body): Json<RollbackBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(kind.as_str(), "mcp" | "skills") {
+        return Err(ApiError::bad(anyhow!("kind 必须是 mcp 或 skills")));
+    }
+    let (workspace, db) = state.workspace_db_for(&user.0).await?;
+    if kind == "mcp" {
+        db.ws_mcp_rollback(&id, body.version, &user.0.username)?;
+    } else {
+        db.ws_skill_rollback(&id, body.version, &user.0.username)?;
+    }
+    // Rollback changes the effective tool set; drop this workspace's caches.
+    invalidate_workspace_sessions(&state, &workspace).await;
     Ok(Json(json!({ "ok": true })))
 }
 

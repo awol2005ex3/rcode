@@ -589,6 +589,7 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .cap-roots { margin-bottom: 12px; }
 .cap-root { display: flex; flex-direction: column; gap: 3px; padding: 7px 9px; margin-bottom: 5px; background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: 7px; }
 .cap-root code, .cap-card code { font: 10.5px var(--mono); color: var(--dim); word-break: break-all; }
+.cap-card code.cap-src { display: block; margin-top: 4px; color: var(--accent-contrast); }
 .cap-tag { font: 9.5px var(--mono); color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 1px 5px; align-self: flex-start; text-transform: uppercase; }
 .cap-flags { font-size: 10.5px; color: var(--dim); }
 .cap-card { border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); padding: 8px 10px; margin-bottom: 7px; }
@@ -614,6 +615,18 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .mcp-exposed { font: 10px var(--mono); color: var(--accent-contrast); word-break: break-all; }
 .mcp-hint { font-size: 11px; color: var(--dim); padding: 4px 2px; }
 .mcp-hint.err { color: var(--red); }
+.cap-desc.disabled-text { opacity: .55; }
+/* Workspace-scoped capability management (admin only): one slim bar, actions
+   live on each skill / MCP card so no cramped secondary list is needed. */
+.cap-ws-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  border: 1px solid var(--border-soft); background: var(--panel-2); border-radius: 7px;
+  padding: 6px 9px; margin-bottom: 12px; font-size: 10.5px; color: var(--muted); }
+.cap-ws-bar span { flex: 1; min-width: 0; }
+.cap-ws-bar .btn { flex: 0 0 auto; padding: 2px 6px; font-size: 10px; }
+.cap-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.cap-actions .btn { padding: 2px 7px; font-size: 10px; }
+.cap-managed { font: 10px var(--mono); color: var(--green); background: var(--green-soft);
+  padding: 1px 6px; border-radius: 4px; }
 
 /* ── trajectory timeline (dsh-style ledger + density strip) ── */
 /* Density strip: one segment per trace entry, colored by kind; amber/red

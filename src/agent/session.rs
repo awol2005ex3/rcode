@@ -139,9 +139,8 @@ impl Session {
     }
 
     /// Set the managed capabilities this session may load. Called by the API
-    /// layer right after construction, based on the caller's identity grants;
-    /// empty for admins (who rely on file-based discovery plus the global
-    /// admin panel).
+    /// layer right after construction with the workspace-DB entries plus the
+    /// global registry entries this identity is allowed to use.
     pub async fn set_managed_capabilities(
         &self,
         mcp: Vec<crate::protocol::McpEntry>,
@@ -151,10 +150,13 @@ impl Session {
         *self.managed_skills.write().await = skills;
     }
 
-    /// Resolve what this identity may load from the admin panel. Called per
-    /// prompt (before the first one wins) so a live admin edit does not affect
-    /// a session already in flight, but a newly created session picks up the
-    /// current grants immediately.
+    /// Resolve what this identity may load: workspace-DB capabilities (apply to
+    /// every session in that workspace) plus global admin-panel capabilities
+    /// (subject to per-user grants). Called per prompt before the first one
+    /// wins, so a live admin edit does not affect a session already in flight.
+    /// Within each list the workspace entry comes first — on a name collision
+    /// it wins over the global registry, while `.agents` files still win over
+    /// both (invariant 23).
     pub async fn resolve_managed_capabilities(
         &self,
         state: &crate::api::AppState,
@@ -166,16 +168,49 @@ impl Session {
         if !self.managed_mcp.read().await.is_empty() || !self.managed_skills.read().await.is_empty() {
             return;
         }
+        let mut mcp: Vec<crate::protocol::McpEntry> = Vec::new();
+        let mut skills: Vec<crate::skills::Skill> = Vec::new();
+
+        // Workspace DB first: more specific than the global registry.
+        for entry in self.store.ws_mcp_list().unwrap_or_default() {
+            if !entry.enabled {
+                continue;
+            }
+            mcp.push(crate::protocol::McpEntry {
+                id: entry.id,
+                name: entry.name,
+                config: entry.config,
+                source: "ws-db".to_string(),
+                enabled: true,
+                active_version: entry.active_version,
+                updated_at: entry.updated_at,
+            });
+        }
+        for entry in self.store.ws_skill_list().unwrap_or_default() {
+            if !entry.enabled {
+                continue;
+            }
+            let dir = std::path::PathBuf::from(&entry.dir);
+            skills.push(crate::skills::Skill {
+                name: entry.name,
+                description: entry.description,
+                body: entry.body,
+                dir: dir.clone(),
+                file: dir.join("SKILL.md"),
+                source: "ws-db",
+            });
+        }
+
         let allowed_mcp = state.global.grants_for_user(&user.username, "mcp").unwrap_or_default();
         let allowed_skill = state.global.grants_for_user(&user.username, "skill").unwrap_or_default();
-        let mcp: Vec<crate::protocol::McpEntry> = state
-            .global
-            .mcp_list()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| m.enabled && (is_admin || allowed_mcp.iter().any(|id| id == &m.id)))
-            .collect();
-        let mut skills: Vec<crate::skills::Skill> = Vec::new();
+        mcp.extend(
+            state
+                .global
+                .mcp_list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.enabled && (is_admin || allowed_mcp.iter().any(|id| id == &m.id))),
+        );
         for entry in state.global.skills_list().unwrap_or_default() {
             if !entry.enabled || (!is_admin && !allowed_skill.iter().any(|id| id == &entry.id)) {
                 continue;
@@ -209,6 +244,9 @@ impl Session {
     }
 
     /// Drop the cached Agent so the next prompt picks up a changed config.
+    /// Also clear the resolved capability lists: `resolve_managed_capabilities`
+    /// is first-write-wins, so leaving stale entries here would hide a newly
+    /// converted workspace MCP / skill from the next build.
     pub async fn invalidate(&self) {
         let mut guard = self.agent.lock().await;
         if let Some(agent) = guard.take() {
@@ -216,6 +254,9 @@ impl Session {
                 let _ = self.store.save_messages(&self.meta.id, &agent.state().messages);
             }
         }
+        drop(guard);
+        *self.managed_mcp.write().await = Vec::new();
+        *self.managed_skills.write().await = Vec::new();
     }
 
     pub async fn cancel(&self) {

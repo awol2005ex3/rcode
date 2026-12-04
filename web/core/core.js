@@ -75,6 +75,9 @@ const S = {
   managed: { mcp: [], skills: [], grants: [] },
   versionPanel: null,
   grantUser: '',
+  // Workspace-scoped capabilities (admin only). Reloaded whenever the
+  // capabilities pane refreshes or the active workspace changes.
+  workspaceCaps: { mcp: [], skills: [] },
 };
 
 // ── helpers ────────────────────────────────────────────────────────────────

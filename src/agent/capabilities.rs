@@ -25,6 +25,29 @@ pub struct Capabilities {
     pub event: Value,
 }
 
+/// Merge discovered skills with DB-backed ones. A workspace-DB skill ("ws-db")
+/// shadows a same-named `.agents` file — once an admin converts a card, the DB
+/// is authoritative. The global registry still loses to `.agents` files
+/// (invariant 23).
+fn merge_skills(
+    discovered: Vec<crate::skills::Skill>,
+    managed: &[crate::skills::Skill],
+) -> Vec<crate::skills::Skill> {
+    let mut out = discovered;
+    for ms in managed.iter().filter(|s| s.source == "ws-db") {
+        match out.iter().position(|s| s.name == ms.name) {
+            Some(pos) => out[pos] = ms.clone(),
+            None => out.push(ms.clone()),
+        }
+    }
+    for ms in managed.iter().filter(|s| s.source != "ws-db") {
+        if !out.iter().any(|s| s.name == ms.name) {
+            out.push(ms.clone());
+        }
+    }
+    out
+}
+
 pub async fn load(
     workspace: &Path,
     runtime: &ToolRuntime,
@@ -32,17 +55,7 @@ pub async fn load(
     managed_mcp: &[crate::protocol::McpEntry],
     managed_skills: &[crate::skills::Skill],
 ) -> Capabilities {
-    let mut skills = Arc::new(skills::discover(workspace));
-    if !managed_skills.is_empty() {
-        let mut merged: Vec<crate::skills::Skill> = (*skills).clone();
-        for ms in managed_skills {
-            // File-based wins on name collision (invariant 23).
-            if !merged.iter().any(|s| s.name == ms.name) {
-                merged.push(ms.clone());
-            }
-        }
-        skills = Arc::new(merged);
-    }
+    let skills = Arc::new(merge_skills(skills::discover(workspace), managed_skills));
     let system_prompt = skills::prompt_section(&skills);
     let skill_names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
 
@@ -128,13 +141,7 @@ fn read_workspace_agents_md(workspace: &Path) -> String {
 /// Managed (config.sqlite) skills are merged in, mirroring `load()`'s merge,
 /// so an imported-and-authorised skill shows up in the capabilities panel.
 pub fn report(workspace: &Path, managed_skills: &[crate::skills::Skill]) -> Value {
-    let mut skills = skills::discover(workspace);
-    for ms in managed_skills {
-        // File-based wins on name collision (invariant 23).
-        if !skills.iter().any(|s| s.name == ms.name) {
-            skills.push(ms.clone());
-        }
-    }
+    let skills = merge_skills(skills::discover(workspace), managed_skills);
     let roots: Vec<Value> = skills::roots(workspace)
         .into_iter()
         .map(|(path, kind)| {

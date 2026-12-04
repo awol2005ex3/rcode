@@ -746,6 +746,10 @@ pub struct McpEntry {
     pub name: String,
     #[serde(default)]
     pub config: Value,
+    /// `"ws-db"` for workspace-database entries (which win over `.agents`
+    /// files), `"managed"` for the global config.sqlite registry.
+    #[serde(default)]
+    pub source: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -841,6 +845,64 @@ pub struct SkillUpsertBody {
 #[derive(Debug, Deserialize)]
 pub struct RollbackBody {
     pub version: i64,
+}
+
+// ---------------------------------------------------------------------------
+// workspace-scoped capabilities (workspace.sqlite `mcp` / `skills`)
+// ---------------------------------------------------------------------------
+
+/// One workspace MCP server. Same `config` shape as a `.agents/mcp.json`
+/// server object; secrets in `env` / `headers` are redacted before the browser
+/// ever sees this struct.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceMcpEntry {
+    pub id: String,
+    pub name: String,
+    pub config: Value,
+    pub enabled: bool,
+    pub active_version: i64,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+/// One workspace skill. `body` is the authoritative SKILL.md text and `dir`
+/// is the bundled-file root used by `load_skill`'s optional `file` parameter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSkillEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub dir: String,
+    pub enabled: bool,
+    pub active_version: i64,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+/// Flip the `enabled` flag of one workspace capability.
+#[derive(Debug, Deserialize)]
+pub struct CapabilityToggleBody {
+    pub kind: String, // "mcp" | "skills"
+    pub id: String,
+    pub enabled: bool,
+}
+
+/// Import workspace `.agents` definitions into the workspace DB.
+#[derive(Debug, Deserialize)]
+pub struct CapabilityImportBody {
+    pub kind: String, // "mcp" | "skills"
+}
+
+/// Convert one item shown on a capability card into a version-managed
+/// workspace row. `path` is the SKILL.md path for skills; MCP configs are
+/// located by name from the workspace/user `.agents/mcp.json` files.
+#[derive(Debug, Deserialize)]
+pub struct CapabilityImportOneBody {
+    pub kind: String, // "mcp" | "skills"
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// Toggle one user's grant on one managed capability.
