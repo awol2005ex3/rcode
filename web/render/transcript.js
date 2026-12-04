@@ -346,6 +346,12 @@ function applyEvent(event) {
       traceEnd(tracePush('memory', { text }));
       break;
     }
+    case 'memory_deleted': {
+      const text = `已删除记忆 ${p.id || ''}`;
+      appendNote(text);
+      traceEnd(tracePush('memory', { text }));
+      break;
+    }
     case 'agent_end':
       endThinking();
       if (S.streaming) {

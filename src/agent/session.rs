@@ -819,6 +819,7 @@ impl Session {
                 embedding: cfg.embedding.clone(),
                 proxy_url: cfg.proxy_url.clone(),
                 https_proxy: cfg.https_proxy.clone(),
+                bus: bus.clone(),
             };
             tools.extend(crate::agent::memory::build_memory_tools(mt));
         }

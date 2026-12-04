@@ -27,6 +27,7 @@ use crate::protocol::{
     MEMORY_KIND_EXPERIENCE, MEMORY_KIND_PITFALL, MEMORY_SCOPE_GLOBAL, MEMORY_SCOPE_WORKSPACE,
     MemoryRecord, now_ms,
 };
+use crate::storage::events::SharedBus;
 use crate::store::{GlobalDb, WorkspaceDb};
 
 use super::memory_embedding::EmbeddingClient;
@@ -50,6 +51,11 @@ pub struct MemoryTools {
     /// Global proxy settings, forwarded to the embedding HTTP client.
     pub proxy_url: String,
     pub https_proxy: String,
+    /// Event bus for surfacing save/delete as visible timeline events. When a
+    /// tool is built on a silent bus (the task-end memory summarizer), emitting
+    /// is a no-op on the timeline — the summarizer already emits its own
+    /// `memory_saved`, so this stays correct in both paths.
+    pub bus: SharedBus,
 }
 
 impl MemoryTools {
@@ -155,14 +161,31 @@ impl MemoryTools {
             self.workspace.save_workspace_memory(&rec)
         };
         match saved {
-            Ok(rec) => Ok(AgentToolResult::text(format!(
-                "已保存记忆 [{}] (scope={}, kind={}, id={})。{}",
-                rec.title,
-                rec.scope,
-                rec.kind,
-                rec.id,
-                if rec.expires_at.is_some() { "设置了过期时间。" } else { "永不过期。" }
-            ))),
+            Ok(rec) => {
+                // Surface the save as a visible timeline event so a manual
+                // `memory_save` tool call shows up, not just the task-end
+                // summarizer's saves. Frontend `memory_saved` renders
+                // `saved[].title/kind`.
+                self.bus.emit(
+                    "memory_saved",
+                    serde_json::json!({
+                        "saved": [{
+                            "id": rec.id,
+                            "title": rec.title,
+                            "kind": rec.kind,
+                            "content": rec.content,
+                        }]
+                    }),
+                );
+                Ok(AgentToolResult::text(format!(
+                    "已保存记忆 [{}] (scope={}, kind={}, id={})。{}",
+                    rec.title,
+                    rec.scope,
+                    rec.kind,
+                    rec.id,
+                    if rec.expires_at.is_some() { "设置了过期时间。" } else { "永不过期。" }
+                )))
+            }
             Err(e) => Err(AgentError::Validation(format!("保存记忆失败: {e:#}"))),
         }
     }
@@ -239,6 +262,12 @@ impl MemoryTools {
         let g = self.global.delete_global_memory(id).unwrap_or(false);
         let w = self.workspace.delete_workspace_memory(id).unwrap_or(false);
         if g || w {
+            // Mirror the save event so a manual delete is visible on the
+            // timeline too.
+            self.bus.emit(
+                "memory_deleted",
+                serde_json::json!({ "id": id }),
+            );
             Ok(AgentToolResult::text(format!("已删除记忆 {id}。")))
         } else {
             Ok(AgentToolResult::text(format!("未找到记忆 {id}。")))
@@ -518,6 +547,11 @@ mod tests {
             embedding: crate::protocol::EmbeddingConfig::default(),
             proxy_url: String::new(),
             https_proxy: String::new(),
+            // A silent bus: emit() records nothing and touches no filesystem,
+            // so tests can exercise the save/delete event path safely.
+            bus: std::sync::Arc::new(
+                crate::storage::events::EventBus::open_silent("s-test"),
+            ),
         }
     }
 
