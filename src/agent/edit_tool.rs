@@ -52,7 +52,7 @@ use tokio_util::sync::CancellationToken;
 use crate::edit_diff_util::{
     detect_line_ending, find_all_matches, generate_diff_string, generate_unified_patch,
     line_range, normalize_for_fuzzy_match, normalize_to_lf, preview_region, restore_line_endings,
-    strip_bom,
+    strip_bom, total_lines,
 };
 
 // ---------------------------------------------------------------------------
@@ -174,6 +174,9 @@ struct ApplyOutcome {
     base_content: String,
     new_content: String,
     first_changed_line: Option<usize>,
+    /// Non-fatal adjustments (e.g. a stale `endLine` clamped to EOF) surfaced
+    /// to the model so it knows its view of the file may be out of date.
+    notes: Vec<String>,
 }
 
 #[async_trait]
@@ -252,10 +255,16 @@ impl AgentTool for RcodeEditTool {
             "firstChangedLine": diff.first_changed_line,
         });
 
+        let mut message = format!(
+            "Successfully replaced {edits_count} block(s) in {path_for_msg}."
+        );
+        for note in &outcome.notes {
+            message.push('\n');
+            message.push_str(note);
+        }
+
         Ok(AgentToolResult {
-            content: vec![TextContentOrImage::text(format!(
-                "Successfully replaced {edits_count} block(s) in {path_for_msg}."
-            ))],
+            content: vec![TextContentOrImage::text(message)],
             details,
             ..Default::default()
         })
@@ -303,8 +312,9 @@ async fn apply_edits(
     // fallback for splicing.
     let total = edits.len();
     let mut resolved: Vec<ResolvedEdit> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     for (idx, edit) in edits.iter().enumerate() {
-        resolved.extend(resolve_edit(&normalized, edit, idx, total, path)?);
+        resolved.extend(resolve_edit(&normalized, edit, idx, total, path, &mut notes)?);
     }
 
     // Sort by start offset; reject overlaps.
@@ -358,6 +368,7 @@ async fn apply_edits(
         base_content: normalized,
         new_content,
         first_changed_line,
+        notes,
     })
 }
 
@@ -367,6 +378,7 @@ fn resolve_edit(
     idx: usize,
     total: usize,
     path: &str,
+    notes: &mut Vec<String>,
 ) -> Result<Vec<ResolvedEdit>, FileError> {
     let has_range = edit.start_line.is_some() || edit.end_line.is_some();
     let old_text_raw = edit.old_text.clone().unwrap_or_default();
@@ -374,7 +386,7 @@ fn resolve_edit(
 
     if has_range {
         let start_line = edit.start_line.unwrap_or_else(|| edit.end_line.unwrap_or(0));
-        let end_line = edit.end_line.unwrap_or(start_line);
+        let mut end_line = edit.end_line.unwrap_or(start_line);
         if start_line == 0 || end_line < start_line {
             return Err(invalid(
                 format!(
@@ -382,6 +394,18 @@ fn resolve_edit(
                 ),
                 path,
             ));
+        }
+        // Line numbers are often copied from an earlier `read`: an earlier
+        // edit in the same session may have shortened the file. Clamping an
+        // out-of-range endLine to EOF keeps "replace/delete through the end"
+        // working instead of forcing another round trip. A startLine past EOF
+        // still errors — there is no region left to target there.
+        let file_lines = total_lines(normalized);
+        if end_line > file_lines && start_line <= file_lines {
+            notes.push(format!(
+                "edits[{idx}]: endLine {end_line} 超出文件末尾（当前共 {file_lines} 行），已按第 {file_lines} 行处理；若位置不符请重新读取文件。"
+            ));
+            end_line = file_lines;
         }
         let (start, end) = line_range(normalized, start_line, end_line)
             .map_err(|e| invalid(format!("edits[{idx}]: {e}"), path))?;
@@ -466,62 +490,192 @@ fn diff_first_changed_line(old: &str, new: &str) -> Option<usize> {
 }
 
 fn prepare_edit_arguments(input: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+
     let mut args = match input {
-        serde_json::Value::Object(m) => m,
+        Value::Object(m) => m,
         other => return other,
     };
 
     if let Some(edits_val) = args.get("edits").cloned() {
-        match edits_val {
-            serde_json::Value::String(s) => {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&s) {
-                    if parsed.is_array() {
-                        args.insert("edits".to_string(), parsed);
-                    } else if is_single_edit_object(&parsed) {
-                        args.insert("edits".to_string(), serde_json::Value::Array(vec![parsed]));
-                    }
-                }
-            }
-            value if is_single_edit_object(&value) => {
-                args.insert("edits".to_string(), serde_json::Value::Array(vec![value]));
-            }
-            _ => {}
+        let normalized = match edits_val {
+            Value::String(s) => parse_edits_string(&s),
+            value if is_single_edit_object(&value) => Some(Value::Array(vec![value])),
+            value @ Value::Array(_) => Some(value),
+            _ => None,
+        };
+        if let Some(edits) = normalized {
+            args.insert("edits".to_string(), edits);
         }
     }
 
-    fn is_single_edit_object(value: &serde_json::Value) -> bool {
-        value.as_object().is_some_and(|o| {
-            o.contains_key("newText")
-                || o.contains_key("new_text")
-                || o.contains_key("startLine")
-                || o.contains_key("start_line")
-        })
+    // rpi validates the schema immediately after this hook, so recover the
+    // flat form here. Models sometimes emit `path`/`startLine`/`endLine`/
+    // `newText` at the root instead of nesting a single edit in `edits`.
+    if !has_edits_array(&args) {
+        if let Some(edit) = edit_from_root_fields(&args) {
+            args.insert("edits".to_string(), Value::Array(vec![edit]));
+            for key in ROOT_EDIT_KEYS {
+                args.remove(*key);
+            }
+            return Value::Object(args);
+        }
     }
 
-    let has_legacy = matches!(args.get("oldText"), Some(serde_json::Value::String(_)))
-        && matches!(args.get("newText"), Some(serde_json::Value::String(_)));
-    if !has_legacy {
-        return serde_json::Value::Object(args);
+    // Legacy root oldText/newText alongside an existing `edits` array: keep
+    // the historical "append one edit" behaviour.
+    let has_legacy = matches!(args.get("oldText"), Some(Value::String(_)))
+        && matches!(args.get("newText"), Some(Value::String(_)));
+    if has_legacy {
+        let old_text = args
+            .get("oldText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let new_text = args
+            .get("newText")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut edits_arr = match args.get("edits").cloned() {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        edits_arr.push(serde_json::json!({ "oldText": old_text, "newText": new_text }));
+        args.remove("oldText");
+        args.remove("newText");
+        args.insert("edits".to_string(), Value::Array(edits_arr));
     }
-    let old_text = args
-        .get("oldText")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let new_text = args
-        .get("newText")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let mut edits_arr = match args.get("edits").cloned() {
-        Some(serde_json::Value::Array(a)) => a,
-        _ => Vec::new(),
+    Value::Object(args)
+}
+
+const ROOT_EDIT_KEYS: &[&str] = &[
+    "oldText",
+    "old_text",
+    "newText",
+    "new_text",
+    "startLine",
+    "start_line",
+    "endLine",
+    "end_line",
+    "expectedOccurrences",
+    "expected_occurrences",
+];
+
+fn is_single_edit_object(value: &serde_json::Value) -> bool {
+    value.as_object().is_some_and(|o| {
+        o.contains_key("newText")
+            || o.contains_key("new_text")
+            || o.contains_key("startLine")
+            || o.contains_key("start_line")
+    })
+}
+
+fn has_edits_array(args: &serde_json::Map<String, serde_json::Value>) -> bool {
+    matches!(args.get("edits"), Some(serde_json::Value::Array(a)) if !a.is_empty())
+}
+
+fn get_alias<'a>(
+    args: &'a serde_json::Map<String, serde_json::Value>,
+    camel: &str,
+    snake: &str,
+) -> Option<&'a serde_json::Value> {
+    args.get(camel).or_else(|| args.get(snake))
+}
+
+/// Line numbers are sometimes emitted as strings ("696") by weaker models.
+fn coerce_int(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => match s.trim().parse::<u64>() {
+            Ok(n) => serde_json::Value::from(n),
+            Err(_) => value.clone(),
+        },
+        _ => value.clone(),
+    }
+}
+
+fn edit_from_root_fields(args: &serde_json::Map<String, serde_json::Value>) -> Option<serde_json::Value> {
+    use serde_json::{Map, Value};
+
+    let new_text = get_alias(args, "newText", "new_text")?;
+    if !new_text.is_string() {
+        return None;
+    }
+    let old_text = get_alias(args, "oldText", "old_text");
+    let start_line = get_alias(args, "startLine", "start_line");
+    let end_line = get_alias(args, "endLine", "end_line");
+    if old_text.is_none() && start_line.is_none() && end_line.is_none() {
+        return None;
+    }
+
+    let mut edit = Map::new();
+    if let Some(v) = old_text {
+        edit.insert("oldText".to_string(), v.clone());
+    }
+    if let Some(v) = start_line {
+        edit.insert("startLine".to_string(), coerce_int(v));
+    }
+    if let Some(v) = end_line {
+        edit.insert("endLine".to_string(), coerce_int(v));
+    }
+    if let Some(v) = get_alias(args, "expectedOccurrences", "expected_occurrences") {
+        edit.insert("expectedOccurrences".to_string(), coerce_int(v));
+    }
+    edit.insert("newText".to_string(), new_text.clone());
+    Some(Value::Object(edit))
+}
+
+/// Parse a stringified `edits` value, tolerating the missing-object-close
+/// corruption seen with weaker models: `[{"oldText":"...","newText":"..."}]`
+/// arrives as `[{"oldText":"...","newText":"..."}]}` or with other trailing
+/// brace noise. Rebuild `}]` after the last complete string value and retry.
+fn parse_edits_string(s: &str) -> Option<serde_json::Value> {
+    use serde_json::Value;
+
+    if let Ok(v) = serde_json::from_str::<Value>(s) {
+        if v.is_array() || is_single_edit_object(&v) {
+            return Some(if v.is_array() {
+                v
+            } else {
+                Value::Array(vec![v])
+            });
+        }
+    }
+
+    let trimmed = s.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let last_quote = {
+        let mut escaped = false;
+        let mut last = None;
+        for (i, ch) in trimmed.char_indices() {
+            if escaped {
+                escaped = false;
+            } else {
+                match ch {
+                    '\\' => escaped = true,
+                    '"' => last = Some(i),
+                    _ => {}
+                }
+            }
+        }
+        last?
     };
-    edits_arr.push(serde_json::json!({ "oldText": old_text, "newText": new_text }));
-    args.remove("oldText");
-    args.remove("newText");
-    args.insert("edits".to_string(), serde_json::Value::Array(edits_arr));
-    serde_json::Value::Object(args)
+    let head = &trimmed[..=last_quote];
+    for suffix in ["}]", "}]}", "]}", "]", "}"] {
+        let candidate = format!("{head}{suffix}");
+        if let Ok(v) = serde_json::from_str::<Value>(&candidate) {
+            if v.is_array() || is_single_edit_object(&v) {
+                return Some(if v.is_array() {
+                    v
+                } else {
+                    Value::Array(vec![v])
+                });
+            }
+        }
+    }
+    None
 }
 
 fn file_err_to_agent(e: FileError) -> AgentError {
@@ -736,9 +890,11 @@ mod tests {
         let normalized = normalize_to_lf(original);
         let total = edits.len();
         let mut resolved = Vec::new();
+        let mut notes = Vec::new();
         for (idx, e) in edits.iter().enumerate() {
             resolved.extend(
-                resolve_edit(&normalized, e, idx, total, path).map_err(|e| e.to_string())?,
+                resolve_edit(&normalized, e, idx, total, path, &mut notes)
+                    .map_err(|e| e.to_string())?,
             );
         }
         resolved.sort_by_key(|r| r.start_byte);
@@ -920,6 +1076,81 @@ mod tests {
         assert!(p.contains("+++ /x"));
         assert!(p.contains("-b"));
         assert!(p.contains("+B"));
+    }
+
+    #[test]
+    fn flat_root_line_range_args_are_normalized() {
+        let raw = serde_json::json!({
+            "path": "src/lib.rs",
+            "startLine": "2",
+            "endLine": "3",
+            "newText": "NEW"
+        });
+        let input: EditInput = serde_json::from_value(prepare_edit_arguments(raw)).unwrap();
+        assert_eq!(input.edits.len(), 1);
+        assert_eq!(input.edits[0].start_line, Some(2));
+        assert_eq!(input.edits[0].end_line, Some(3));
+        assert_eq!(apply("/x", "a\nb\nc\nd\n", &input.edits).unwrap(), "a\nNEW\nd\n");
+    }
+
+    #[test]
+    fn flat_root_text_args_are_normalized() {
+        let raw = serde_json::json!({ "path": "x", "oldText": "b", "newText": "B" });
+        let input: EditInput = serde_json::from_value(prepare_edit_arguments(raw)).unwrap();
+        assert_eq!(input.edits.len(), 1);
+        assert_eq!(apply("/x", "a\nb\nc\n", &input.edits).unwrap(), "a\nB\nc\n");
+    }
+
+    #[test]
+    fn stringified_edits_with_trailing_junk_is_repaired() {
+        let raw = serde_json::json!({
+            "path": "x",
+            "edits": "[{\"oldText\": \"b\", \"newText\": \"B\"}]}"
+        });
+        let input: EditInput = serde_json::from_value(prepare_edit_arguments(raw)).unwrap();
+        assert_eq!(input.edits.len(), 1);
+        assert_eq!(input.edits[0].old_text.as_deref(), Some("b"));
+        assert_eq!(apply("/x", "a\nb\nc\n", &input.edits).unwrap(), "a\nB\nc\n");
+    }
+
+    #[test]
+    fn stringified_edits_missing_object_close_is_repaired() {
+        let raw = serde_json::json!({
+            "path": "x",
+            "edits": "[{\"oldText\": \"b\", \"newText\": \"B\"}"
+        });
+        let input: EditInput = serde_json::from_value(prepare_edit_arguments(raw)).unwrap();
+        assert_eq!(input.edits.len(), 1);
+        assert_eq!(apply("/x", "a\nb\nc\n", &input.edits).unwrap(), "a\nB\nc\n");
+    }
+
+    #[test]
+    fn root_fields_do_not_duplicate_a_valid_edits_array() {
+        let raw = serde_json::json!({
+            "path": "x",
+            "edits": [{ "startLine": 2, "endLine": 3, "newText": "NEW" }],
+            "startLine": 9,
+            "endLine": 10,
+            "newText": "IGNORED"
+        });
+        let input: EditInput = serde_json::from_value(prepare_edit_arguments(raw)).unwrap();
+        assert_eq!(input.edits.len(), 1);
+        assert_eq!(input.edits[0].new_text, "NEW");
+    }
+
+    #[test]
+    fn end_line_past_eof_is_clamped_with_a_note() {
+        let edit = line_edit(Some(2), Some(99), None, "NEW");
+        let mut notes = Vec::new();
+        let resolved = resolve_edit("a\nb\nc\n", &edit, 0, 1, "/x", &mut notes).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert!(notes[0].contains("超出文件末尾"), "notes={notes:?}");
+    }
+
+    #[test]
+    fn start_line_past_eof_still_errors() {
+        let err = apply("/x", "a\nb\n", &[line_edit(Some(99), Some(100), None, "NEW")]).unwrap_err();
+        assert!(err.contains("out of range"), "err={err}");
     }
 }
 
