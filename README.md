@@ -147,6 +147,8 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 4. **替换**：检查点包在 `<compacted-summary>` 标签里作为一条 user 消息，替换被压缩区写入 `messages` 表——事件流回放不受影响（`events` 表是完整历史），下一次 `build_agent()` 起就用压缩后的上下文；
 5. **失败不阻断**：摘要调用失败（网络 / 限流 / 超时 / 取消）只推一条 `status`，本轮按完整历史照常运行。
 
+截断续跑：若本轮以 `finish_reason=length`（输出达到 `max_tokens` 上限、回答被截断）结束，且压缩开关开启、非 `faux` 模式、用户未中断，则**在截断点再触发一次压缩**，并用一条「继续完成未完成部分」的 user 消息重建 Agent，让模型接着做完，而不是直接停在「运行结束」。续跑的本次输出预算临时翻倍（仅作用于该次运行，不改设置），且**最多自动续跑一次**，避免模型反复超预算时死循环。压缩未达阈值或摘要失败时仍会续跑，但沿用当前上下文；`compaction_enabled` 关闭或 `faux` 模式保持原来的直接结束行为。续跑会推结构化 `compaction` 事件（若真的压缩了）与 `status` 提示，`agent_end` 的结束说明也会改成「正在压缩上下文并继续本次任务」。
+
 设置页「其他配置」新增三项（存 `config` 表）：`compaction_enabled`（默认开）、`compaction_threshold_ratio`（默认 0.8）、`compaction_retain_ratio`（默认 0.16）。`faux` 演示模式不参与压缩。每次压缩成功同时发一条人类可读的 `status` 和一条结构化的 `compaction` 事件（`compacted` / `before_tokens` / `after_tokens`），供统计面板直接读取、不解析文案。
 
 ### 上下文统计面板

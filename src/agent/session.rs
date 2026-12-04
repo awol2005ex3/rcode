@@ -28,7 +28,9 @@ use crate::events::{
     ToolTimings,
 };
 use crate::faux::demo_steps;
-use crate::protocol::{AppConfig, BASELINE_SYSTEM_PROMPT, PromptImage, SessionMeta, now_ms};
+use crate::protocol::{
+    AppConfig, BASELINE_SYSTEM_PROMPT, PromptImage, SessionMeta, clamp_max_tokens, now_ms,
+};
 use crate::store::{GlobalDb, WorkspaceDb};
 use crate::tools::{ToolRuntime, build_tools, shell_kind};
 
@@ -370,7 +372,7 @@ impl Session {
     }
 
     async fn do_run(self: &Arc<Self>, text: String, images: Vec<PromptImage>) -> Result<()> {
-        let cfg = self.effective_cfg().await;
+        let mut cfg = self.effective_cfg().await;
         self.first_event_deadline_ms.store(0, Ordering::SeqCst);
         if cfg.provider == "faux" {
             self.script.set_responses(demo_steps(&text));
@@ -398,232 +400,359 @@ impl Session {
             );
         }
 
-        // Compact before the Agent is built/cached: the compacted transcript is
-        // written back to the store, so `get_agent()` rebuilds from it. Faux
-        // scripts have no meaningful history pressure.
-        if cfg.compaction_enabled && cfg.provider != "faux" {
-            match self.maybe_compact(&cfg).await {
-                Ok(Some(report)) => {
-                    self.bus.emit(
-                        "status",
-                        json!({
-                            "state": "running",
-                            "text": format!(
-                                "上下文已压缩：{} 条历史合并为 1 条摘要（约 {} → {} tokens）",
-                                report.compacted, report.before_tokens, report.after_tokens
-                            )
-                        }),
-                    );
-                    // Structured record so the context-stats page can parse it
-                    // without relying on the human-readable `status` text.
-                    self.bus.emit(
-                        "compaction",
-                        json!({
-                            "compacted": report.compacted,
-                            "before_tokens": report.before_tokens,
-                            "after_tokens": report.after_tokens,
-                        }),
-                    );
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!("context compaction failed: {err:#}");
-                    self.bus.emit(
-                        "status",
-                        json!({
-                            "state": "running",
-                            "text": format!("上下文压缩失败，本次按完整历史运行：{err}")
-                        }),
-                    );
+        // `finish_reason=length` is the one stop reason that leaves work
+        // unfinished without an error. Instead of stranding the user at
+        // "运行结束", compact the history at that point and give the model one
+        // more turn with a larger output budget. Bounded to a single extra turn
+        // so a model that always burns its budget cannot loop forever; faux and
+        // compaction-off runs keep the old behaviour.
+        const MAX_LENGTH_CONTINUES: usize = 1;
+        let mut attempt = 0usize;
+        let mut ended_with_length: bool;
+
+        loop {
+            ended_with_length = false;
+            // Compact before the Agent is built/cached: the compacted transcript
+            // is written back to the store, so `get_agent()` rebuilds from it.
+            // Faux scripts have no meaningful history pressure.
+            if attempt == 0 && cfg.compaction_enabled && cfg.provider != "faux" {
+                match self.maybe_compact(&cfg).await {
+                    Ok(Some(report)) => {
+                        self.bus.emit(
+                            "status",
+                            json!({
+                                "state": "running",
+                                "text": format!(
+                                    "上下文已压缩：{} 条历史合并为 1 条摘要（约 {} → {} tokens）",
+                                    report.compacted, report.before_tokens, report.after_tokens
+                                )
+                            }),
+                        );
+                        // Structured record so the context-stats page can parse it
+                        // without relying on the human-readable `status` text.
+                        self.bus.emit(
+                            "compaction",
+                            json!({
+                                "compacted": report.compacted,
+                                "before_tokens": report.before_tokens,
+                                "after_tokens": report.after_tokens,
+                            }),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!("context compaction failed: {err:#}");
+                        self.bus.emit(
+                            "status",
+                            json!({
+                                "state": "running",
+                                "text": format!("上下文压缩失败，本次按完整历史运行：{err}")
+                            }),
+                        );
+                    }
                 }
             }
-        }
 
-        // Agent construction may include MCP handshakes (up to a minute);
-        // give the UI feedback before that wait instead of looking hung.
-        self.bus.emit(
-            "status",
-            json!({ "state": "running", "text": "准备 Agent 与工具中…" }),
-        );
-        let agent = self.get_agent().await?;
-        // The lock is released during capability loading, so cancel() can land
-        // before the Agent is cached. Abort and reset instead of starting a
-        // prompt the user already interrupted.
-        if self.cancel_requested.load(Ordering::SeqCst) {
-            agent.abort();
-            if !self.bus.is_deleted() {
-                let messages = agent.state().messages;
-                self.store.save_messages(&self.meta.id, &messages)?;
-                self.bus.emit("status", json!({ "state": "idle", "text": "已中断" }));
+            // Agent construction may include MCP handshakes (up to a minute);
+            // give the UI feedback before that wait instead of looking hung.
+            self.bus.emit(
+                "status",
+                json!({
+                    "state": "running",
+                    "text": if attempt == 0 {
+                        "准备 Agent 与工具中…".to_string()
+                    } else {
+                        format!("已压缩上下文，正在继续未完成的任务（本次输出预算 {} tokens）", cfg.max_tokens)
+                    },
+                }),
+            );
+            let agent = self.get_agent().await?;
+            // The lock is released during capability loading, so cancel() can land
+            // before the Agent is cached. Abort and reset instead of starting a
+            // prompt the user already interrupted.
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                agent.abort();
+                if !self.bus.is_deleted() {
+                    let messages = agent.state().messages;
+                    self.store.save_messages(&self.meta.id, &messages)?;
+                    self.bus.emit("status", json!({ "state": "idle", "text": "已中断" }));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let mut rx = agent.subscribe(); // must subscribe BEFORE prompt()
-        // Announce image attachments on the user bubble so the transcript can
-        // render thumbnails; the raw base64 never goes through the event log.
-        self.bus.emit(
-            "user_message",
-            json!({
-                "text": text,
-                "image_count": images.len(),
-                "provider": cfg.provider,
-                "model": if cfg.provider == "faux" { "faux-script" } else { &cfg.model_id },
-            }),
-        );
-        let connect_secs = cfg.connect_timeout_secs;
-        let connect_timeout = Duration::from_secs(connect_secs);
-        self.bus.emit("status", json!({
-            "state": "running",
-            "text": format!(
-                "连接模型中（{connect_secs}s 超时 · 限流重试 {} 次 / {}s）",
-                cfg.retry_max_attempts, cfg.retry_interval_secs
-            )
-        }));
+            let mut rx = agent.subscribe(); // must subscribe BEFORE prompt()
+            let continuation = "上一条回复因输出长度限制（max_tokens）被截断，请继续完成未完成的部分；不要重复已输出的内容。";
+            let shown_text = if attempt == 0 {
+                text.clone()
+            } else {
+                continuation.to_string()
+            };
+            // Announce image attachments on the user bubble so the transcript can
+            // render thumbnails; the raw base64 never goes through the event log.
+            self.bus.emit(
+                "user_message",
+                json!({
+                    "text": shown_text,
+                    "image_count": if attempt == 0 { images.len() } else { 0 },
+                    "provider": cfg.provider,
+                    "model": if cfg.provider == "faux" { "faux-script" } else { &cfg.model_id },
+                }),
+            );
+            let connect_secs = cfg.connect_timeout_secs;
+            let connect_timeout = Duration::from_secs(connect_secs);
+            self.bus.emit("status", json!({
+                "state": "running",
+                "text": format!(
+                    "连接模型中（{connect_secs}s 超时 · 限流重试 {} 次 / {}s）",
+                    cfg.retry_max_attempts, cfg.retry_interval_secs
+                )
+            }));
 
-        let runner = agent.clone();
-        let prompt_message = build_user_message(text.clone(), &images);
-        // Memory recall: when enabled, look up unexpired memories whose keywords
-        // match this prompt and inject them as a leading context reminder. This
-        // runs per-prompt (not baked into the cached system prompt) so a new
-        // question can trigger a different memory on the same session.
-        let mut msgs = Vec::new();
-        if cfg.memory_enabled {
-            if let Some((hint, titles)) = self.recall_memory_hint(&text) {
-                // Visible timeline event so the user sees which past memories
-                // were triggered by this prompt.
-                self.bus.emit(
-                    "memory_recalled",
-                    json!({
-                        "count": titles.len(),
-                        "titles": titles,
-                    }),
-                );
+            let runner = agent.clone();
+            let mut msgs = Vec::new();
+            if attempt == 0 {
+                // Memory recall: when enabled, look up unexpired memories whose
+                // keywords match this prompt and inject them as a leading context
+                // reminder. This runs per-prompt (not baked into the cached system
+                // prompt) so a new question can trigger a different memory on the
+                // same session.
+                if cfg.memory_enabled {
+                    if let Some((hint, titles)) = self.recall_memory_hint(&text) {
+                        // Visible timeline event so the user sees which past memories
+                        // were triggered by this prompt.
+                        self.bus.emit(
+                            "memory_recalled",
+                            json!({
+                                "count": titles.len(),
+                                "titles": titles,
+                            }),
+                        );
+                        msgs.push(AgentMessage::User(UserMessage::new(
+                            UserContent::Text(hint),
+                            now_ms(),
+                        )));
+                    }
+                }
+                msgs.push(build_user_message(text.clone(), &images));
+            } else {
+                // The continuation is grounded by the compacted checkpoint (or the
+                // retained tail), so it needs no memory reminder or images.
                 msgs.push(AgentMessage::User(UserMessage::new(
-                    UserContent::Text(hint),
+                    UserContent::Text(continuation.to_string()),
                     now_ms(),
                 )));
             }
-        }
-        msgs.push(prompt_message);
-        let mut handle = Box::pin(tokio::spawn(async move {
-            runner.prompt_messages(msgs).await
-        }));
-        let mut prompt_finished = false;
+            let mut handle = Box::pin(tokio::spawn(async move {
+                runner.prompt_messages(msgs).await
+            }));
+            let mut prompt_finished = false;
 
-        // A dead endpoint (unreachable host, wrong base URL, hung gateway)
-        // must never leave the UI spinning. This watchdog is armed at the
-        // start of the run and disarmed by the first real model event. Tool
-        // approvals are safe: by then the model has already responded.
-        let mut deadline = tokio::time::Instant::now() + connect_timeout;
-        let mut model_responded = false;
-        let mut announced = false;
+            // A dead endpoint (unreachable host, wrong base URL, hung gateway)
+            // must never leave the UI spinning. This watchdog is armed at the
+            // start of the run and disarmed by the first real model event. Tool
+            // approvals are safe: by then the model has already responded.
+            let mut deadline = tokio::time::Instant::now() + connect_timeout;
+            let mut model_responded = false;
+            let mut announced = false;
 
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline), if !model_responded => {
-                    // A configured backoff between retries is expected silence,
-                    // not a hung endpoint. `first_event_deadline_ms` already
-                    // includes a full connect window for the newest attempt.
-                    let absolute = self.first_event_deadline_ms.load(Ordering::SeqCst);
-                    let now = now_ms().max(0) as u64;
-                    if absolute > now {
-                        deadline = tokio::time::Instant::now() + Duration::from_millis(absolute - now);
-                        continue;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline), if !model_responded => {
+                        // A configured backoff between retries is expected silence,
+                        // not a hung endpoint. `first_event_deadline_ms` already
+                        // includes a full connect window for the newest attempt.
+                        let absolute = self.first_event_deadline_ms.load(Ordering::SeqCst);
+                        let now = now_ms().max(0) as u64;
+                        if absolute > now {
+                            deadline = tokio::time::Instant::now() + Duration::from_millis(absolute - now);
+                            continue;
+                        }
+                        self.cancel_requested.store(true, Ordering::SeqCst);
+                        agent.abort();
+                        self.approvals.reject_all();
+                        self.questions.reject_all();
+                        self.bus.emit("error", json!({
+                            "message": format!(
+                                "连接模型超时（{connect_secs}s 内无任何响应），已停止本次运行。请检查 Base URL / 模型 ID / API Key / 网络，或在设置中调大「首次连接超时」。"
+                            )
+                        }));
+                        self.bus.emit("status", json!({ "state": "idle", "text": "连接超时，已停止" }));
+                        break;
                     }
-                    self.cancel_requested.store(true, Ordering::SeqCst);
-                    agent.abort();
-                    self.approvals.reject_all();
-                    self.questions.reject_all();
-                    self.bus.emit("error", json!({
-                        "message": format!(
-                            "连接模型超时（{connect_secs}s 内无任何响应），已停止本次运行。请检查 Base URL / 模型 ID / API Key / 网络，或在设置中调大「首次连接超时」。"
-                        )
-                    }));
-                    self.bus.emit("status", json!({ "state": "idle", "text": "连接超时，已停止" }));
+                    received = rx.recv() => {
+                        match received {
+                            Ok(ev) => {
+                                let terminal = ev.is_terminal();
+                                // Detect an output-budget truncation before the event
+                                // is mapped so the end note can say we are continuing.
+                                if let AgentEvent::AgentEnd { messages } = &ev {
+                                    ended_with_length = messages
+                                        .iter()
+                                        .rev()
+                                        .find_map(|m| match m {
+                                            AgentMessage::Assistant(a) => {
+                                                Some(a.stop_reason == StopReason::Length)
+                                            }
+                                            _ => None,
+                                        })
+                                        .unwrap_or(false);
+                                }
+                                let will_continue = ended_with_length
+                                    && attempt < MAX_LENGTH_CONTINUES
+                                    && cfg.compaction_enabled
+                                    && cfg.provider != "faux"
+                                    && !self.cancel_requested.load(Ordering::SeqCst)
+                                    && !self.bus.is_deleted();
+                                let persist_now = transcript_landed(&ev)
+                                    && !self.cancel_requested.load(Ordering::SeqCst)
+                                    && !self.bus.is_deleted();
+                                if matches!(&ev, AgentEvent::RetryScheduled { .. }) {
+                                    // A retry is a fresh request: give it a full window.
+                                    deadline = tokio::time::Instant::now() + connect_timeout;
+                                } else if !model_responded && counts_as_model_response(&ev) {
+                                    model_responded = true;
+                                }
+                                if !self.cancel_requested.load(Ordering::SeqCst) {
+                                    if model_responded && !announced {
+                                        announced = true;
+                                        self.bus.emit("status", json!({ "state": "running", "text": "Agent 运行中" }));
+                                    }
+                                    map_agent_event(&self.bus, &self.timings, ev, will_continue);
+                                }
+                                if persist_now {
+                                    // Flush as soon as a message settles. The agent
+                                    // loop can be killed mid-tool (Stop-Process /
+                                    // service restart); the old tail-only save
+                                    // lost the entire transcript in that case.
+                                    let messages = agent.state().messages;
+                                    if let Err(err) = self.store.save_messages(&self.meta.id, &messages) {
+                                        tracing::warn!(
+                                            "incremental transcript save failed for {}: {err:#}",
+                                            self.meta.id
+                                        );
+                                    }
+                                }
+                                if terminal { break; }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                self.bus.emit("status", json!({
+                                    "state": "running",
+                                    "text": format!("事件缓冲溢出，跳过 {skipped} 条")
+                                }));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    joined = &mut handle, if !prompt_finished => {
+                        prompt_finished = true;
+                        match joined {
+                            Ok(Err(err)) => {
+                                self.bus.emit("error", json!({ "message": format!("{err:?}") }));
+                            }
+                            Err(err) => {
+                                self.bus.emit("error", json!({ "message": format!("agent task failed: {err}") }));
+                            }
+                            Ok(Ok(())) => {}
+                        }
+                    }
+                }
+                if prompt_finished && rx.is_empty() {
                     break;
                 }
-                received = rx.recv() => {
-                    match received {
-                        Ok(ev) => {
-                            let terminal = ev.is_terminal();
-                            let persist_now = transcript_landed(&ev)
-                                && !self.cancel_requested.load(Ordering::SeqCst)
-                                && !self.bus.is_deleted();
-                            if matches!(&ev, AgentEvent::RetryScheduled { .. }) {
-                                // A retry is a fresh request: give it a full window.
-                                deadline = tokio::time::Instant::now() + connect_timeout;
-                            } else if !model_responded && counts_as_model_response(&ev) {
-                                model_responded = true;
-                            }
-                            if !self.cancel_requested.load(Ordering::SeqCst) {
-                                if model_responded && !announced {
-                                    announced = true;
-                                    self.bus.emit("status", json!({ "state": "running", "text": "Agent 运行中" }));
-                                }
-                                map_agent_event(&self.bus, &self.timings, ev);
-                            }
-                            if persist_now {
-                                // Flush as soon as a message settles. The agent
-                                // loop can be killed mid-tool (Stop-Process /
-                                // service restart); the old tail-only save
-                                // lost the entire transcript in that case.
-                                let messages = agent.state().messages;
-                                if let Err(err) = self.store.save_messages(&self.meta.id, &messages) {
-                                    tracing::warn!(
-                                        "incremental transcript save failed for {}: {err:#}",
-                                        self.meta.id
-                                    );
-                                }
-                            }
-                            if terminal { break; }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            self.bus.emit("status", json!({
-                                "state": "running",
-                                "text": format!("事件缓冲溢出，跳过 {skipped} 条")
-                            }));
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                joined = &mut handle, if !prompt_finished => {
-                    prompt_finished = true;
-                    match joined {
-                        Ok(Err(err)) => {
-                            self.bus.emit("error", json!({ "message": format!("{err:?}") }));
-                        }
-                        Err(err) => {
-                            self.bus.emit("error", json!({ "message": format!("agent task failed: {err}") }));
-                        }
-                        Ok(Ok(())) => {}
-                    }
-                }
             }
-            if prompt_finished && rx.is_empty() {
-                break;
+            // Only await when select! has not already driven the JoinHandle to
+            // completion: polling a finished JoinHandle panics inside tokio.
+            if !prompt_finished {
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
             }
-        }
-        // Only await when select! has not already driven the JoinHandle to
-        // completion: polling a finished JoinHandle panics inside tokio.
-        if !prompt_finished {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        }
 
-        if !self.bus.is_deleted() {
-            let messages = agent.state().messages;
-            self.store.save_messages(&self.meta.id, &messages)?;
-            self.bus.emit("status", json!({ "state": "idle", "text": "空闲" }));
-            // Post-run memory summary: run in the background so it never blocks
-            // returning to idle. It reuses a silent agent (no event persist /
-            // broadcast) and only stores a memory when the model reports one.
-            if self.cfg_memory_enabled_now().await {
-                let this = self.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = this.auto_save_memory_summary().await {
-                        tracing::debug!("memory summary skipped: {err:#}");
-                    }
-                });
+            if !self.bus.is_deleted() {
+                let messages = agent.state().messages;
+                self.store.save_messages(&self.meta.id, &messages)?;
             }
+
+            if ended_with_length
+                && attempt < MAX_LENGTH_CONTINUES
+                && cfg.compaction_enabled
+                && cfg.provider != "faux"
+                && !self.cancel_requested.load(Ordering::SeqCst)
+                && !self.bus.is_deleted()
+            {
+                // Compaction is the point of the continuation: the truncated
+                // turn stays in the retained tail (or inside the checkpoint),
+                // so the model resumes from a smaller, still-coherent history.
+                // Snapshot managed capabilities before invalidate() clears them:
+                // this is a continuation of the same run, not a fresh prompt.
+                let mcp_snapshot = self.managed_mcp.read().await.clone();
+                let skills_snapshot = self.managed_skills.read().await.clone();
+                match self.maybe_compact(&cfg).await {
+                    Ok(Some(report)) => {
+                        self.bus.emit(
+                            "status",
+                            json!({
+                                "state": "running",
+                                "text": format!(
+                                    "输出被 max_tokens 截断，已压缩历史（{} 条 → 摘要，约 {} → {} tokens），正在继续任务",
+                                    report.compacted, report.before_tokens, report.after_tokens
+                                )
+                            }),
+                        );
+                        self.bus.emit(
+                            "compaction",
+                            json!({
+                                "compacted": report.compacted,
+                                "before_tokens": report.before_tokens,
+                                "after_tokens": report.after_tokens,
+                            }),
+                        );
+                    }
+                    Ok(None) => {
+                        self.bus.emit(
+                            "status",
+                            json!({
+                                "state": "running",
+                                "text": "输出被 max_tokens 截断，历史未达压缩阈值，按当前上下文继续"
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!("compaction after length truncation failed: {err:#}");
+                        self.bus.emit(
+                            "status",
+                            json!({
+                                "state": "running",
+                                "text": format!("输出被 max_tokens 截断，压缩失败，按当前上下文继续：{err}")
+                            }),
+                        );
+                    }
+                }
+                // The same small budget would truncate the continuation too.
+                // The bump is per-run only: `config_override` is replaced by the
+                // next `run_prompt`, so settings are never silently changed.
+                cfg.max_tokens = clamp_max_tokens(cfg.max_tokens.saturating_mul(2));
+                *self.config_override.lock().await = Some(cfg.clone());
+                // Rebuild from the compacted transcript with the new budget.
+                self.invalidate().await;
+                self.set_managed_capabilities(mcp_snapshot, skills_snapshot).await;
+                self.first_event_deadline_ms.store(0, Ordering::SeqCst);
+                attempt += 1;
+                continue;
+            }
+
+            if !self.bus.is_deleted() {
+                self.bus.emit("status", json!({ "state": "idle", "text": "空闲" }));
+                // Post-run memory summary: run in the background so it never blocks
+                // returning to idle. It reuses a silent agent (no event persist /
+                // broadcast) and only stores a memory when the model reports one.
+                if self.cfg_memory_enabled_now().await {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = this.auto_save_memory_summary().await {
+                            tracing::debug!("memory summary skipped: {err:#}");
+                        }
+                    });
+                }
+            }
+            break;
         }
         Ok(())
     }
@@ -1319,7 +1448,14 @@ fn message_text(message: &AgentMessage) -> String {
 }
 
 /// Translate `rpi_agent::AgentEvent` (not `Serialize`) into the wire envelope.
-fn map_agent_event(bus: &SharedBus, timings: &ToolTimings, event: AgentEvent) {
+/// `length_will_continue` changes the `length` end note from "run over" to
+/// "compacting and continuing" so the transcript does not contradict itself.
+fn map_agent_event(
+    bus: &SharedBus,
+    timings: &ToolTimings,
+    event: AgentEvent,
+    length_will_continue: bool,
+) {
     use AgentEvent::*;
     match event {
         AgentStart => {
@@ -1464,7 +1600,11 @@ fn map_agent_event(bus: &SharedBus, timings: &ToolTimings, event: AgentEvent) {
                     "模型标记本次运行为已中止（aborted），已停止".to_string()
                 }
                 Some(StopReason::Length) => {
-                    "输出达到 max_tokens 上限，回答被截断（可在设置中调大「最大输出 tokens」）".to_string()
+                    if length_will_continue {
+                        "输出达到 max_tokens 上限，回答被截断；正在压缩上下文并继续本次任务".to_string()
+                    } else {
+                        "输出达到 max_tokens 上限，回答被截断（可在设置中调大「最大输出 tokens」）".to_string()
+                    }
                 }
                 Some(StopReason::Deferred) => {
                     "模型请求延后处理（deferred），本次运行已停止".to_string()
