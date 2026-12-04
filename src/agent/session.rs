@@ -825,20 +825,33 @@ impl Session {
         tools.extend(caps.extra_tools);
         bus.emit("agents_loaded", caps.event);
 
+        // Fixed per-build context overhead: the composed system prompt and the
+        // serialized tool definitions actually sent to the model. Emitted as a
+        // persisted event so the context panel can report these two cost centres
+        // from the log (a replayed session reconstructs them) without re-running
+        // `.agents` discovery or an MCP handshake at read time.
+        let composed_prompt = format!(
+            "{}\n\n{}\n{}\n{}",
+            cfg.system_prompt,
+            BASELINE_SYSTEM_PROMPT,
+            shell_kind().hint(),
+            caps.system_prompt
+        );
+        let tool_defs: Vec<Value> = tools
+            .iter()
+            .map(|tool| serde_json::to_value(tool.schema()).unwrap_or(Value::Null))
+            .collect();
+        bus.emit(
+            "context_fixed",
+            json!({
+                "system_prompt_bytes": composed_prompt.len(),
+                "tool_defs": tool_defs,
+            }),
+        );
+
         let agent = AgentBuilder::new()
             .model(model)
-            // Ordered sections, dsh-style: role persona → shared tool/safety
-            // baseline → platform shell hint → `.agents` capabilities addon
-            // (skills catalogue + any workspace AGENTS.md instructions). The
-            // user-editable role prompt always comes first and is never
-            // replaced by these append-only sections.
-            .system_prompt(format!(
-                "{}\n\n{}\n{}\n{}",
-                cfg.system_prompt,
-                BASELINE_SYSTEM_PROMPT,
-                shell_kind().hint(),
-                caps.system_prompt
-            ))
+            .system_prompt(composed_prompt)
             .tools(tools)
             .messages(messages)
             .stream_fn(make_stream_fn(

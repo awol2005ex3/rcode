@@ -135,6 +135,104 @@ pub fn compute(
     let mut comp_tool_results: u64 = 0;
     // Tokens attributable to each tool's result, for the per-tool breakdown.
     let mut tool_tokens: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    // Fixed per-build overhead, read from the latest `context_fixed` snapshot:
+    // the composed system prompt (bytes) and the serialized tool definitions
+    // (each `Tool` → JSON, bytes). Both are bytes / 3, the same heuristic as
+    // messages, so they land in the window alongside the transcript.
+    let mut system_prompt_tokens: u64 = 0;
+    let mut tool_def_tokens: u64 = 0;
+    let mut tool_def_count: u64 = 0;
+    // Cumulative tool-execution time and model-wait / thinking time, read from
+    // the persisted event log so a replayed session reconstructs them.
+    let mut tool_exec_ms: u64 = 0;
+    let mut tool_exec_count: u64 = 0;
+    let mut model_wait_ms: u64 = 0;
+    let mut model_think_ms: u64 = 0;
+    // (turn_start ts, first token-delta ts, last thinking-delta ts, turn end ts)
+    // while walking the event stream in seq order.
+    let mut turn_start_ms: Option<i64> = None;
+    let mut first_delta_ms: Option<i64> = None;
+    let mut thinking_first_ms: Option<i64> = None;
+    let mut thinking_last_ms: Option<i64> = None;
+    // Compaction history: the `compaction` events emitted alongside the status
+    // line. Collected in the same walk; structured fields are read directly,
+    // no text parsing needed.
+    let mut compactions: Vec<Value> = Vec::new();
+
+    for event in bus.history_since(0) {
+        match event.kind.as_str() {
+            "compaction" => {
+                let payload = &event.payload;
+                compactions.push(json!({
+                    "ts": event.ts,
+                    "seq": event.seq,
+                    "before_tokens": payload.get("before_tokens").cloned().unwrap_or(Value::Null),
+                    "after_tokens": payload.get("after_tokens").cloned().unwrap_or(Value::Null),
+                    "compacted": payload.get("compacted").cloned().unwrap_or(Value::Null),
+                }));
+            }
+            "context_fixed" => {
+                let bytes = event
+                    .payload
+                    .get("system_prompt_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                system_prompt_tokens = bytes / 3;
+                if let Some(defs) = event.payload.get("tool_defs").and_then(Value::as_array) {
+                    tool_def_count = defs.len() as u64;
+                    tool_def_tokens = defs
+                        .iter()
+                        .map(|d| serde_json::to_string(d).map(|s| s.len() as u64).unwrap_or(0))
+                        .sum::<u64>()
+                        / 3;
+                }
+            }
+            "tool_end" => {
+                let ms = event
+                    .payload
+                    .get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                tool_exec_ms += ms;
+                tool_exec_count += 1;
+            }
+            "turn_start" => {
+                turn_start_ms = Some(event.ts);
+                first_delta_ms = None;
+                thinking_first_ms = None;
+                thinking_last_ms = None;
+            }
+            "thinking_delta" => {
+                if thinking_first_ms.is_none() {
+                    thinking_first_ms = Some(event.ts);
+                }
+                thinking_last_ms = Some(event.ts);
+                if first_delta_ms.is_none() {
+                    first_delta_ms = Some(event.ts);
+                }
+            }
+            "message_delta" => {
+                if first_delta_ms.is_none() {
+                    first_delta_ms = Some(event.ts);
+                }
+            }
+            "turn_end" => {
+                if let Some(start) = turn_start_ms {
+                    if let Some(first) = first_delta_ms {
+                        model_wait_ms += (first - start).max(0) as u64;
+                    }
+                    if let (Some(tf), Some(tl)) = (thinking_first_ms, thinking_last_ms) {
+                        model_think_ms += (tl - tf).max(0) as u64;
+                    }
+                }
+                turn_start_ms = None;
+                first_delta_ms = None;
+                thinking_first_ms = None;
+                thinking_last_ms = None;
+            }
+            _ => {}
+        }
+    }
 
     for message in &messages {
         stats.message_count += 1;
@@ -210,34 +308,38 @@ pub fn compute(
         bv.cmp(&av)
     });
 
-    // Compaction history: the `compaction` events emitted alongside the status
-    // line. Structured fields are read directly, no text parsing needed.
-    let mut compactions: Vec<Value> = Vec::new();
-    for event in bus.history_since(0) {
-        if event.kind != "compaction" {
-            continue;
-        }
-        let payload = &event.payload;
-        compactions.push(json!({
-            "ts": event.ts,
-            "seq": event.seq,
-            "before_tokens": payload.get("before_tokens").cloned().unwrap_or(Value::Null),
-            "after_tokens": payload.get("after_tokens").cloned().unwrap_or(Value::Null),
-            "compacted": payload.get("compacted").cloned().unwrap_or(Value::Null),
-        }));
-    }
+    // Compaction history was collected in the single event walk above.
     stats.compactions = compactions.len() as u64;
     stats.last_compaction = compactions.last().cloned();
     stats.tokens_before_last_compaction = compactions
         .last()
         .and_then(|value| value.get("before_tokens").and_then(Value::as_u64));
 
-    // Current window pressure: real usage + estimated remainder.
-    stats.estimated_context_tokens = stats.total_tokens.max(0) as u64 + stats.estimated_other_tokens;
+    // Current window pressure: fixed per-build overhead (system prompt + tool
+    // definitions) + the transcript (real usage + estimated remainder). The
+    // provider sees all three on every request, so the honest window total
+    // includes the overhead, not just the transcript.
+    let fixed_tokens = system_prompt_tokens + tool_def_tokens;
+    let transcript_tokens = stats.total_tokens.max(0) as u64 + stats.estimated_other_tokens;
+    stats.estimated_context_tokens = transcript_tokens;
     let window = MODEL_CONTEXT_WINDOW;
+    let window_tokens = (fixed_tokens + transcript_tokens).min(window);
     let threshold_tokens = (window as f64 * cfg.compaction_threshold_ratio) as u64;
     let retain_tokens = (window as f64 * cfg.compaction_retain_ratio) as u64;
-    let usage_pct = (stats.estimated_context_tokens as f64 / window as f64 * 100.0).min(100.0);
+    let usage_pct = (window_tokens as f64 / window as f64 * 100.0).min(100.0);
+    // Cache efficiency from the provider's own cumulative counters.
+    let cache_total = stats.cache_read_tokens + stats.cache_write_tokens + stats.input_tokens;
+    let cache_hit_pct = if cache_total > 0 {
+        stats.cache_read_tokens as f64 / cache_total as f64 * 100.0
+    } else {
+        0.0
+    };
+    let model_ms = model_wait_ms + model_think_ms;
+    let tok_per_s = if model_wait_ms > 0 {
+        stats.output_tokens as f64 / (model_wait_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
 
     Ok(json!({
         "window": window,
@@ -245,6 +347,8 @@ pub fn compute(
         "retain_tokens": retain_tokens,
         "compaction_enabled": cfg.compaction_enabled,
         "estimated_context_tokens": stats.estimated_context_tokens,
+        "window_tokens": window_tokens,
+        "fixed_tokens": fixed_tokens,
         "usage_pct": (usage_pct * 10.0).round() / 10.0,
         "usage_reports": stats.usage_reports,
         "provider_tokens": {
@@ -266,13 +370,30 @@ pub fn compute(
         // Chronological usage series (one point per assistant turn that reported
         // usage) — drives the per-request trend chart.
         "trend": trend,
-        // Approximate token composition by source, for the donut chart.
+        // Approximate token composition by source, for the donut chart. The two
+        // `fixed_*` slices are read from the `context_fixed` snapshot; the rest
+        // are estimated from the transcript.
         "composition": {
+            "fixed_system_prompt": system_prompt_tokens,
+            "fixed_tool_defs": tool_def_tokens,
+            "tool_def_count": tool_def_count,
             "user": comp_user,
             "assistant": comp_assistant_text,
             "reasoning": comp_reasoning,
             "tool_results": comp_tool_results,
         },
+        // Timing / throughput, all derived from the persisted event log and the
+        // provider usage counters — nothing here is estimated by the frontend.
+        "timing": {
+            "tool_exec_ms": tool_exec_ms,
+            "tool_exec_count": tool_exec_count,
+            "model_wait_ms": model_wait_ms,
+            "model_think_ms": model_think_ms,
+            "model_ms": model_ms,
+            "total_ms": model_ms + tool_exec_ms,
+        },
+        "throughput_tok_per_s": (tok_per_s * 10.0).round() / 10.0,
+        "cache_hit_pct": (cache_hit_pct * 10.0).round() / 10.0,
         // Tool-result token ranking (descending).
         "tool_rank": tool_rank,
         "compactions": compactions,

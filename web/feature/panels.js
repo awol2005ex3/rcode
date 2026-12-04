@@ -1330,6 +1330,81 @@ function switchTab(tab) {
 // pressure and compaction history. We cache the last payload so switching back
 // to the tab is instant.
 
+// Selected mode of the per-request trend chart. Module-level so a mode click
+// re-renders the card without refetching; a fresh payload keeps the choice.
+let ctxTrendMode = 'total';
+
+function fmtDur(ms) {
+  const v = ms || 0;
+  if (v >= 60000) return (v / 60000).toFixed(1) + 'm';
+  if (v >= 1000) return (v / 1000).toFixed(1) + 's';
+  return v + 'ms';
+}
+
+// Build the drill-down categories shown by the context browser. Every number
+// comes straight from the stats payload: the two fixed slices from the
+// `context_fixed` snapshot, tool-result tokens from the per-tool ranking, and
+// the message-kind totals from the transcript estimates. Returns [] when the
+// session has nothing measurable yet.
+function contextBrowserData(stats) {
+  const comp = stats.composition || {};
+  const toolDefCount = comp.tool_def_count ?? 0;
+  const cats = [
+    {
+      name: '系统提示词', color: CTX_PALETTE[0], tok: comp.fixed_system_prompt || 0,
+      items: [{ lab: '组合后的角色提示词 + 基线 + shell 提示 + 技能/AGENTS.md', tok: comp.fixed_system_prompt || 0 }],
+    },
+    {
+      name: '工具定义', color: CTX_PALETTE[1], tok: comp.fixed_tool_defs || 0,
+      items: [{ lab: `${toolDefCount} 个工具的 JSON schema 定义`, tok: comp.fixed_tool_defs || 0 }],
+    },
+    {
+      name: '用户消息', color: CTX_PALETTE[2], tok: comp.user || 0,
+      items: [{ lab: `${stats.message_breakdown?.user ?? 0} 条用户消息（估算）`, tok: comp.user || 0 }],
+    },
+    {
+      name: '助手回答', color: CTX_PALETTE[3], tok: comp.assistant || 0,
+      items: [{ lab: `${stats.message_breakdown?.assistant ?? 0} 条助手回复正文（估算）`, tok: comp.assistant || 0 }],
+    },
+    {
+      name: '推理思考', color: CTX_PALETTE[4], tok: comp.reasoning || 0,
+      items: [{ lab: `${stats.message_breakdown?.assistant ?? 0} 轮的 thinking 块（估算）`, tok: comp.reasoning || 0 }],
+    },
+  ];
+  const toolItems = (stats.tool_rank || []).map((r) => ({
+    lab: `${r.name} · ${fmtNum(r.tokens)} tokens`,
+    tok: r.tokens || 0,
+  }));
+  cats.push({ name: '工具结果', color: CTX_PALETTE[5], tok: comp.tool_results || 0, items: toolItems });
+  return cats.filter((c) => c.tok > 0 || c.items.some((i) => i.tok > 0));
+}
+
+/// Collapsible drill-down tree. One row per category; expanding lists the
+/// items that make it up. No content text is shown — the transcript text is
+/// not part of the stats payload, so each item carries its name and tokens.
+function contextBrowserHtml(cats) {
+  if (!cats.length) return '<div class="ctx-foot">暂无可浏览的上下文构成。</div>';
+  const total = cats.reduce((a, c) => a + c.tok, 0);
+  return cats.map((c, ci) => {
+    const pctv = total > 0 ? ((c.tok / total) * 100).toFixed(1) : '0.0';
+    const items = c.items.map((it) => `
+        <div class="ctx-br-item">
+          <span class="ctx-br-lab">${esc(it.lab)}</span>
+          <span class="ctx-br-tok">≈${compactNum(it.tok)}</span>
+        </div>`).join('');
+    return `
+      <div class="ctx-br-cat">
+        <div class="ctx-br-head" data-cat="${ci}">
+          <span class="ctx-br-caret">▶</span>
+          <span class="ctx-br-dot" style="background:${c.color}"></span>
+          <span class="ctx-br-name">${esc(c.name)}</span>
+          <span class="ctx-br-meta">≈${compactNum(c.tok)} · ${pctv}%</span>
+        </div>
+        <div class="ctx-br-items">${items}</div>
+      </div>`;
+  }).join('');
+}
+
 async function loadContextStats() {
   const pane = $('#pane-context');
   if (!pane || !S.currentId) return;
@@ -1413,9 +1488,14 @@ function fmtNum(n) {
   return (n ?? 0).toLocaleString('en-US');
 }
 
-function contextBar(pct) {
+function contextBar(pct, threshold, window) {
   const safe = Math.max(0, Math.min(100, pct));
-  return `<div class="ctx-bar" title="${safe.toFixed(1)}% 已占用"><div class="ctx-bar-fill" style="width:${safe}%;"></div></div>`;
+  const thrPct = window > 0 ? Math.min(100, (threshold / window) * 100) : 80;
+  const cls = safe >= 90 ? 'crit' : safe >= 70 ? 'warn' : '';
+  return `<div class="ctx-bar ${cls}" title="${safe.toFixed(1)}% 已占用">`
+    + `<div class="ctx-bar-fill" style="width:${safe}%;"></div>`
+    + `<div class="ctx-bar-threshold" style="left:${thrPct}%;"></div>`
+    + `</div>`;
 }
 
 // ── inline-SVG charts (zero dependencies, matches the project's no-build rule)
@@ -1465,26 +1545,49 @@ function compactNum(n) {
   return String(v);
 }
 
-/// Vertical bar chart of per-request context size. `points` = [{ total, cache_read, ... }].
-function contextTrendChart(points) {
+/// Multi-mode vertical bar chart of the per-request usage series. `points` =
+/// [{ total, input, output, cache_read, cache_write, reasoning }]. Modes are
+/// token-only because per-request *timing* is not in the series (the event log
+/// yields cumulative timing only); timing is shown as an aggregate card.
+function contextTrendChart(points, mode) {
   if (!points.length) return '<div class="ctx-foot">还没有逐请求用量数据。</div>';
   const W = 520, H = 130, padL = 6, padB = 16, padT = 6;
   const innerH = H - padB - padT;
-  const max = Math.max(...points.map((p) => p.total || 0), 1);
   const n = points.length;
-  // Bars share width; a gap keeps them readable up to ~60 points then thin out.
   const gap = n > 40 ? 1 : 2;
   const bw = Math.max(2, (W - padL * 2 - gap * (n - 1)) / n);
+  const val = (p) => {
+    if (mode === 'cache') return p.cache_read || 0;
+    if (mode === 'input') return p.input || 0;
+    if (mode === 'output') return p.output || 0;
+    return p.total || 0;
+  };
+  const max = Math.max(...points.map(val), 1);
   const bars = points.map((p, i) => {
-    const h = Math.max(1, ((p.total || 0) / max) * innerH);
+    const v = val(p);
+    const h = Math.max(1, (v / max) * innerH);
     const x = padL + i * (bw + gap);
     const y = padT + innerH - h;
-    const cacheH = Math.max(0, Math.min(h, ((p.cache_read || 0) / max) * innerH));
-    const cachedSeg = cacheH > 0
-      ? `<rect x="${x.toFixed(1)}" y="${(y + h - cacheH).toFixed(1)}" width="${bw.toFixed(1)}" height="${cacheH.toFixed(1)}" fill="var(--green)" opacity="0.55"><title>#${i + 1} 缓存命中 ${fmtNum(p.cache_read)}</title></rect>`
-      : '';
-    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="var(--accent)" opacity="0.9"><title>#${i + 1} · 总 ${fmtNum(p.total)} · 入 ${fmtNum(p.input)} · 出 ${fmtNum(p.output)}</title></rect>${cachedSeg}`;
+    let body = '';
+    if (mode === 'total') {
+      // Stacked composition: cached portion (green) under the non-cached rest.
+      const cacheH = Math.max(0, Math.min(h, ((p.cache_read || 0) / max) * innerH));
+      const cacheSeg = cacheH > 0
+        ? `<rect x="${x.toFixed(1)}" y="${(y + h - cacheH).toFixed(1)}" width="${bw.toFixed(1)}" height="${cacheH.toFixed(1)}" fill="var(--green)" opacity="0.6"/>`
+        : '';
+      body = `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="var(--accent)" opacity="0.9"/>${cacheSeg}`;
+    } else {
+      const fill = mode === 'cache' ? 'var(--green)' : mode === 'input' ? 'var(--accent-2)' : 'var(--amber)';
+      body = `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="${fill}" opacity="0.9"/>`;
+    }
+    return body + `<rect x="${x.toFixed(1)}" y="${padT}" width="${Math.max(bw, 4).toFixed(1)}" height="${innerH}" fill="transparent"><title>#${i + 1} · 总 ${fmtNum(p.total)} · 入 ${fmtNum(p.input)} · 出 ${fmtNum(p.output)} · 缓存读 ${fmtNum(p.cache_read)}</title></rect>`;
   }).join('');
+  const labels = {
+    total: '峰值 ' + compactNum(max) + ' · 绿=缓存命中部分',
+    cache: '缓存读峰值 ' + compactNum(max),
+    input: '输入峰值 ' + compactNum(max),
+    output: '输出峰值 ' + compactNum(max),
+  };
   return `
     <div class="ctx-trend">
       <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none">
@@ -1492,10 +1595,24 @@ function contextTrendChart(points) {
         ${bars}
       </svg>
       <div class="ctx-trend-axis">
-        <span>峰值 ${compactNum(max)}</span>
+        <span>${labels[mode] || labels.total}</span>
         <span>${n} 轮请求 · 每柱为一次模型响应</span>
       </div>
     </div>`;
+}
+
+/// Mode switch for the trend chart. Renders the buttons; `renderContext` wires
+/// the click handlers so a mode change re-renders only this card.
+function contextTrendModes(current) {
+  const modes = [
+    ['total', '总量'],
+    ['cache', '缓存读'],
+    ['input', '输入'],
+    ['output', '输出'],
+  ];
+  return `<div class="ctx-trend-modes">${modes.map(([id, label]) =>
+    `<button class="ctx-trend-mode${id === current ? ' on' : ''}" data-mode="${id}">${label}</button>`
+  ).join('')}</div>`;
 }
 
 /// Horizontal bar list: [{ name, tokens }] ranked by tokens desc.
@@ -1525,11 +1642,12 @@ function renderContext(stats) {
 
   // ── 1. window pressure card ────────────────────────────────────────────
   const pct = stats.usage_pct ?? 0;
-  const estTokens = stats.estimated_context_tokens ?? 0;
+  const estTokens = stats.window_tokens ?? stats.estimated_context_tokens ?? 0;
   const window = stats.window ?? 0;
   const threshold = stats.threshold_tokens ?? 0;
   const remain = Math.max(0, window - estTokens);
   const compactOn = !!stats.compaction_enabled;
+  const cacheHit = stats.cache_hit_pct ?? 0;
 
   const pressureHtml = `
     <div class="ctx-card">
@@ -1542,24 +1660,28 @@ function renderContext(stats) {
         <span class="ctx-den">/ ${fmtNum(window)} tokens</span>
         <span class="ctx-pct ${pct >= 80 ? 'warn' : ''}">${pct.toFixed(1)}%</span>
       </div>
-      ${contextBar(pct)}
-      <div class="ctx-row"><span>触发压缩阈值</span><code>${fmtNum(threshold)} tokens (80%)</code></div>
+      ${contextBar(pct, threshold, window)}
+      <div class="ctx-row"><span>触发压缩阈值</span><code>${fmtNum(threshold)} tokens (${Math.round((stats.threshold_tokens / window) * 100)}%)</code></div>
       <div class="ctx-row"><span>剩余可用</span><code>${fmtNum(remain)} tokens</code></div>
-      <div class="ctx-foot">这是压缩后<strong>实际发送给模型</strong>的窗口大小——触发压缩会下降。下方「累计消耗」是历史累计，只增不减。</div>
+      <div class="ctx-row"><span>缓存命中率</span><code style="color:var(--green)">${cacheHit.toFixed(1)}%</code></div>
+      <div class="ctx-foot">含<strong>系统提示词 + 工具定义</strong>的固定开销和压缩后<strong>实际发送给模型</strong>的会话内容。黄线为压缩阈值；下方「累计消耗」是历史累计，只增不减。</div>
     </div>`;
 
-  // ── 2. token composition donut ────────────────────────────────────────
+  // ── 2. token composition donut (now includes fixed overhead) ───────────
   const comp = stats.composition || {};
   const donutSlices = [
-    { label: '用户消息', value: comp.user || 0, color: CTX_PALETTE[0] },
-    { label: '助手回答', value: comp.assistant || 0, color: CTX_PALETTE[1] },
-    { label: '推理思考', value: comp.reasoning || 0, color: CTX_PALETTE[2] },
-    { label: '工具结果', value: comp.tool_results || 0, color: CTX_PALETTE[3] },
+    { label: '系统提示词', value: comp.fixed_system_prompt || 0, color: CTX_PALETTE[0] },
+    { label: '工具定义', value: comp.fixed_tool_defs || 0, color: CTX_PALETTE[1] },
+    { label: '用户消息', value: comp.user || 0, color: CTX_PALETTE[2] },
+    { label: '助手回答', value: comp.assistant || 0, color: CTX_PALETTE[3] },
+    { label: '推理思考', value: comp.reasoning || 0, color: CTX_PALETTE[4] },
+    { label: '工具结果', value: comp.tool_results || 0, color: CTX_PALETTE[5] },
   ];
+  const toolDefCount = comp.tool_def_count ?? 0;
   const compHtml = `
     <div class="ctx-card">
-      <div class="ctx-card-head"><strong>Token 组成</strong><span class="ctx-badge dim">按来源估算</span></div>
-      ${contextDonut(donutSlices) || '<div class="ctx-foot">暂无消息可统计。</div>'}
+      <div class="ctx-card-head"><strong>Token 组成（按来源）</strong><span class="ctx-badge dim">${toolDefCount} 个工具 · 点图例聚焦</span></div>
+      ${contextDonut(donutSlices) || '<div class="ctx-foot">暂无可统计内容。</div>'}
     </div>`;
 
   // ── 3. real provider usage (cumulative) ───────────────────────────────
@@ -1580,8 +1702,45 @@ function renderContext(stats) {
   // ── 4. per-request trend chart ────────────────────────────────────────
   const trendHtml = `
     <div class="ctx-card">
-      <div class="ctx-card-head"><strong>逐请求上下文趋势</strong><span class="ctx-badge dim">绿=缓存命中</span></div>
-      ${contextTrendChart(trend)}
+      <div class="ctx-card-head"><strong>逐请求上下文趋势</strong></div>
+      ${contextTrendModes(ctxTrendMode)}
+      ${contextTrendChart(trend, ctxTrendMode)}
+    </div>`;
+
+  // ── 4b. timing & throughput (aggregate, from the persisted event log) ──
+  const tm = stats.timing || {};
+  const hasTiming = (tm.total_ms ?? 0) > 0 || (tm.tool_exec_count ?? 0) > 0;
+  const modelMs = tm.model_ms || 0;
+  const toolMs = tm.tool_exec_ms || 0;
+  const totalMs = tm.total_ms || 0;
+  const toolShare = totalMs > 0 ? (toolMs / totalMs) * 100 : 0;
+  const waitShare = totalMs > 0 ? ((tm.model_wait_ms || 0) / totalMs) * 100 : 0;
+  const thinkShare = totalMs > 0 ? ((tm.model_think_ms || 0) / totalMs) * 100 : 0;
+  const timingHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head"><strong>耗时与吞吐</strong><span class="ctx-badge dim">${tm.tool_exec_count ?? 0} 次工具调用</span></div>
+      ${hasTiming ? `
+        <div class="ctx-grid ctx-grid-3">
+          <div class="ctx-metric"><div class="ctx-metric-val">${fmtDur(tm.model_wait_ms || 0)}</div><div class="ctx-metric-lab">模型等待</div></div>
+          <div class="ctx-metric"><div class="ctx-metric-val">${fmtDur(tm.model_think_ms || 0)}</div><div class="ctx-metric-lab">模型思考</div></div>
+          <div class="ctx-metric"><div class="ctx-metric-val" style="color:var(--green)">${fmtDur(toolMs)}</div><div class="ctx-metric-lab">工具执行</div></div>
+        </div>
+        <div class="ctx-timebar">
+          <i style="flex:${waitShare};background:var(--accent)" title="模型等待 ${fmtDur(tm.model_wait_ms || 0)}"></i>
+          <i style="flex:${thinkShare};background:var(--accent-2)" title="模型思考 ${fmtDur(tm.model_think_ms || 0)}"></i>
+          <i style="flex:${toolShare};background:var(--green)" title="工具执行 ${fmtDur(toolMs)}"></i>
+        </div>
+        <div class="ctx-row"><span>总耗时</span><code>${fmtDur(totalMs)}</code></div>
+        <div class="ctx-row"><span>输出吞吐</span><code>${(stats.throughput_tok_per_s ?? 0).toFixed(1)} tok/s</code></div>
+      ` : '<div class="ctx-foot">本会话还没有可统计的耗时（尚未对话）。</div>'}
+    </div>`;
+
+  // ── 4c. context browser (drill-down by source) ────────────────────────
+  const browserCats = contextBrowserData(stats);
+  const browserHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head"><strong>上下文浏览器</strong><span class="ctx-badge dim">点分类展开</span></div>
+      ${contextBrowserHtml(browserCats)}
     </div>`;
 
   // ── 5. per-tool token ranking ─────────────────────────────────────────
@@ -1626,12 +1785,25 @@ function renderContext(stats) {
     ${pressureHtml}
     ${compHtml}
     ${trendHtml}
+    ${timingHtml}
+    ${browserHtml}
     ${usageHtml}
     ${toolHtml}
     ${msgHtml}
     ${compHtmlHist}`;
   const btn = $('#btn-reload-context');
   if (btn) btn.onclick = loadContextStats;
+  // Trend-chart mode switch: re-render only this card from the cached payload.
+  pane.querySelectorAll('.ctx-trend-mode').forEach((b) => {
+    b.onclick = () => {
+      ctxTrendMode = b.dataset.mode;
+      if (S.contextStats) renderContext(S.contextStats);
+    };
+  });
+  // Context browser: fold / unfold a category.
+  pane.querySelectorAll('.ctx-br-head').forEach((h) => {
+    h.onclick = () => h.parentElement.classList.toggle('open');
+  });
 }
 
 // ── git panel (read-only port of dsh-git status/diff/log) ──────────────────
