@@ -350,7 +350,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | `question_request` | interaction（ask_user_question） | `request_id`, `tool_call_id`, `questions`（`[{id, question, header, options, multi_select}]`） |
 | `question_resolved` | interaction（ask_user_question） | `request_id`, `tool_call_id`, `answers`（`[{id, selected, custom}]`）, `reason` |
 | `diff` | GuardedTool | `tool_call_id`, `diff`（`path`/`before`/`after`/`lines`/`added`/`removed`） |
-| `agent_end` | AgentEvent | `message_count` |
+| `agent_end` | AgentEvent | `message_count`, `stop_reason`, `reason`（非空时前端显示一条结束说明；覆盖 error/abort/max_tokens/空回复+工具失败）, `tool_failures` |
 | `error` | session / AgentEvent | `message` |
 | `cancelled` | session | `text` |
 | `agents_loaded` | capabilities（Agent 构建时） | `skills`, `mcp_tools`, `mcp_servers`（含连接状态/错误）, `errors` |

@@ -362,6 +362,14 @@ function applyEvent(event) {
       // The run is over: close any trailing instantaneous step (a final diff /
       // context note) so nothing is left stuck at "进行中".
       traceClose();
+      // Explain *why* the run stopped. An error / abort / max_tokens cutoff, or
+      // a failed tool followed by a blank reply, otherwise look like a silent
+      // interruption. The backend puts this in the persisted event, so the
+      // explanation also shows up on replay after a refresh.
+      if (p.reason) {
+        const kind = p.stop_reason === 'error' || p.stop_reason === 'aborted' ? 'error' : 'warn';
+        appendNote(`本次运行结束：${p.reason}`, kind);
+      }
       // Fork anchor lives at the END of a completed turn, not on the question
       // bubble: the child inherits this whole turn and the next input is a
       // genuinely new question rather than a repeat of the one above it.

@@ -1432,7 +1432,63 @@ fn map_agent_event(bus: &SharedBus, timings: &ToolTimings, event: AgentEvent) {
             );
         }
         AgentEnd { messages } => {
-            bus.emit("agent_end", json!({ "message_count": messages.len() }));
+            // rpi-agent ends the loop on `Stop` AND on `Error` / `Aborted` /
+            // `Length` / `Deferred`. A silent end leaves a blank assistant
+            // bubble plus "空闲", which reads like an unexplained interruption.
+            // Persist why the run stopped in this WireEvent so both the live UI
+            // and a replay after refresh can explain it.
+            let last_assistant = messages.iter().rev().find_map(|m| match m {
+                AgentMessage::Assistant(a) => Some(a.as_ref()),
+                _ => None,
+            });
+            let tool_failures = messages
+                .iter()
+                .filter(|m| matches!(m, AgentMessage::ToolResult(t) if t.is_error))
+                .count();
+            let error_message = last_assistant
+                .and_then(|a| a.error_message.clone())
+                .unwrap_or_default();
+            let empty_reply = last_assistant
+                .map(|a| Content::text_only(&a.content, "\n").trim().is_empty())
+                .unwrap_or(true);
+            let reason = match last_assistant.map(|a| a.stop_reason) {
+                Some(StopReason::Error) => {
+                    let detail: String = error_message.chars().take(200).collect();
+                    if detail.is_empty() {
+                        "模型返回错误，运行已停止（详见上方错误）".to_string()
+                    } else {
+                        format!("模型返回错误，运行已停止：{detail}")
+                    }
+                }
+                Some(StopReason::Aborted) => {
+                    "模型标记本次运行为已中止（aborted），已停止".to_string()
+                }
+                Some(StopReason::Length) => {
+                    "输出达到 max_tokens 上限，回答被截断（可在设置中调大「最大输出 tokens」）".to_string()
+                }
+                Some(StopReason::Deferred) => {
+                    "模型请求延后处理（deferred），本次运行已停止".to_string()
+                }
+                Some(StopReason::Pending) => {
+                    "模型响应未完成时连接结束，本次运行已停止".to_string()
+                }
+                _ if tool_failures > 0 && empty_reply => format!(
+                    "模型没有给出回复就结束了本次运行，有 {tool_failures} 个工具失败（详见上方失败卡片）；任务可能未完成"
+                ),
+                _ if empty_reply => {
+                    "模型未返回任何文本就结束了本次运行（没有可显示的内容）".to_string()
+                }
+                _ => String::new(), // a normal, answered completion needs no note
+            };
+            bus.emit(
+                "agent_end",
+                json!({
+                    "message_count": messages.len(),
+                    "stop_reason": last_assistant.map(|a| a.stop_reason.as_str()).unwrap_or("unknown"),
+                    "reason": reason,
+                    "tool_failures": tool_failures,
+                }),
+            );
         }
         RetryScheduled {
             attempt,
