@@ -67,7 +67,7 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 
 | 库 | 表 | 内容 |
 | --- | --- | --- |
-| `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、排序 |
+| `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、`supports_vision`（多模态）、`reasoning`（推理模型：开启后 `reasoning_content` 走「思考过程」卡片，不混进回答）、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
 | 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 登录相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`（与 CAS 二选一，由 `auth_user_mode` 决定哪套生效） |
@@ -79,6 +79,8 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 设置面板可新增 / 编辑 / 删除模型、工作区和角色，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**模型**与**角色**都可以在顶栏下拉快速切换（仅管理员）：模型下拉列出全部模型配置（显示 `provider · 模型 ID`，悬停可看名称），角色下拉切换当前角色（即系统提示词的预设人格：编码助手 / 架构设计 / 代码审查 / 测试工程师 / 调试排障 / 技术文档）；内置角色可在「恢复内置角色」按钮一键还原（自定义角色保留）。**普通用户**的模型/角色由管理员在「设置 → 登录 → 普通用户默认配置」里指定，顶栏下拉对他们只读（不会报「仅管理员可执行此操作」），下一次提问起生效。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型、工作区、角色或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
 
 左侧会话列表按工作区分组展示所有已登记工作区的会话；点某个会话会自动把该工作区设为当前（文件树、新建会话随之切换），分组标题上的「切换」按钮可以只切工作区而不换会话。每个会话的 Agent 始终在**它创建时所属的工作区**里运行，与当前激活的工作区无关。
+
+**推理模型（思考过程）**：部分 OpenAI 兼容端点（如 DeepSeek）把思考放在独立的 `reasoning_content` 字段，正常解析会流进「思考过程」卡片；但另一些端点默认把思考混在普通 `content` 里，且在续跑/压缩后把上一轮只有思考的消息丢弃，导致思考「跑到回答外面」。若你的模型有独立思考通道，在「设置 → 模型」打开该模型的**推理模型**开关：服务端会用 DeepSeek 思考兼容配置（回传 `reasoning_content`、思考计入预算并预留输出空间），让思考稳定走卡片而非回答。关闭时保持端点原样交付，不影响普通模型。
 
 首次启动自动建库：一个 `faux` 离线演示模型 + 一个以启动目录为路径的工作区。旧的 `config.json` / `sessions/` 数据**不迁移**，从空库开始。
 

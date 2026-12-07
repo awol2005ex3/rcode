@@ -595,6 +595,7 @@ CREATE TABLE IF NOT EXISTS models (
   api_key     TEXT NOT NULL DEFAULT '',
   enabled     INTEGER NOT NULL DEFAULT 1,
   supports_vision INTEGER NOT NULL DEFAULT 0,
+  reasoning   INTEGER NOT NULL DEFAULT 0,
   sort_order  INTEGER NOT NULL DEFAULT 0,
   created_at  INTEGER NOT NULL
 );
@@ -748,6 +749,21 @@ impl GlobalDb {
         if has_vision == 0 {
             conn.execute(
                 "ALTER TABLE models ADD COLUMN supports_vision INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        // Reasoning-capable models (DeepSeek-style thinking) need an explicit
+        // flag so rpi-ai routes their reasoning_content to the thinking card.
+        let has_reasoning: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('models') WHERE name='reasoning'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_reasoning == 0 {
+            conn.execute(
+                "ALTER TABLE models ADD COLUMN reasoning INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -973,7 +989,7 @@ impl GlobalDb {
     pub fn models(&self) -> Result<Vec<ModelConfig>> {
         let conn = lock(&self.conn);
         let mut stmt = conn.prepare(
-            "SELECT id,name,provider,model_id,base_url,api_key,enabled,supports_vision,sort_order,created_at
+            "SELECT id,name,provider,model_id,base_url,api_key,enabled,supports_vision,reasoning,sort_order,created_at
              FROM models ORDER BY sort_order, created_at",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -986,8 +1002,9 @@ impl GlobalDb {
                 api_key: r.get(5)?,
                 enabled: r.get::<_, i64>(6)? != 0,
                 supports_vision: r.get::<_, i64>(7)? != 0,
-                sort_order: r.get(8)?,
-                created_at: r.get(9)?,
+                reasoning: r.get::<_, i64>(8)? != 0,
+                sort_order: r.get(9)?,
+                created_at: r.get(10)?,
             })
         })?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -1254,6 +1271,7 @@ impl GlobalDb {
             out.base_url = m.base_url.clone();
             out.api_key = m.api_key.clone();
             out.supports_vision = m.supports_vision;
+            out.reasoning = m.reasoning;
         }
         let active_ws = kv.get("active_workspace_id");
         let ws = active_ws
@@ -1426,11 +1444,12 @@ impl GlobalDb {
                 m.created_at = now_ms();
             }
             tx.execute(
-                "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,supports_vision,sort_order,created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,supports_vision,reasoning,sort_order,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     m.id, m.name, m.provider, m.model_id, m.base_url, m.api_key,
-                    i64::from(m.enabled), i64::from(m.supports_vision), i as i64, m.created_at
+                    i64::from(m.enabled), i64::from(m.supports_vision),
+                    i64::from(m.reasoning), i as i64, m.created_at
                 ],
             )?;
         }

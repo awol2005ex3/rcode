@@ -13,11 +13,12 @@ use rpi_agent::{Agent, AgentBuilder, AgentEvent, AgentMessage, StreamFn, stream_
 use rpi_ai::event_stream::create_assistant_message_event_stream;
 use rpi_ai::providers::faux::{FauxProvider, FauxScript};
 use rpi_ai::providers::openai_completions::OpenAiCompletionsProvider;
+use rpi_ai::model::{MaxTokensField, OpenaiCompletionsCompat, OpenaiThinkingFormat};
 use rpi_ai::types::{ImageContentType, StopReason};
 use rpi_ai::{
     Api, AssistantMessageEvent, Content, Context as AiContext, ImageContent,
-    InputModality, Message as AiMessage, Model, Provider, SimpleStreamOptions, UserContent,
-    UserMessage,
+    InputModality, Message as AiMessage, Model, Provider, SimpleStreamOptions, StreamingProtocolCompat,
+    ThinkingLevel, UserContent, UserMessage,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
@@ -1086,6 +1087,29 @@ pub(crate) fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider
     // models draw from this while thinking, so a small value ends the run early
     // with `finish_reason=length` and no answer. Admin-configurable.
     model.max_tokens = u64::from(cfg.max_tokens);
+    // A reasoning model streams chain-of-thought in a dedicated field. Without
+    // this config rpi-ai still *parses* `reasoning_content` deltas, but it will
+    // not echo them back on later turns — a truncated thinking-only turn then
+    // gets dropped and the model re-emits its reasoning as plain prose in the
+    // answer (the "thinking leaked out of the card" symptom). Enabling the
+    // DeepSeek compat keeps reasoning on its own channel across the whole run.
+    if cfg.reasoning {
+        model.reasoning = true;
+        model.compat = Some(StreamingProtocolCompat::OpenaiCompletions(
+            OpenaiCompletionsCompat {
+                thinking_format: Some(OpenaiThinkingFormat::Deepseek),
+                requires_reasoning_content: Some(true),
+                reasoning_counts_toward_max_tokens: Some(true),
+                // DeepSeek controls thinking via `thinking`, not the OpenAI
+                // `reasoning_effort` field — do not emit the latter.
+                supports_reasoning_effort: Some(false),
+                // The endpoint bills reasoning inside `max_tokens`; keep the
+                // plain field name and let rpi-ai reserve headroom on top.
+                max_tokens_field: Some(MaxTokensField::MaxTokens),
+                ..Default::default()
+            },
+        ));
+    }
     // Only advertise image input when the model profile says it supports vision.
     // The OpenAI-compatible provider drops image blocks entirely when `Image` is
     // absent from `model.input`, so a text-only model silently ignores them.
@@ -1184,6 +1208,12 @@ fn make_stream_fn(
             let mut opts = opts.clone();
             opts.stream_idle_timeout = Some(stream_idle_timeout);
             opts.max_retries = Some(0);
+            // Turn on the thinking channel for reasoning models. Without it the
+            // DeepSeek compat above would send `thinking: {"type":"disabled"}`
+            // and reasoning would fall back into plain content.
+            if model.reasoning {
+                opts.reasoning = Some(ThinkingLevel::Medium);
+            }
             let signal = opts.signal.clone();
             let bus = bus.clone();
             let deadline_ms = deadline_ms.clone();

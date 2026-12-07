@@ -135,6 +135,11 @@ pub struct AppConfig {
     /// Whether the active model accepts image inputs; when false attached images
     /// are dropped with a warning before the model is called.
     pub supports_vision: bool,
+    /// Whether the active model exposes reasoning in a dedicated
+    /// `reasoning_content` channel (DeepSeek-style thinking models). When off,
+    /// any chain-of-thought the endpoint returns in plain `content` stays in
+    /// the assistant text, exactly as the provider delivered it.
+    pub reasoning: bool,
     /// HTTPS proxy for OpenAI-compatible endpoints, e.g. `https://proxy:8443`.
     /// Empty means fall back to `proxy_url` (or environment default).
     pub https_proxy: String,
@@ -224,6 +229,7 @@ impl Default for AppConfig {
             compaction_threshold_ratio: DEFAULT_COMPACTION_THRESHOLD_RATIO,
             compaction_retain_ratio: DEFAULT_COMPACTION_RETAIN_RATIO,
             supports_vision: false,
+            reasoning: false,
             https_proxy: String::new(),
             memory_enabled: true,
             embedding: EmbeddingConfig::default(),
@@ -938,6 +944,10 @@ pub struct ModelConfig {
     /// false, attached images are silently dropped with a one-time warning.
     #[serde(default)]
     pub supports_vision: bool,
+    /// Whether this model streams reasoning in a dedicated `reasoning_content`
+    /// channel that must be routed to the thinking card instead of the answer.
+    #[serde(default)]
+    pub reasoning: bool,
     #[serde(default)]
     pub sort_order: i64,
     #[serde(default)]
@@ -959,6 +969,7 @@ pub struct ModelView {
     pub api_key_masked: String,
     pub enabled: bool,
     pub supports_vision: bool,
+    pub reasoning: bool,
     pub sort_order: i64,
     pub created_at: i64,
 }
@@ -975,6 +986,7 @@ impl ModelView {
             api_key_masked: mask_key(&m.api_key),
             enabled: m.enabled,
             supports_vision: m.supports_vision,
+            reasoning: m.reasoning,
             sort_order: m.sort_order,
             created_at: m.created_at,
         }

@@ -219,6 +219,11 @@ function editorFieldsHtml(kind, item) {
            ${item.supports_vision ? 'checked' : ''} />
          <span><strong>支持图片（多模态）</strong><em>关闭时附加的图片会被忽略并告警</em></span>
        </label>`,
+      `<label class="switch-row wide" style="grid-column:1 / -1;">
+         <input type="checkbox" data-kind="model" data-idx="0" data-field="reasoning"
+           ${item.reasoning ? 'checked' : ''} />
+         <span><strong>推理模型（思考过程单独显示）</strong><em>开启后 reasoning_content 走「思考过程」卡片，不会混进回答；适用于 DeepSeek 等带独立思考通道的模型</em></span>
+       </label>`,
     ].join('');
   }
   if (kind === 'workspace') {
@@ -598,6 +603,7 @@ async function saveSettings() {
       id: m.id, name: m.name, provider: m.provider, model_id: m.model_id || '',
       base_url: m.base_url || '', api_key: m.api_key || '',
       enabled: m.enabled !== false, supports_vision: !!m.supports_vision,
+      reasoning: !!m.reasoning,
       sort_order: m.sort_order || 0, created_at: m.created_at || 0,
     })),
     workspaces: (S.settings.workspaces || []).map((w) => ({
