@@ -1590,6 +1590,25 @@ async fn get_agents(State(state): State<SharedState>, user: CurrentUser) -> Resu
         ),
         Err(_) => (Vec::new(), Vec::new()),
     };
+    // Managed (config.sqlite) MCP servers this identity may see. The panel's
+    // static report only covers `.agents` files, so these DB rows would never
+    // show a card at all — merge them in, mirroring what the Agent actually
+    // loads in `resolve_managed_capabilities` (ws-db first, then global).
+    let enforced_global = state.auth.read().await.enabled;
+    let is_admin_global = !enforced_global || user.0.is_admin();
+    let allowed_global = state
+        .global
+        .grants_for_user(&user.0.username, "mcp")
+        .unwrap_or_default();
+    let global_mcp: Vec<_> = state
+        .global
+        .mcp_list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| {
+            m.enabled && (is_admin_global || allowed_global.iter().any(|id| id == &m.id))
+        })
+        .collect();
     // Managed (config.sqlite) skills this identity may see: admins / auth-off
     // see every enabled one, regular users only those granted. Workspace-DB
     // skills apply to every session in that workspace, so they are always
@@ -1666,6 +1685,32 @@ async fn get_agents(State(state): State<SharedState>, user: CurrentUser) -> Resu
             let mut card = json!({
                 "name": entry.name,
                 "source": "ws-db",
+                "transport": transport,
+                "disabled": !entry.enabled,
+                "enabled": entry.enabled,
+            });
+            if is_admin {
+                card["id"] = json!(entry.id);
+                card["version"] = json!(entry.active_version);
+            }
+            list.push(card);
+        }
+        // Global registry rows that no ws-db entry shadows. ws-db already won
+        // the name collision above (same precedence the Agent uses at load).
+        for entry in &global_mcp {
+            if ws_mcp.iter().any(|e| e.name == entry.name) {
+                continue;
+            }
+            let transport = if entry.config.get("url").and_then(Value::as_str).is_some() {
+                "HTTP"
+            } else if entry.config.get("command").and_then(Value::as_str).is_some() {
+                "STDIO"
+            } else {
+                "?"
+            };
+            let mut card = json!({
+                "name": entry.name,
+                "source": "managed",
                 "transport": transport,
                 "disabled": !entry.enabled,
                 "enabled": entry.enabled,

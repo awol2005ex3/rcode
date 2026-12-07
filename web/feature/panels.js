@@ -1186,6 +1186,22 @@ async function loadCapabilities() {
     const [data] = await Promise.all([api('/api/agents'), loadWorkspaceCapabilities()]);
     S.capabilities = data;
     renderCapabilities();
+    // 方案 B：打开面板时自动对每个已启用的 MCP 服务做一次现场探测，
+    // 没连上的服务直接以红色错误显示在卡片状态行（复用 mcpStatusLine 已有的 error 渲染）。
+    // 探测结果缓存进 S.mcpTools，不会重复发请求。
+    const servers = (data.mcp_servers || []).filter((s) => !s.disabled);
+    await Promise.all(servers.map(async (s) => {
+      try {
+        const probe = await api('/api/agents/mcp-tools', {
+          method: 'POST',
+          body: JSON.stringify({ name: s.name }),
+        });
+        S.mcpTools.set(s.name, { state: 'ok', tools: probe.tools || [], at: Date.now() });
+      } catch (err) {
+        S.mcpTools.set(s.name, { state: 'error', error: err.message, at: Date.now() });
+      }
+    }));
+    renderCapabilities();
   } catch (err) {
     const pane = $('#pane-agents');
     if (pane) pane.innerHTML = `<div class="pane-empty">读取能力列表失败：${esc(err.message)}</div>`;
