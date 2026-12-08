@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use rpi_agent::{AgentError, AgentTool, AgentToolResult, ToolExecutionMode, ToolResultPartial};
 use rpi_ai::Tool;
 use rpi_tools::{
-    ExecutionEnv, ExecutionToolContext, MutatingEnv, OsExecutionEnv, create_find_tool,
-    create_grep_tool, create_ls_tool, create_read_tool, create_write_tool,
+    ExecutionEnv, ExecutionToolContext, MutatingEnv, OsExecutionEnv, create_read_tool,
+    create_write_tool,
 };
 #[cfg(windows)]
 use base64::Engine as _;
@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::edit_tool::RcodeEditTool;
 use crate::events::{SharedApprovals, SharedBus};
 use crate::workspace::{diff_payload, resolve_agent_path, safe_join};
+use crate::agent::lookup_tools::{create_find_tool, create_grep_tool, create_ls_tool};
 
 #[derive(Clone)]
 pub struct ToolRuntime {
@@ -891,11 +892,12 @@ impl AgentTool for CalcTool {
             return Err(AgentError::Validation("calc 表达式不能为空".into()));
         }
 
-        let context = evalexpr::context_map! {
-            "pi" => std::f64::consts::PI,
-            "e" => std::f64::consts::E,
-        }
-        .map_err(|e| AgentError::Tool(format!("calc 初始化上下文失败: {e}")))?;
+        let context: evalexpr::HashMapContext<evalexpr::DefaultNumericTypes> =
+            evalexpr::context_map! {
+                "pi" => float std::f64::consts::PI,
+                "e" => float std::f64::consts::E,
+            }
+            .map_err(|e| AgentError::Tool(format!("calc 初始化上下文失败: {e}")))?;
 
         let result = evalexpr::eval_with_context(expression, &context)
             .map_err(|e| AgentError::Tool(format!("calc 表达式求值失败: {e}")))?;
@@ -1273,7 +1275,14 @@ impl GuardedTool {
         // outside the session workspace is still a real mutation: fall back to
         // the raw path instead of letting safe_join reject it and silently
         // dropping the diff (the Changes pane would stay at 0 forever).
-        let path = safe_join(&self.runtime.workspace, raw).unwrap_or_else(|_| PathBuf::from(raw));
+        // Prefer the workspace-aware resolution (which also folds the model's
+        // `/workspace/...` alias onto the real root) so the before-state is read
+        // from where the write will actually land; only when that fails do we
+        // keep the raw path.
+        let resolved = resolve_agent_path(&self.runtime.workspace, raw).ok();
+        let path = resolved
+            .or_else(|| safe_join(&self.runtime.workspace, raw).ok())
+            .unwrap_or_else(|| PathBuf::from(raw));
         let rel = self.diff_label(&path, raw);
         let before = std::fs::read_to_string(&path).unwrap_or_default();
         Some((rel, path, before))

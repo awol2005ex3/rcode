@@ -6,6 +6,7 @@ pub mod edit_diff_util;
 pub mod edit_tool;
 pub mod faux;
 pub mod interaction;
+pub mod lookup_tools;
 pub mod mcp;
 pub mod memory;
 pub mod memory_embedding;

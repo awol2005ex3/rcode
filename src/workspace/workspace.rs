@@ -24,7 +24,8 @@ pub fn safe_join(workspace: &Path, rel: &str) -> Result<PathBuf> {
     if trimmed.is_empty() {
         return Ok(workspace.to_path_buf());
     }
-    let candidate = Path::new(trimmed);
+    let trimmed_str: &str = trimmed.as_ref();
+    let candidate = Path::new(trimmed_str);
     if candidate.is_absolute() {
         bail!("absolute paths are not allowed");
     }
@@ -45,6 +46,26 @@ pub fn safe_join(workspace: &Path, rel: &str) -> Result<PathBuf> {
     Ok(joined)
 }
 
+/// The agent's system prompt and tool docs refer to the workspace root as
+/// `/workspace/...` (the container convention models are trained on). On a
+/// native host that path doesn't exist — it's the model's name for *our*
+/// workspace — so a leading `/workspace/` must resolve to the workspace root
+/// rather than being treated as a host absolute path. Without this shim the
+/// path gets joined under the workspace (`<root>/workspace/app`) and then
+/// rejected as out-of-workspace on Windows (where `Path::is_absolute` is false
+/// for a leading `/`), or fails on Linux. Strips exactly one leading
+/// `/workspace` segment; deeper occurrences are left untouched.
+fn strip_workspace_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    let norm = raw.replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix("/workspace/") {
+        return std::borrow::Cow::Owned(rest.to_string());
+    }
+    if norm == "/workspace" {
+        return std::borrow::Cow::Owned(String::new());
+    }
+    std::borrow::Cow::Borrowed(raw.trim())
+}
+
 /// Resolve an agent file-tool path and guarantee it stays inside `workspace`.
 ///
 /// Unlike the Web-facing `safe_join`, agent tools legitimately accept absolute
@@ -55,11 +76,15 @@ pub fn safe_join(workspace: &Path, rel: &str) -> Result<PathBuf> {
 /// model from *asking* to read `~/.rcode/config.sqlite` or `../other-user/...`
 /// directly through a file tool, and produces a clear error instead.
 pub fn resolve_agent_path(workspace: &Path, raw: &str) -> Result<PathBuf> {
-    let trimmed = raw.trim();
+    // Fold the model's `/workspace/...` alias onto the real workspace root
+    // before absolute-path detection, so the convention resolves correctly on
+    // native hosts where no such directory exists.
+    let trimmed = strip_workspace_prefix(raw);
     if trimmed.is_empty() {
         return Ok(workspace.to_path_buf());
     }
-    let candidate = Path::new(trimmed);
+    let trimmed_str: &str = trimmed.as_ref();
+    let candidate = Path::new(trimmed_str);
     // Resolve relative paths against the workspace, which is the tools' cwd.
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
@@ -79,7 +104,7 @@ pub fn resolve_agent_path(workspace: &Path, raw: &str) -> Result<PathBuf> {
         .unwrap_or_else(|_| workspace.to_path_buf());
 
     if !canon_base.starts_with(&root) {
-        bail!("路径超出工作区: {}", trimmed);
+        bail!("路径超出工作区: {}", raw);
     }
 
     let mut resolved = canon_base;

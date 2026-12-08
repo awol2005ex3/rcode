@@ -1513,7 +1513,7 @@ fn map_agent_event(
         MessageUpdate {
             assistant_message_event,
             ..
-        } => match assistant_message_event {
+        } => match *assistant_message_event {
             AssistantMessageEvent::TextDelta { delta, content_index, .. } => {
                 bus.emit("message_delta", json!({ "delta": delta, "index": content_index }));
             }
