@@ -646,6 +646,14 @@ fn parse_edits_string(s: &str) -> Option<serde_json::Value> {
     if !trimmed.starts_with('[') {
         return None;
     }
+    // Real model output that fails whole-string parsing is usually a long,
+    // multi-edit array whose tail is damaged (a dropped `}` on the last object,
+    // or a stray trailing `}`), or that was cut off mid-object. The single-object
+    // "last quote" fallback below only rescues one short object, so recover the
+    // array element-by-element first and keep every leading well-formed edit.
+    if let Some(repaired) = repair_edits_array(trimmed) {
+        return Some(repaired);
+    }
     let last_quote = {
         let mut escaped = false;
         let mut last = None;
@@ -663,7 +671,7 @@ fn parse_edits_string(s: &str) -> Option<serde_json::Value> {
         last?
     };
     let head = &trimmed[..=last_quote];
-    for suffix in ["}]", "}]}", "]}", "]", "}"] {
+    for suffix in ["}]", "}]}]", "]}", "]", "}"] {
         let candidate = format!("{head}{suffix}");
         if let Ok(v) = serde_json::from_str::<Value>(&candidate) {
             if v.is_array() || is_single_edit_object(&v) {
@@ -676,6 +684,248 @@ fn parse_edits_string(s: &str) -> Option<serde_json::Value> {
         }
     }
     None
+}
+
+/// Recover the edits array element-by-element: find each top-level `{ ... }`
+/// object inside the outer `[ ... ]` (skipping escaped content inside strings),
+/// parse each one on its own, and stop at the first object that fails. This
+/// rescues multi-edit arrays whose tail was truncated or brace-corrupted — the
+/// damaged last object is dropped and the earlier, well-formed edits survive.
+fn repair_edits_array(s: &str) -> Option<serde_json::Value> {
+    use serde_json::Value;
+
+    // Real model output that fails whole-string parsing corrupts in two distinct
+    // ways, so repair in two passes.
+    //
+    // Pass 1 — escape raw control characters inside string literals. When the
+    // model stringifies a JSON array it sometimes leaves literal newlines inside
+    // string *values* (e.g. a long `newText` block). JSON forbids raw control
+    // chars in strings, so re-quote them as `\n`. This is the dominant failure
+    // for large enum-listing edits.
+    let escaped = escape_control_chars_in_strings(s);
+
+    // Pass 2 — close a truncated tail. After escaping, track string/brace depth
+    // at the end: if we are mid-string, terminate it (dropping a pending lone
+    // `\` so the closing quote isn't escaped away); then close every open object
+    // and the outer array. The model very often emits a complete edit and simply
+    // drops the final `}` / `]`, or leaves one stray `}`.
+    let mut closed = close_truncated_tail(&escaped);
+
+    // A stray `}` after the array already closed is common junk; retry without it.
+    if serde_json::from_str::<Value>(&closed).is_err() {
+        let trimmed = closed.trim_end();
+        if trimmed.ends_with("]}") {
+            closed = trimmed[..trimmed.len() - 1].to_string();
+        }
+    }
+
+    if let Ok(v) = serde_json::from_str::<Value>(&closed) {
+        if v.is_array() {
+            return Some(v);
+        }
+    }
+
+    // Pass 3 — the tail-close above fixes a truncated *tail*, but some real
+    // outputs are damaged in the *middle*: the model writes the array's `]`
+    // where the object's `}` belongs (e.g. `...);"], {"newText": ...`), so the
+    // whole-document parse still fails even after closing the tail. Recover the
+    // array element-by-element instead: each well-formed top-level `{...}` is
+    // parsed on its own and kept, and a `]` met while inside an object is
+    // treated as that object's close. Any damaged tail is dropped, so the
+    // leading valid edit(s) survive. The edit tool then validates oldText
+    // against the file: a recovered-but-partial oldText either matches and
+    // replaces correctly, or fails cleanly — never a silent wrong write.
+    if let Some(v) = scan_array_elements(&escaped) {
+        return Some(v);
+    }
+    None
+}
+
+/// Escape raw control characters (newline, CR, tab) that appear inside a JSON
+/// string literal. String/escape state is tracked so structural characters
+/// outside strings are left untouched.
+fn escape_control_chars_in_strings(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(ch);
+            } else {
+                match ch {
+                    '\\' => {
+                        escaped = true;
+                        out.push(ch);
+                    }
+                    '"' => {
+                        in_string = false;
+                        out.push(ch);
+                    }
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push(ch),
+                }
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_string = true;
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}
+
+/// Close a truncated JSON tail: if parsing ends mid-string, terminate it (and
+/// drop a trailing lone `\`); then append the `}`s / `]` needed to balance the
+/// open braces/brackets. Returns a best-effort complete document.
+fn close_truncated_tail(s: &str) -> String {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    for ch in s.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else {
+                match ch {
+                    '\\' => escaped = true,
+                    '"' => in_string = false,
+                    _ => {}
+                }
+            }
+        } else {
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = s.to_string();
+    if in_string {
+        out = out.trim_end().to_string();
+        if out.ends_with('\\') {
+            out.pop();
+        }
+        out.push('"');
+        // Re-measure depth after terminating the string (closing it can't change
+        // brace depth, but be safe).
+    }
+    if depth > 0 {
+        for _ in 0..depth {
+            out.push('}');
+        }
+        out.push(']');
+    } else {
+        // The object(s) balanced but the outer array was never closed.
+        out.push(']');
+    }
+    out
+}
+/// Recover array elements one at a time from a damaged edits string. Walks the
+/// outer `[ ... ]`, treating each top-level `{ ... }` as an edit object and
+/// parsing it independently. A `]` encountered while inside an object (the model
+/// writing the array's close where the object's `}` belongs) is treated as that
+/// object's close and the array ends there. A truncated final object is closed
+/// best-effort and parsed; if it still fails it is dropped. Returns the leading
+/// well-formed edits, or `None` when nothing usable is found.
+fn scan_array_elements(s: &str) -> Option<serde_json::Value> {
+    use serde_json::Value;
+
+    let start = s.find('[')?;
+    let bytes = s.as_bytes();
+    let mut out: Vec<Value> = Vec::new();
+    let mut i = start + 1;
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut obj_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'"' => {
+                in_string = true;
+                i += 1;
+            }
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(st) = obj_start.take() {
+                        if let Ok(v) = serde_json::from_str::<Value>(&s[st..=i]) {
+                            if v.is_object() {
+                                out.push(v);
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b']' => {
+                // `]` where an object's `}` was expected: close that object and
+                // stop (the model misplaced the array's close).
+                if depth > 0 {
+                    if let Some(st) = obj_start.take() {
+                        if let Ok(v) = serde_json::from_str::<Value>(&format!("{}{}", &s[st..i], "}")) {
+                            if v.is_object() {
+                                out.push(v);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    // Truncated tail: an object that never closed. Close it best-effort.
+    if let Some(st) = obj_start {
+        let mut frag = s[st..].to_string();
+        if !frag.trim_end().ends_with('}') {
+            frag.push('}');
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&frag) {
+            if v.is_object() {
+                out.push(v);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Array(out))
+    }
 }
 
 fn file_err_to_agent(e: FileError) -> AgentError {
@@ -1122,6 +1372,43 @@ mod tests {
         let input: EditInput = serde_json::from_value(prepare_edit_arguments(raw)).unwrap();
         assert_eq!(input.edits.len(), 1);
         assert_eq!(apply("/x", "a\nb\nc\n", &input.edits).unwrap(), "a\nB\nc\n");
+    }
+
+    // Real failure from a session: the model stringified the edits array but
+    // left a raw newline inside the (huge) newText value, then truncated the
+    // tail (no closing `"` / `}` / `]`). Whole-string parse fails on the raw
+    // control char. The repair must escape the newline and close the tail.
+    #[test]
+    fn stringified_edits_with_raw_newline_and_truncated_tail_is_repaired() {
+        let raw = serde_json::json!({
+            "path": "x",
+            // note the literal \n inside the string value + missing closers
+            "edits": "[{\"newText\": \"REPLACED(key = \\\"x\\\",\n    MORE(key = \\\"y\\\")"
+        });
+        let input: EditInput = serde_json::from_value(prepare_edit_arguments(raw)).unwrap();
+        assert_eq!(input.edits.len(), 1);
+        let new_text = &input.edits[0].new_text;
+        // The raw newline became a real one in the recovered value.
+        assert!(
+            new_text.contains("REPLACED") && new_text.contains("MORE"),
+            "recovered newText should keep its content: {new_text:?}"
+        );
+    }
+
+    // Second real failure: the model emitted two edits but wrote the array's
+    // `]` where the first object's `}` belongs (`...);"], {"newText": ...`),
+    // which breaks whole-string parsing mid-array. The per-element scanner must
+    // recover the leading well-formed edit.
+    #[test]
+    fn stringified_edits_with_misplaced_array_close_is_repaired() {
+        let raw = serde_json::json!({
+            "path": "x",
+            "edits": "[{\"oldText\": \"a\", \"newText\": \"A\"], {\"oldText\": \"b\", \"newText\": \"B\"}]"
+        });
+        let input: EditInput = serde_json::from_value(prepare_edit_arguments(raw)).unwrap();
+        assert!(input.edits.len() >= 1, "should recover at least the first edit");
+        assert_eq!(input.edits[0].old_text.as_deref(), Some("a"));
+        assert_eq!(apply("/x", "a\nb\nc\n", &input.edits).unwrap(), "A\nb\nc\n");
     }
 
     #[test]
