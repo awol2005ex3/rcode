@@ -3515,7 +3515,9 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "codepage",
  "dirs 7.0.0",
+ "encoding_rs",
  "evalexpr",
  "futures-util",
  "globset",
@@ -3544,6 +3546,7 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "walkdir 3.0.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

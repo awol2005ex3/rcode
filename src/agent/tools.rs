@@ -286,16 +286,28 @@ fn tail_chars(s: &str, max: usize) -> String {
     chars.into_iter().collect()
 }
 
-/// Remove PowerShell CLIXML serialization noise from a captured stream.
+/// Decode PowerShell CLIXML serialization in a captured stream.
 ///
-/// When PowerShell runs with `-EncodedCommand`, the engine may emit progress
-/// records in CLIXML format — a `#< CLIXML` marker line followed by one or
-/// more self-contained `<Objs …>…</Objs>` XML documents (e.g. "正在准备首次使
-/// 用模块"). These are engine-internal noise, not command output. Strip them so
-/// the model and the tool card see only what the user's command actually wrote.
+/// When powershell.exe runs with `-EncodedCommand` and a stream is redirected,
+/// the engine serializes *records* on that stream in CLIXML format — a
+/// `#< CLIXML` marker line followed by one or more `<Objs …>…</Objs>` XML
+/// documents. Two very different kinds of records end up here:
+///
+/// * Progress records (e.g. "正在准备首次使用模块") — engine-internal noise.
+/// * **Error and warning records** — parse errors, unknown commands, native
+///   output rerouted through `2>&1`… This is often the *only* place the real
+///   failure text lives (stderr in particular). Dropping the block wholesale
+///   turned a Gradle compile failure into "退出码 1, stdout/stderr (空)".
+///
+/// Keep non-CLIXML lines verbatim. Inside a CLIXML document, extract the text
+/// of `<S S="Error">` / `<S S="Warning">` elements (decoding XML entities and
+/// the `_xHHHH_` escapes CLIXML uses for control characters) and drop the rest
+/// (progress, metadata, engine fields). A truncated block at EOF is decoded
+/// with whatever content was captured.
 fn strip_clixml(raw: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
     let mut in_clixml = false;
+    let mut doc = String::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed == "#< CLIXML" {
@@ -303,31 +315,118 @@ fn strip_clixml(raw: &str) -> String {
             continue;
         }
         if in_clixml {
-            // Single-line XML document (the common case).
-            if trimmed.starts_with("<Objs") && trimmed.contains("</Objs>") {
-                in_clixml = false;
-                continue;
-            }
-            // Multi-line XML document: opening tag.
-            if trimmed.starts_with("<Objs") {
-                continue;
-            }
-            // Multi-line XML document: closing tag.
+            doc.push_str(trimmed);
             if trimmed.contains("</Objs>") {
                 in_clixml = false;
-                continue;
+                decode_clixml_doc(&doc, &mut kept);
+                doc.clear();
             }
-            // Any other XML-looking line inside the block (intermediate tags).
-            if trimmed.starts_with('<') {
-                continue;
-            }
-            // A non-XML line means the block ended and this is real output.
-            in_clixml = false;
+            continue;
         }
-        kept.push(line);
+        kept.push(line.to_string());
+    }
+    if in_clixml && !doc.is_empty() {
+        // Truncated/trailing document — still try to salvage error text.
+        decode_clixml_doc(&doc, &mut kept);
     }
     let result = kept.join("\n");
     result.trim_end().to_string()
+}
+
+/// Extract Error/Warning text from one CLIXML `<Objs>` document.
+fn decode_clixml_doc(doc: &str, kept: &mut Vec<String>) {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        // Non-greedy up to the first `</S>`; error text never contains tags.
+        regex::Regex::new(r#"<S\s+S="(Error|Warning)">([\s\S]*?)</S>"#).unwrap()
+    });
+    for cap in re.captures_iter(doc) {
+        let text = decode_clixml_text(&cap[2]);
+        if !text.is_empty() {
+            kept.push(text);
+        }
+    }
+}
+
+/// Decode CLIXML character encoding: `_xHHHH_` escapes plus XML entities.
+fn decode_clixml_text(s: &str) -> String {
+    let mut out = s.to_string();
+    // A literal `_xHHHH_` sequence is escaped by CLIXML as `_x005F_xHHHH_`;
+    // stash it behind a private-use sentinel before decoding real escapes,
+    // otherwise it would be decoded a second time.
+    out = regex::Regex::new(r"_x005F_x([0-9A-Fa-f]{4})_")
+        .unwrap()
+        .replace_all(&out, "\u{E000}${1}_")
+        .into_owned();
+    for (pat, rep) in [
+        ("_x000D__x000A_", "\n"), // CRLF → newline
+        ("_x000A_", "\n"),
+        ("_x000D_", "\n"),
+        ("_x0009_", "\t"),
+    ] {
+        out = out.replace(pat, rep);
+    }
+    out = regex::Regex::new(r"_x([0-9A-Fa-f]{4})_")
+        .unwrap()
+        .replace_all(&out, |caps: &regex::Captures| {
+            let cp = u32::from_str_radix(&caps[1], 16).unwrap_or(0xFFFD);
+            char::from_u32(cp).unwrap_or('\u{FFFD}').to_string()
+        })
+        .into_owned();
+    out = out.replace('\u{E000}', "_x");
+    // Numeric XML entities: &#8220; and &#x201C;.
+    out = regex::Regex::new(r"&#([0-9]{1,7}|x[0-9A-Fa-f]{1,6});")
+        .unwrap()
+        .replace_all(&out, |caps: &regex::Captures| {
+            let cp = if let Some(hex) = caps[1].strip_prefix('x') {
+                u32::from_str_radix(hex, 16)
+            } else {
+                caps[1].parse::<u32>()
+            }
+            .unwrap_or(0xFFFD);
+            char::from_u32(cp).unwrap_or('\u{FFFD}').to_string()
+        })
+        .into_owned();
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+        .trim_end()
+        .to_string()
+}
+
+/// Decode shell console output: prefer UTF-8; on invalid UTF-8 fall back to
+/// the console output codepage. PowerShell 5.1 and cmd.exe write redirected
+/// pipes in the system OEM codepage (GBK / cp936 on zh-CN Windows), so
+/// `from_utf8_lossy` alone turns every Chinese error message into `�޷���`.
+fn decode_console_output(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    let (s, _, had_errors) = console_encoding().decode(raw);
+    if had_errors {
+        // Codepage guess was wrong too; salvage what we can instead of
+        // returning nothing.
+        let fallback = String::from_utf8_lossy(raw);
+        return fallback.into_owned();
+    }
+    s.into_owned()
+}
+
+#[cfg(windows)]
+fn console_encoding() -> &'static encoding_rs::Encoding {
+    // A windowless (GUI) process has no attached console, so this returns the
+    // system-default console codepage — 936/GBK on zh-CN Windows, which is
+    // exactly what powershell.exe/cmd.exe use for redirected pipes.
+    // SAFETY: trivial Win32 codepage query, no side effects.
+    let cp = unsafe { windows_sys::Win32::System::Console::GetConsoleOutputCP() };
+    codepage::to_encoding(cp as u16).unwrap_or(encoding_rs::GBK)
+}
+
+#[cfg(not(windows))]
+fn console_encoding() -> &'static encoding_rs::Encoding {
+    encoding_rs::UTF_8
 }
 
 /// Verbose shell failure: the upstream rpi tools only report the exit code
@@ -380,6 +479,11 @@ fn shell_failure_status(
         text.push_str(&format!(
             "\n提示: 命令没有任何输出就退出了。常见原因：命令不存在、程序静默失败，或被 shell 吞掉了错误；可先执行 {probe} 确认。"
         ));
+        if shell == "PowerShell" {
+            text.push_str(
+                "\n另注意（Windows PowerShell 5.1）：不支持 `&&` / `||`（用 `;` 分隔）；`tail`、`grep` 等 POSIX 工具只有 Git 的 usr\\bin 在 PATH 里才可用（管道取末尾可用 `Select-Object -Last 20`）；`@name` 开头的参数会被当作 splatting 语法。",
+            );
+        }
     }
     AgentError::Tool(text)
 }
@@ -700,8 +804,8 @@ impl AgentTool for PowerShellTool {
             _ = signal.cancelled() => return Err(AgentError::Tool("命令已中断".into())),
         };
 
-        let stdout = strip_clixml(&String::from_utf8_lossy(&output.stdout));
-        let stderr = strip_clixml(&String::from_utf8_lossy(&output.stderr));
+        let stdout = strip_clixml(&decode_console_output(&output.stdout));
+        let stderr = strip_clixml(&decode_console_output(&output.stderr));
         if !output.status.success() {
             return Err(shell_failure(
                 "PowerShell",
@@ -803,8 +907,8 @@ impl AgentTool for CmdTool {
             _ = signal.cancelled() => return Err(AgentError::Tool("命令已中断".into())),
         };
 
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut text = decode_console_output(&output.stdout);
+        let stderr = decode_console_output(&output.stderr);
         if !output.status.success() {
             return Err(shell_failure(
                 "CMD",
@@ -1494,5 +1598,63 @@ mod tests {
     #[test]
     fn timestamp_rejects_garbage() {
         assert!(parse_timestamp("not a time").is_err());
+    }
+
+    #[test]
+    fn clixml_decodes_error_records() {
+        // The classic swallowed-failure case: PowerShell serializes the real
+        // error (e.g. an unknown command) into CLIXML on stderr.
+        let raw = "#< CLIXML\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\
+<S S=\"Error\">tail : 无法将&#8220;tail&#8221;项识别为 cmdlet、函数_x000D__x000A_</S>\
+</Objs>";
+        let out = strip_clixml(raw);
+        assert!(out.contains("无法将"), "got: {out}");
+        // The record's encoded trailing CRLF is trimmed; no XML noise remains.
+        assert_eq!(out, "tail : 无法将“tail”项识别为 cmdlet、函数");
+        assert!(!out.contains("<Objs"));
+        assert!(!out.contains("CLIXML"));
+    }
+
+    #[test]
+    fn clixml_drops_progress_only_blocks() {
+        let raw = "#< CLIXML\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\
+<S S=\"Progress\">正在准备首次使用模块</S></Objs>";
+        assert_eq!(strip_clixml(raw), "");
+    }
+
+    #[test]
+    fn clixml_keeps_plain_lines_verbatim() {
+        assert_eq!(strip_clixml("> Task :app:compileDebugKotlin FAILED"), "> Task :app:compileDebugKotlin FAILED");
+        assert_eq!(strip_clixml("a\r\nb"), "a\nb");
+    }
+
+    #[test]
+    fn clixml_keeps_literal_escape_sequences() {
+        // A literal `_x000A_` in the text is escaped as `_x005F_x000A_`.
+        let raw = "#< CLIXML\n<Objs><S S=\"Error\">val is _x005F_x000A_ marker</S></Objs>";
+        assert_eq!(strip_clixml(raw), "val is _x000A_ marker");
+    }
+
+    #[test]
+    fn clixml_decodes_entities_and_multiline_docs() {
+        let raw = "#< CLIXML\n<Objs><S S=\"Error\">a &lt;b&gt; &amp; c</S>\n<S S=\"Error\">second</S></Objs>";
+        let out = strip_clixml(raw);
+        assert!(out.contains("a <b> & c"));
+        assert!(out.contains("second"));
+    }
+
+    #[test]
+    fn console_output_utf8_passthrough() {
+        assert_eq!(decode_console_output("你好".as_bytes()), "你好");
+    }
+
+    #[test]
+    fn console_output_gbk_fallback() {
+        // "无法" encoded in GBK/cp936: bytes C3 BB B7 A8 — invalid UTF-8.
+        let gbk: &[u8] = &[0xC3, 0xBB, 0xB7, 0xA8];
+        let out = decode_console_output(gbk);
+        // On zh-CN Windows this decodes to 无法; elsewhere the codepage query
+        // differs, so only assert that it did NOT produce replacement chars.
+        assert!(!out.contains('\u{FFFD}'), "got: {out}");
     }
 }

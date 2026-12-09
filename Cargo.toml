@@ -52,6 +52,16 @@ ldap3 = { version = "0.11", default-features = false, features = ["sync", "tls"]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 evalexpr = "14.0.0"
 
+# Shell output decoding: PowerShell 5.1 / cmd.exe write redirected pipes in the
+# system console codepage (GBK on zh-CN Windows), not UTF-8. Both crates are
+# already resolved in Cargo.lock via transitive dependencies.
+encoding_rs = "0.8"
+codepage = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+# GetConsoleOutputCP for shell output codepage detection.
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+
 # Desktop: Tauri v2 for native window + system integration. Optional, enabled
 # via the `desktop` feature flag so the web-only build stays dependency-light.
 tauri = { version = "2", optional = true, features = ["devtools"] }
