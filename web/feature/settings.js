@@ -864,6 +864,11 @@ function managedFieldsHtml(kind, item) {
   ].join('');
 }
 
+/* MCP config fields that live inside item.config rather than on the item top
+   level. managedPayload reads command/url/args/env/headers from item.config, so
+   the editor must write them there or every edit to these fields is lost. */
+const CONFIG_FIELDS = new Set(['command', 'url', 'args', 'env', 'headers']);
+
 function bindManagedEditorInputs(rootSel, kind, idx) {
   const root = $(rootSel);
   if (!root) return;
@@ -897,6 +902,13 @@ function bindManagedEditorInputs(rootSel, kind, idx) {
         return;
       }
       if (el.type === 'checkbox') item[field] = el.checked;
+      else if (CONFIG_FIELDS.has(field)) {
+        // command/url/args/env/headers live inside item.config (that's where
+        // managedPayload reads them), NOT on the item top level. Writing them
+        // to the top level silently lost every edit to these fields.
+        if (!item.config) item.config = {};
+        item.config[field] = el.value;
+      }
       else item[field] = el.value;
     };
     el.oninput = handler;
