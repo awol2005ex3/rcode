@@ -417,7 +417,7 @@ impl Session {
             // is written back to the store, so `get_agent()` rebuilds from it.
             // Faux scripts have no meaningful history pressure.
             if attempt == 0 && cfg.compaction_enabled && cfg.provider != "faux" {
-                match self.maybe_compact(&cfg).await {
+                match self.maybe_compact(&cfg, false).await {
                     Ok(Some(report)) => {
                         self.bus.emit(
                             "status",
@@ -585,6 +585,7 @@ impl Session {
                                 let terminal = ev.is_terminal();
                                 // Detect an output-budget truncation before the event
                                 // is mapped so the end note can say we are continuing.
+                                let mut current_tokens: u64 = 0;
                                 if let AgentEvent::AgentEnd { messages } = &ev {
                                     ended_with_length = messages
                                         .iter()
@@ -596,11 +597,23 @@ impl Session {
                                             _ => None,
                                         })
                                         .unwrap_or(false);
+                                    current_tokens =
+                                        messages.iter().map(estimate_message_tokens).sum();
                                 }
+                                // The continuation only pays off when there is
+                                // history worth folding: if the transcript is
+                                // still inside the retained tail, compaction
+                                // would be a no-op and the note must not promise
+                                // it. Same floor `maybe_compact` uses when
+                                // continuing from a length truncation.
+                                let retain_floor =
+                                    (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_retain_ratio)
+                                        as u64;
                                 let will_continue = ended_with_length
                                     && attempt < MAX_LENGTH_CONTINUES
                                     && cfg.compaction_enabled
                                     && cfg.provider != "faux"
+                                    && current_tokens > retain_floor
                                     && !self.cancel_requested.load(Ordering::SeqCst)
                                     && !self.bus.is_deleted();
                                 let persist_now = transcript_landed(&ev)
@@ -685,7 +698,13 @@ impl Session {
                 // this is a continuation of the same run, not a fresh prompt.
                 let mcp_snapshot = self.managed_mcp.read().await.clone();
                 let skills_snapshot = self.managed_skills.read().await.clone();
-                match self.maybe_compact(&cfg).await {
+                // lower_threshold=true: the continuation's whole point is to
+                // shrink history so the retry fits the output budget. Gate on
+                // "anything worth folding" (the retained tail), not the 80 %
+                // window-pressure threshold, which a max_tokens truncation
+                // almost never reaches — that mismatch left the end note
+                // promising a compaction that never ran.
+                match self.maybe_compact(&cfg, true).await {
                     Ok(Some(report)) => {
                         self.bus.emit(
                             "status",
@@ -1007,11 +1026,28 @@ impl Session {
     /// one summary checkpoint (dsh compaction-basic style). Returns `Ok(None)`
     /// when nothing needed compacting or compaction was skipped; the compacted
     /// transcript is persisted so the next `build_agent()` picks it up.
-    async fn maybe_compact(&self, cfg: &AppConfig) -> Result<Option<CompactionReport>> {
+    async fn maybe_compact(
+        &self,
+        cfg: &AppConfig,
+        lower_threshold: bool,
+    ) -> Result<Option<CompactionReport>> {
         let messages = self.store.read_messages(&self.meta.id)?;
         let before_tokens: u64 = messages.iter().map(estimate_message_tokens).sum();
-        let threshold = (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_threshold_ratio) as u64;
-        if before_tokens < threshold {
+        // Two entry points share this fn:
+        // - pre-prompt (lower_threshold=false): the transcript must actually be
+        //   pressing the context window before it is worth a summarizer call.
+        // - length-continuation (lower_threshold=true): max_tokens truncation
+        //   says nothing about context pressure, so the normal 80 % gate almost
+        //   never opens. The continuation's goal is to shrink history so the
+        //   retry fits; compress whenever there is anything worth folding (the
+        //   transcript exceeds the retained tail).
+        let ratio = if lower_threshold {
+            cfg.compaction_retain_ratio
+        } else {
+            cfg.compaction_threshold_ratio
+        };
+        let threshold = (MODEL_CONTEXT_WINDOW as f64 * ratio) as u64;
+        if before_tokens <= threshold {
             return Ok(None);
         }
         let retain_tokens = (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_retain_ratio) as u64;
