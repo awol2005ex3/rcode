@@ -105,6 +105,10 @@ pub struct Session {
     managed_mcp: AsyncRwLock<Vec<crate::protocol::McpEntry>>,
     /// Managed Skills this session may load. Same lifecycle.
     managed_skills: AsyncRwLock<Vec<crate::skills::Skill>>,
+    /// Consecutive summarizer failures. Past `MAX_CONSECUTIVE_COMPACTION_FAILURES`
+    /// the model call is skipped and only the local compaction layers run, so a
+    /// broken summarizer cannot cost one doomed call per prompt.
+    compaction_failures: AtomicU64,
 }
 
 impl Session {
@@ -138,6 +142,7 @@ impl Session {
             script: FauxScript::new(),
             managed_mcp: AsyncRwLock::new(Vec::new()),
             managed_skills: AsyncRwLock::new(Vec::new()),
+            compaction_failures: AtomicU64::new(0),
         })
     }
 
@@ -424,8 +429,12 @@ impl Session {
                             json!({
                                 "state": "running",
                                 "text": format!(
-                                    "上下文已压缩：{} 条历史合并为 1 条摘要（约 {} → {} tokens）",
-                                    report.compacted, report.before_tokens, report.after_tokens
+                                    "上下文已压缩（{}）：{} 条历史被折叠/掩码（约 {} → {} tokens）{}",
+                                    compaction_strategy_label(report.strategy),
+                                    report.compacted,
+                                    report.before_tokens,
+                                    report.after_tokens,
+                                    handoff_hint(report.handoff_id.as_deref()),
                                 )
                             }),
                         );
@@ -437,6 +446,8 @@ impl Session {
                                 "compacted": report.compacted,
                                 "before_tokens": report.before_tokens,
                                 "after_tokens": report.after_tokens,
+                                "strategy": report.strategy,
+                                "handoff_id": report.handoff_id,
                             }),
                         );
                     }
@@ -711,8 +722,12 @@ impl Session {
                             json!({
                                 "state": "running",
                                 "text": format!(
-                                    "输出被 max_tokens 截断，已压缩历史（{} 条 → 摘要，约 {} → {} tokens），正在继续任务",
-                                    report.compacted, report.before_tokens, report.after_tokens
+                                    "输出被 max_tokens 截断，已压缩历史（{}，{} 条，约 {} → {} tokens）{}，正在继续任务",
+                                    compaction_strategy_label(report.strategy),
+                                    report.compacted,
+                                    report.before_tokens,
+                                    report.after_tokens,
+                                    handoff_hint(report.handoff_id.as_deref()),
                                 )
                             }),
                         );
@@ -722,6 +737,8 @@ impl Session {
                                 "compacted": report.compacted,
                                 "before_tokens": report.before_tokens,
                                 "after_tokens": report.after_tokens,
+                                "strategy": report.strategy,
+                                "handoff_id": report.handoff_id,
                             }),
                         );
                     }
@@ -1022,9 +1039,12 @@ impl Session {
     }
 
     /// Estimate context pressure against the model window and, past the
-    /// configured threshold, replace everything but a recent verbatim tail with
-    /// one summary checkpoint (dsh compaction-basic style). Returns `Ok(None)`
-    /// when nothing needed compacting or compaction was skipped; the compacted
+    /// configured threshold, shrink the transcript. Layers, in order:
+    ///   A. observation masking (local) — bulky tool payloads become previews;
+    ///   0. summary checkpoint (one model call) — only when it actually pays;
+    ///   C. hard truncation (local) — anchor + recent tail, middle dropped;
+    ///   E. handoff (local) — transcript replaced by a record in `workspace.sqlite`.
+    /// Returns `Ok(None)` when nothing needed compacting; the compacted
     /// transcript is persisted so the next `build_agent()` picks it up.
     async fn maybe_compact(
         &self,
@@ -1050,10 +1070,10 @@ impl Session {
         if before_tokens <= threshold {
             return Ok(None);
         }
+        // Escalating to a handoff is only justified by real window pressure,
+        // never by the lowered continuation gate.
+        let window_threshold = (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_threshold_ratio) as u64;
         let retain_tokens = (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_retain_ratio) as u64;
-        let Some(keep_from) = select_keep_from(&messages, retain_tokens) else {
-            return Ok(None);
-        };
         self.bus.emit(
             "status",
             json!({
@@ -1065,38 +1085,170 @@ impl Session {
             }),
         );
 
-        let (provider, model) = build_openai_provider(cfg)?;
-        let summary = summarize_region(
-            provider,
-            model,
-            &messages[..keep_from],
-            cfg,
-            || self.cancel_requested.load(Ordering::SeqCst),
-        )
-        .await?;
+        // Layer A: mask first. It is free, cannot fail, and shrinks both the
+        // region the summarizer has to read and the tail it would keep.
+        let (mut working, masked_count) = mask_observations(&messages);
+        let mut strategy = CompactionStrategy::Mask;
+        let mut compacted = masked_count;
+        let mut handoff_id: Option<String> = None;
 
-        let checkpoint = AgentMessage::User(UserMessage::new(
-            UserContent::Text(frame_summary(&summary)),
-            now_ms(),
-        ));
-        let mut compacted = Vec::with_capacity(messages.len() - keep_from + 1);
-        compacted.push(checkpoint);
-        compacted.extend_from_slice(&messages[keep_from..]);
-        let after_tokens: u64 = compacted.iter().map(estimate_message_tokens).sum();
-        if after_tokens >= before_tokens {
-            anyhow::bail!("摘要未能缩小上下文（{before_tokens} → {after_tokens} tokens）");
+        // Layer 0: the summary checkpoint, only when there is a foldable region
+        // and the summarizer has not just failed twice in a row.
+        let mut summary_used = false;
+        let failures = self.compaction_failures.load(Ordering::SeqCst);
+        if let Some(keep_from) = select_keep_from(&working, retain_tokens) {
+            if failures < MAX_CONSECUTIVE_COMPACTION_FAILURES {
+                match build_openai_provider(cfg) {
+                    Ok((provider, model)) => {
+                        match summarize_region(
+                            provider,
+                            model,
+                            &working[..keep_from],
+                            cfg,
+                            || self.cancel_requested.load(Ordering::SeqCst),
+                        )
+                        .await
+                        {
+                            Ok(summary) => {
+                                let mut candidate =
+                                    Vec::with_capacity(working.len() - keep_from + 1);
+                                candidate.push(AgentMessage::User(UserMessage::new(
+                                    UserContent::Text(frame_summary(&summary)),
+                                    now_ms(),
+                                )));
+                                candidate.extend_from_slice(&working[keep_from..]);
+                                let candidate_tokens: u64 =
+                                    candidate.iter().map(estimate_message_tokens).sum();
+                                let working_tokens: u64 =
+                                    working.iter().map(estimate_message_tokens).sum();
+                                if (candidate_tokens as f64)
+                                    <= working_tokens as f64 * (1.0 - MIN_SUMMARY_GAIN)
+                                {
+                                    working = candidate;
+                                    strategy = CompactionStrategy::Summary;
+                                    compacted = keep_from;
+                                    summary_used = true;
+                                    self.compaction_failures.store(0, Ordering::SeqCst);
+                                } else {
+                                    tracing::warn!(
+                                        "compaction summary did not pay off ({working_tokens} → {candidate_tokens} tokens); using local fallback"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                if !self.cancel_requested.load(Ordering::SeqCst) {
+                                    self.compaction_failures.fetch_add(1, Ordering::SeqCst);
+                                }
+                                tracing::warn!(
+                                    "compaction summarizer failed, using local fallback: {err:#}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.compaction_failures.fetch_add(1, Ordering::SeqCst);
+                        tracing::warn!("compaction provider unavailable: {err:#}");
+                    }
+                }
+            }
+        }
+
+        // Layer C: hard truncation whenever the summary path did not run or did
+        // not pay off.
+        if !summary_used {
+            if let Some(truncated) = hard_truncate(&working) {
+                compacted = compacted.max(working.len() - truncated.len());
+                working = truncated;
+                strategy = CompactionStrategy::Truncate;
+            }
+        }
+
+        let mut after_tokens: u64 = working.iter().map(estimate_message_tokens).sum();
+
+        // Layer E: nothing local helped (or a single message alone blows the
+        // window). Externalise the session into `workspace.sqlite` and restart
+        // from the handoff record.
+        if after_tokens >= before_tokens || after_tokens > window_threshold {
+            let reason = if after_tokens >= before_tokens {
+                "local compaction could not shrink the transcript"
+            } else {
+                "transcript still above the window threshold after local compaction"
+            };
+            let content = build_handoff_content(&messages, before_tokens, reason);
+            let files = collect_touched_files(&messages);
+            let record = self
+                .store
+                .save_handoff(&self.meta.id, reason, &content, &files, before_tokens)?;
+            working = vec![AgentMessage::User(UserMessage::new(
+                UserContent::Text(format!(
+                    "{HANDOFF_PREAMBLE}\n\n<session-handoff id=\"{}\">\n{content}\n</session-handoff>",
+                    record.id
+                )),
+                now_ms(),
+            ))];
+            after_tokens = working.iter().map(estimate_message_tokens).sum();
+            compacted = messages.len();
+            strategy = CompactionStrategy::Handoff;
+            handoff_id = Some(record.id);
         }
 
         // Drop the cached Agent first: its `invalidate()` save would overwrite
         // the compacted rows with the full transcript. After the drop, the
         // explicit save wins and the next build reads the checkpoint.
         self.invalidate().await;
-        self.store.save_messages(&self.meta.id, &compacted)?;
+        self.store.save_messages(&self.meta.id, &working)?;
         Ok(Some(CompactionReport {
-            compacted: keep_from,
+            compacted,
             before_tokens,
             after_tokens,
+            strategy: strategy.as_str(),
+            handoff_id,
         }))
+    }
+}
+
+/// Which layer produced the compacted transcript.
+#[derive(Clone, Copy)]
+enum CompactionStrategy {
+    /// Observation masking only (local).
+    Mask,
+    /// Model-written summary checkpoint over the folded region.
+    Summary,
+    /// Hard truncation: anchor + recent tail (local).
+    Truncate,
+    /// Transcript replaced by a `workspace.sqlite` handoff record (local).
+    Handoff,
+}
+
+impl CompactionStrategy {
+    fn as_str(self) -> &'static str {
+        match self {
+            CompactionStrategy::Mask => "mask",
+            CompactionStrategy::Summary => "summary",
+            CompactionStrategy::Truncate => "truncate",
+            CompactionStrategy::Handoff => "handoff",
+        }
+    }
+}
+
+/// Short Chinese label for a strategy tag, for the status line.
+fn compaction_strategy_label(strategy: &str) -> &'static str {
+    match strategy {
+        "mask" => "工具输出掩码",
+        "summary" => "摘要合并",
+        "truncate" => "硬截断",
+        "handoff" => "交接记录",
+        _ => "压缩",
+    }
+}
+
+/// Extra status text when the transcript was replaced by a handoff record.
+fn handoff_hint(handoff_id: Option<&str>) -> String {
+    match handoff_id {
+        Some(id) => format!(
+            "；历史已无法继续压缩，已写入交接记录 {id}（workspace.sqlite 的 handoff 表），建议开启新会话继续"
+        ),
+        None => String::new(),
     }
 }
 
@@ -1106,6 +1258,10 @@ struct CompactionReport {
     compacted: usize,
     before_tokens: u64,
     after_tokens: u64,
+    /// Which layer produced the result: mask / summary / truncate / handoff.
+    strategy: &'static str,
+    /// Set when the transcript was replaced by a handoff record.
+    handoff_id: Option<String>,
 }
 
 /// Build the non-faux provider used both by `build_agent` and by the
@@ -1916,4 +2072,404 @@ async fn summarize_region(
 /// Wrap the raw summary in the durable checkpoint framing.
 fn frame_summary(summary: &str) -> String {
     format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}")
+}
+
+// ---------------------------------------------------------------------------
+// Compaction fallbacks (observation masking → hard truncation → handoff)
+//
+// Summarization is the nice path, but it is a model call: it can fail, time
+// out, or simply not pay for itself when the foldable region is small. The
+// three layers below are local and deterministic, so a compaction round always
+// ends with a smaller transcript instead of "nothing happened this round".
+// ---------------------------------------------------------------------------
+
+/// Blocks longer than this (in chars) are candidates for masking.
+const MASK_TEXT_THRESHOLD_CHARS: usize = 1_500;
+/// Preview kept at the head / tail of a masked block.
+const MASK_HEAD_CHARS: usize = 400;
+const MASK_TAIL_CHARS: usize = 200;
+
+/// Messages kept verbatim by the hard truncation, before tool-pair backoff.
+const HARD_KEEP_RECENT_MESSAGES: usize = 6;
+/// Cap for the "original request" anchor re-inserted by the hard truncation.
+const HARD_ANCHOR_CHARS: usize = 2_000;
+/// A summary must shrink the transcript by at least this fraction, otherwise it
+/// is treated as not worth its cost and the local fallback takes over.
+const MIN_SUMMARY_GAIN: f64 = 0.15;
+/// After this many consecutive summarizer failures the model call is skipped
+/// entirely and only the local layers run.
+const MAX_CONSECUTIVE_COMPACTION_FAILURES: u64 = 2;
+
+/// Head/tail preview of `text` with an explicit "N chars masked" marker in the
+/// middle. Char-based so multi-byte content never splits a code point.
+fn clip_middle(text: &str, head: usize, tail: usize, label: &str) -> String {
+    let total = text.chars().count();
+    if total <= head + tail {
+        return text.to_string();
+    }
+    let head_s: String = text.chars().take(head).collect();
+    let tail_s: String = text.chars().skip(total - tail).collect();
+    format!(
+        "{head_s}\n… [{label}: {} chars masked] …\n{tail_s}",
+        total - head - tail
+    )
+}
+
+/// Mask every oversized block in place. Returns whether anything changed.
+fn mask_blocks(blocks: &mut Vec<Content>, label: &str) -> bool {
+    let mut changed = false;
+    for block in blocks.iter_mut() {
+        match block {
+            Content::Text(t) => {
+                if t.text.chars().count() > MASK_TEXT_THRESHOLD_CHARS {
+                    t.text = clip_middle(&t.text, MASK_HEAD_CHARS, MASK_TAIL_CHARS, label);
+                    changed = true;
+                }
+            }
+            Content::Thinking(t) => {
+                if t.thinking.chars().count() > MASK_TEXT_THRESHOLD_CHARS {
+                    t.thinking = clip_middle(&t.thinking, MASK_HEAD_CHARS, MASK_TAIL_CHARS, label);
+                    changed = true;
+                }
+            }
+            Content::ToolCall(call) => {
+                let rendered = call.arguments.to_string();
+                if rendered.chars().count() > MASK_TEXT_THRESHOLD_CHARS {
+                    let preview: String = rendered.chars().take(MASK_HEAD_CHARS).collect();
+                    call.arguments = json!({
+                        "_masked": format!(
+                            "{preview} … [tool arguments: {} chars masked]",
+                            rendered.chars().count() - MASK_HEAD_CHARS
+                        )
+                    });
+                    changed = true;
+                }
+            }
+            Content::Image(_) => {}
+        }
+    }
+    changed
+}
+
+/// Layer A — observation masking. Bulky tool results, tool arguments and
+/// reasoning blocks are replaced by a head/tail preview plus a size marker.
+/// Purely local: no model call, cannot fail, and tool-call/result pairing is
+/// untouched because ids and message order are preserved.
+fn mask_observations(messages: &[AgentMessage]) -> (Vec<AgentMessage>, usize) {
+    let mut changed = 0usize;
+    let out: Vec<AgentMessage> = messages
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            let hit = match &mut message {
+                AgentMessage::ToolResult(result) => {
+                    let label = format!("tool output {}", result.tool_name);
+                    mask_blocks(&mut result.content, &label)
+                }
+                AgentMessage::Assistant(assistant) => {
+                    mask_blocks(&mut assistant.content, "assistant block")
+                }
+                AgentMessage::User(_) | AgentMessage::Custom(_) => false,
+            };
+            if hit {
+                changed += 1;
+            }
+            message
+        })
+        .collect();
+    (out, changed)
+}
+
+/// Flattened text of a user message.
+fn user_text(user: &UserMessage) -> String {
+    match &user.content {
+        UserContent::Text(text) => text.clone(),
+        UserContent::Blocks(blocks) => Content::text_only(blocks, "\n"),
+    }
+}
+
+/// File paths referenced by tool calls in `messages` (deduplicated, capped).
+fn collect_touched_files(messages: &[AgentMessage]) -> Vec<String> {
+    const PATH_KEYS: [&str; 5] = ["path", "file_path", "filePath", "file", "target_file"];
+    let mut files: Vec<String> = Vec::new();
+    for message in messages {
+        let AgentMessage::Assistant(assistant) = message else {
+            continue;
+        };
+        for block in &assistant.content {
+            let Content::ToolCall(call) = block else {
+                continue;
+            };
+            let Some(args) = call.arguments.as_object() else {
+                continue;
+            };
+            for key in PATH_KEYS {
+                if let Some(value) = args.get(key).and_then(|v| v.as_str()) {
+                    let value = value.trim();
+                    if !value.is_empty() && !files.iter().any(|f| f == value) && files.len() < 40 {
+                        files.push(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Local stand-in for the summary: a one-message note describing what the hard
+/// truncation dropped (counts, tools used, files touched).
+fn dropped_region_note(dropped: &[AgentMessage]) -> String {
+    let mut tool_names: Vec<String> = Vec::new();
+    let mut assistant_count = 0usize;
+    for message in dropped {
+        if let AgentMessage::Assistant(assistant) = message {
+            assistant_count += 1;
+            for block in &assistant.content {
+                if let Content::ToolCall(call) = block {
+                    if !tool_names.iter().any(|n| n == &call.name) && tool_names.len() < 20 {
+                        tool_names.push(call.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    let files = collect_touched_files(dropped);
+    let mut note = format!(
+        "[history truncated] {} earlier messages ({} assistant turns) were dropped to free context. \
+         Their tool outputs are no longer available; re-read any file you still need.",
+        dropped.len(),
+        assistant_count
+    );
+    if !tool_names.is_empty() {
+        note.push_str(&format!("\nTools used earlier: {}.", tool_names.join(", ")));
+    }
+    if !files.is_empty() {
+        note.push_str(&format!("\nFiles touched earlier: {}.", files.join(", ")));
+    }
+    note
+}
+
+/// Layer C — hard truncation. Keeps the original-request anchor, a note about
+/// the dropped span and the most recent messages verbatim; the boundary never
+/// splits an assistant tool call from its result. Returns `None` when there is
+/// nothing droppable (the tail already covers the transcript).
+fn hard_truncate(messages: &[AgentMessage]) -> Option<Vec<AgentMessage>> {
+    if messages.len() <= HARD_KEEP_RECENT_MESSAGES + 1 {
+        return None;
+    }
+    let mut keep_from = messages.len() - HARD_KEEP_RECENT_MESSAGES;
+    while keep_from > 0 && matches!(messages[keep_from], AgentMessage::ToolResult(_)) {
+        keep_from -= 1;
+    }
+    if keep_from == 0 {
+        return None;
+    }
+    let dropped = &messages[..keep_from];
+    let mut out: Vec<AgentMessage> = Vec::with_capacity(messages.len() - keep_from + 2);
+    // Anchor: the first user message is the original task, the one thing the
+    // model must never lose.
+    if let Some(first_user) = dropped.iter().find_map(|m| match m {
+        AgentMessage::User(user) => Some(user),
+        _ => None,
+    }) {
+        let anchor: String = user_text(first_user).chars().take(HARD_ANCHOR_CHARS).collect();
+        out.push(AgentMessage::User(UserMessage::new(
+            UserContent::Text(format!("[original request]\n{anchor}")),
+            now_ms(),
+        )));
+    }
+    out.push(AgentMessage::User(UserMessage::new(
+        UserContent::Text(dropped_region_note(dropped)),
+        now_ms(),
+    )));
+    out.extend_from_slice(&messages[keep_from..]);
+    Some(out)
+}
+
+/// Layer E — build the handoff document stored in `workspace.sqlite`.
+fn build_handoff_content(messages: &[AgentMessage], before_tokens: u64, reason: &str) -> String {
+    let first_user = messages
+        .iter()
+        .find_map(|m| match m {
+            AgentMessage::User(user) => Some(user_text(user)),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let last_user = messages
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            AgentMessage::User(user) => Some(user_text(user)),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let files = collect_touched_files(messages);
+    let recent_assistant: Vec<String> = messages
+        .iter()
+        .rev()
+        .filter_map(|m| match m {
+            AgentMessage::Assistant(a) => Some(
+                a.content
+                    .iter()
+                    .filter_map(|c| match c {
+                        Content::Text(t) if !t.text.trim().is_empty() => Some(t.text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .filter(|text| !text.trim().is_empty())
+        .take(3)
+        .map(|text| text.chars().take(600).collect::<String>())
+        .collect();
+
+    let clip = |text: &str, max: usize| -> String { text.chars().take(max).collect() };
+    let mut doc = String::new();
+    doc.push_str("# Session handoff\n\n");
+    doc.push_str(&format!("- Reason: {reason}\n"));
+    doc.push_str(&format!("- Transcript size before handoff: ~{before_tokens} tokens\n"));
+    doc.push_str(&format!("- Messages in the abandoned transcript: {}\n\n", messages.len()));
+    doc.push_str("## Original request\n\n");
+    doc.push_str(&clip(&first_user, 2_000));
+    doc.push_str("\n\n## Most recent user message\n\n");
+    doc.push_str(&clip(&last_user, 2_000));
+    doc.push_str("\n\n## Files touched\n\n");
+    if files.is_empty() {
+        doc.push_str("(none detected)\n");
+    } else {
+        for file in &files {
+            doc.push_str(&format!("- {file}\n"));
+        }
+    }
+    doc.push_str("\n## Latest assistant notes (newest first)\n\n");
+    if recent_assistant.is_empty() {
+        doc.push_str("(none)\n");
+    } else {
+        for note in &recent_assistant {
+            doc.push_str(&format!("- {}\n", note.replace('\n', " ")));
+        }
+    }
+    doc.push_str("\n## How to resume\n\n");
+    doc.push_str(
+        "Re-read the files listed above to rebuild working context, then continue from the most \
+         recent user message. The earlier transcript is not available in this session.\n",
+    );
+    doc
+}
+
+/// Framing for the single message that replaces an abandoned transcript.
+const HANDOFF_PREAMBLE: &str = "This session's transcript could not be shrunk further and has been replaced by a durable handoff record stored in the workspace database. Treat it as established background, re-read any file you still need, and continue the task directly without acknowledging the handoff.";
+
+
+#[cfg(test)]
+mod compaction_fallback_tests {
+    use super::*;
+    use rpi_ai::types::{ToolResultMessage, ToolResultRole};
+
+    fn user(text: &str) -> AgentMessage {
+        AgentMessage::User(UserMessage::new(UserContent::Text(text.to_string()), 0))
+    }
+
+    fn tool_result(id: &str, name: &str, text: &str) -> AgentMessage {
+        AgentMessage::ToolResult(Box::new(ToolResultMessage {
+            role: ToolResultRole,
+            tool_call_id: id.to_string(),
+            tool_name: name.to_string(),
+            content: vec![Content::text(text)],
+            details: None,
+            usage: None,
+            added_tool_names: Vec::new(),
+            is_error: false,
+            timestamp: 0,
+        }))
+    }
+
+    #[test]
+    fn clip_middle_keeps_head_tail_and_reports_size() {
+        let text = "a".repeat(5_000);
+        let clipped = clip_middle(&text, 400, 200, "tool output read");
+        assert!(clipped.starts_with(&"a".repeat(400)));
+        assert!(clipped.ends_with(&"a".repeat(200)));
+        assert!(clipped.contains("4400 chars masked"));
+        // Short text is returned untouched.
+        assert_eq!(clip_middle("short", 400, 200, "x"), "short");
+    }
+
+    #[test]
+    fn mask_observations_shrinks_only_oversized_blocks() {
+        let big = tool_result("c1", "read_file", &"x".repeat(20_000));
+        let small = tool_result("c2", "read_file", "tiny");
+        let (masked, changed) = mask_observations(&[big, small]);
+        assert_eq!(changed, 1);
+        let before: u64 = [tool_result("c1", "read_file", &"x".repeat(20_000))]
+            .iter()
+            .map(estimate_message_tokens)
+            .sum();
+        let after: u64 = masked.iter().map(estimate_message_tokens).sum();
+        assert!(after < before / 4, "masking must cut the payload: {before} → {after}");
+        // Pairing metadata survives masking.
+        let AgentMessage::ToolResult(r) = &masked[0] else {
+            panic!("expected tool result");
+        };
+        assert_eq!(r.tool_call_id, "c1");
+        assert_eq!(r.tool_name, "read_file");
+    }
+
+    #[test]
+    fn hard_truncate_keeps_anchor_and_recent_tail() {
+        let mut messages = vec![user("original task")];
+        for i in 0..20 {
+            messages.push(user(&format!("filler {i}")));
+        }
+        messages.push(user("latest question"));
+        let out = hard_truncate(&messages).expect("something droppable");
+        assert!(out.len() < messages.len());
+        let first = user_text(match &out[0] {
+            AgentMessage::User(u) => u,
+            _ => panic!("anchor must be a user message"),
+        });
+        assert!(first.contains("original task"));
+        let last = user_text(match &out[out.len() - 1] {
+            AgentMessage::User(u) => u,
+            _ => panic!("tail must end with the latest user message"),
+        });
+        assert_eq!(last, "latest question");
+    }
+
+    #[test]
+    fn hard_truncate_never_starts_the_tail_on_a_tool_result() {
+        // The naive boundary (len - HARD_KEEP_RECENT_MESSAGES) lands on a tool
+        // result; the pair must be pulled into the tail instead.
+        let mut messages = vec![user("original task")];
+        for i in 0..5 {
+            messages.push(user(&format!("filler {i}")));
+        }
+        messages.push(tool_result("c9", "shell", "output"));
+        for i in 0..5 {
+            messages.push(user(&format!("tail {i}")));
+        }
+        assert!(matches!(
+            messages[messages.len() - HARD_KEEP_RECENT_MESSAGES],
+            AgentMessage::ToolResult(_)
+        ));
+        let out = hard_truncate(&messages).expect("something droppable");
+        // out = [original-request anchor, dropped-region note] + tail
+        assert!(
+            !matches!(out[2], AgentMessage::ToolResult(_)),
+            "tail must not begin with an orphaned tool result"
+        );
+        assert!(
+            out.iter()
+                .any(|m| matches!(m, AgentMessage::ToolResult(_))),
+            "the tool result must be retained together with its call"
+        );
+    }
+
+    #[test]
+    fn hard_truncate_returns_none_when_nothing_is_droppable() {
+        let messages: Vec<AgentMessage> = (0..3).map(|i| user(&format!("m{i}"))).collect();
+        assert!(hard_truncate(&messages).is_none());
+    }
 }

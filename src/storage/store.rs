@@ -2201,7 +2201,39 @@ CREATE TABLE IF NOT EXISTS skill_version_body (
   body     TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (skill_id, version)
 );
+-- Durable session handoffs. Written by the compaction fallback when even a
+-- hard truncation cannot bring the transcript back under the window: the
+-- essentials of the session are recorded here (in the workspace DB, not in a
+-- loose file) so a fresh session can pick the work up without the old
+-- transcript. `content` is the Markdown handoff document, `files` a JSON array
+-- of touched paths, `consumed_at` is set when a session takes it over.
+CREATE TABLE IF NOT EXISTS handoff (
+  id            TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL DEFAULT '',
+  reason        TEXT NOT NULL DEFAULT '',
+  content       TEXT NOT NULL,
+  files         TEXT NOT NULL DEFAULT '',
+  before_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL,
+  consumed_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_handoff_created ON handoff(created_at);
 "#;
+
+/// One row of the workspace `handoff` table: the externally stored state a
+/// session leaves behind when in-context compaction can no longer fit.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HandoffRecord {
+    pub id: String,
+    pub session_id: String,
+    pub reason: String,
+    pub content: String,
+    /// JSON array of touched file paths (kept as text for easy inspection).
+    pub files: String,
+    pub before_tokens: i64,
+    pub created_at: i64,
+    pub consumed_at: Option<i64>,
+}
 
 #[derive(Clone)]
 pub struct WorkspaceDb {
@@ -2780,6 +2812,85 @@ impl WorkspaceDb {
         Ok(())
     }
 
+    // ---- session handoffs (compaction last-resort state externalisation) ----
+
+    /// Persist one handoff document for `session_id` and return the stored row.
+    pub fn save_handoff(
+        &self,
+        session_id: &str,
+        reason: &str,
+        content: &str,
+        files: &[String],
+        before_tokens: u64,
+    ) -> Result<HandoffRecord> {
+        let rec = HandoffRecord {
+            id: new_id("ho"),
+            session_id: session_id.to_string(),
+            reason: reason.to_string(),
+            content: content.to_string(),
+            files: serde_json::to_string(files).unwrap_or_else(|_| "[]".into()),
+            before_tokens: before_tokens as i64,
+            created_at: now_ms(),
+            consumed_at: None,
+        };
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO handoff (id,session_id,reason,content,files,before_tokens,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                rec.id,
+                rec.session_id,
+                rec.reason,
+                rec.content,
+                rec.files,
+                rec.before_tokens,
+                rec.created_at
+            ],
+        )?;
+        Ok(rec)
+    }
+
+    /// Most recent handoff in this workspace, consumed or not.
+    pub fn latest_handoff(&self) -> Result<Option<HandoffRecord>> {
+        Ok(self.list_handoffs(1)?.into_iter().next())
+    }
+
+    /// Newest-first handoff rows.
+    pub fn list_handoffs(&self, limit: usize) -> Result<Vec<HandoffRecord>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,session_id,reason,content,files,before_tokens,created_at,consumed_at
+             FROM handoff ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(HandoffRecord {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    reason: r.get(2)?,
+                    content: r.get(3)?,
+                    files: r.get(4)?,
+                    before_tokens: r.get(5)?,
+                    created_at: r.get(6)?,
+                    consumed_at: r.get(7)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    /// Mark a handoff as taken over by a new session. Returns false when the id
+    /// is unknown.
+    pub fn mark_handoff_consumed(&self, id: &str) -> Result<bool> {
+        let conn = lock(&self.conn);
+        let n = conn.execute(
+            "UPDATE handoff SET consumed_at=?2 WHERE id=?1 AND consumed_at IS NULL",
+            params![id, now_ms()],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Save a workspace memory (scope forced to "workspace"). A record with no
     /// id gets a generated one; the stored record is returned for the caller.
     pub fn save_workspace_memory(&self, rec: &MemoryRecord) -> Result<MemoryRecord> {
@@ -3081,5 +3192,48 @@ mod memory_tests {
         let q = vec![0.0, 0.0, 0.0];
         let found = memory_search_conn_with_vector(&conn, "bash", 10, Some(("m", 3, &q))).unwrap();
         assert_eq!(found[0].title, "bash坑");
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    fn db() -> WorkspaceDb {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_WORKSPACE).unwrap();
+        WorkspaceDb {
+            conn: Arc::new(Mutex::new(conn)),
+        }
+    }
+
+    #[test]
+    fn handoff_save_list_and_consume() {
+        let db = db();
+        let rec = db
+            .save_handoff(
+                "s1",
+                "transcript still above the window threshold after local compaction",
+                "# Session handoff\n\nbody",
+                &["src/a.rs".to_string(), "src/b.rs".to_string()],
+                120_000,
+            )
+            .unwrap();
+        assert!(rec.id.starts_with("ho-"));
+        assert_eq!(rec.before_tokens, 120_000);
+        assert_eq!(rec.consumed_at, None);
+
+        let latest = db.latest_handoff().unwrap().expect("one row");
+        assert_eq!(latest.id, rec.id);
+        assert_eq!(latest.session_id, "s1");
+        assert!(latest.content.contains("# Session handoff"));
+        let files: Vec<String> = serde_json::from_str(&latest.files).unwrap();
+        assert_eq!(files, vec!["src/a.rs".to_string(), "src/b.rs".to_string()]);
+
+        assert!(db.mark_handoff_consumed(&rec.id).unwrap());
+        // Second consume is a no-op (already consumed).
+        assert!(!db.mark_handoff_consumed(&rec.id).unwrap());
+        assert!(db.latest_handoff().unwrap().unwrap().consumed_at.is_some());
+        assert!(!db.mark_handoff_consumed("ho-missing").unwrap());
     }
 }

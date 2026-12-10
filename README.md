@@ -31,14 +31,19 @@
 | 文件拖拽引用 | 把操作系统里的文件拖进输入框（或从文件树拖文件行）会插入 `@路径` 引用：工作区内的文件用工作区相对路径，工作区外的用本地绝对路径 |
 | 登录与权限（可选） | 开关式登录：关闭时与旧版完全一致（所有人即管理员）；开启后**必须设置 admin 账号密码**。普通用户走 CAS 单点登录，管理员用**单独的密码入口**（登录页 `?admin=1` 只显示密码表单，不跳 CAS）。管理员才可看设置界面；普通用户工作区锁定在 `<临时目录>/<用户名>/workspace`。**每个用户（含 admin）只能看到自己创建的会话**，按 `session_owner` 过滤 |
 | Git 面板 | 「变更」标签内直接做日常 git 操作：暂存 / 提交（含 AI 起草提交信息）/ push / pull（`--ff-only`）/ fetch / 切分支 / stash，丢弃文件改动需二次确认；**多 remote 仓库 push 时弹层多选要推送的 remote**（逐个推送、单个失败不影响其他，无上游则逐 remote `--set-upstream`）；不提供 force push、不改写已推送历史、不写 git config |
+| 记忆系统 | 内置 `memory_save` / `memory_search` / `memory_delete` 三个工具，模型主动沉淀可复用经验与坑；分 **global**（`~/.rcode/config.sqlite`）与 **workspace**（工作区库）两个作用域，带过期时间与命中计数；检索优先走向量语义（可配 OpenAI 兼容 `/embeddings` 后端，按模型 id + 维度隔离），不可用时自动退化为关键词打分；每轮提问前自动召回相关记忆注入上下文，运行结束后后台再跑一次静默总结尝试落库；`memory_saved` / `memory_recalled` / `memory_deleted` 事件在时间线可见 |
+| 会话分支（fork） | 在某一轮回答下方点「从此分支」从该轮结尾派生新会话：复制截至该 `agent_end` 的 `messages`（并按最近一次 `compaction` 事件截断），事件流重新开始，源会话不受影响；锚点必须是已完成轮次，运行中的半截转录不会被复制 |
+| 前端插件 | `<用户目录>/.rcode/plugins/<name>/plugin.yaml`（或 `--plugins-dir`）声明 `name` / `type: tool-call-render` / `tools` / `src`，浏览器按需拉取 JS/CSS 重新渲染对应工具调用的输出；**纯数据驱动，不向 Rust 进程加载任何代码** |
+| Linux shell 沙箱 | Linux 上用 Landlock 把命令工具的子进程（及其所有后代）限制在会话工作区内：工作区全权限、系统目录只读可执行、其余默认拒绝；通过自身 `__rcode_sandbox_exec` 隐藏子命令自重启后 `exec` 真实 shell（避免在多线程进程里 `pre_exec` 死锁）；`RCODE_SANDBOX` 控制开关。**Windows / macOS 没有这层隔离** |
+| 桌面模式（可选） | `cargo build --features desktop` 用 Tauri v2 起一个原生窗口，内嵌同一个 axum 服务（随机 localhost 端口）；默认的 web-only 构建完全跳过 |
 
-界面是 IDE 风格单页应用，提供**深色 / 浅色两套主题**（顶栏 ☀/☾ 按钮切换，选择存浏览器 localStorage，首屏由 index.html 内联脚本提前应用避免闪烁）：左侧会话列表、中间消息流、右侧面板含「时间线 / 变更 / 文件 / 统计 / 能力」五个标签页，另有设置面板（按「模型 / 工作区 / 角色 / 其他」四个标签页分组）。
+界面是 IDE 风格单页应用，提供**深色 / 浅色两套主题**（顶栏 ☀/☾ 按钮切换，选择存浏览器 localStorage，首屏由 index.html 内联脚本提前应用避免闪烁）：左侧会话列表、中间消息流、右侧面板含「文件 / 时间线 / 变更 / 任务 / Git / 统计 / 能力 / 记忆」八个标签页，另有设置面板（按「模型 / 工作区 / 角色 / MCP / 技能 / 授权 / 登录 / 其他」八个标签页分组，后五项仅管理员可见）。
 
 ## 技术栈
 
-- **内核**：`rpi-ai` 0.22.1（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 0.22.1（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 0.22.1（read / write / edit / grep / find / ls / bash / powershell 及执行环境）。
-- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）；登录用 `hmac` + `sha2` 做票据签名与密码哈希、`subtle` 常量时间比较、`hex` / `base64` 编解码、`reqwest`（rustls）请求 CAS `/validate`。
-- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成多个模块文件（`core` / `markdown` / `transcript` / `panels` / `sessions` / `settings` / `layout` + 入口 `app.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
+- **内核**：`rpi-ai` 1.1.0（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 1.1.0（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 1.1.0（read / write / edit / bash / powershell 及执行环境）。**rpi-tools 1.1.0 删掉了独立的 `grep` / `find` / `ls` 工具**，rcode 在 `src/agent/lookup_tools.rs` 里自带一份（从 0.22.1 移植、只读、走 `FileSystem` trait），`edit` 也换成了自写的 `src/agent/edit_tool.rs`（支持行区间替换、`expectedOccurrences`、更详细的失败诊断）。
+- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）；登录用 `hmac` + `sha2` 做票据签名与密码哈希、`subtle` 常量时间比较、`hex` / `base64` 编解码、`reqwest`（rustls）请求 CAS `/validate`、LDAP bind、OAuth2 token/userinfo 与记忆向量 `/embeddings`；`regex` / `globset` / `schemars` 供自带的 lookup 工具与工具 schema 使用；`encoding_rs` + `codepage` 解码 Windows 控制台输出（PowerShell 5.1 / cmd.exe 重定向管道走系统 OEM 代码页，中文 Windows 是 GBK）；Linux 额外用 `landlock` 做 shell 沙箱；`chrono` / `evalexpr` 是内置小工具。
+- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成 `web/core/`（`core.js` 状态与工具、`login.js`、`app.js` 入口、`style.css`）、`web/render/`（`markdown.js`、`transcript.js`）、`web/feature/`（`panels.js`、`sessions.js`、`settings.js`、`layout.js`、`plugins.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号（`vendor/mermaid.min.js` 除外）。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
 > 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only `events` 表 + `messages` 表持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
@@ -70,11 +75,16 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、`supports_vision`（多模态）、`reasoning`（推理模型：开启后 `reasoning_content` 走「思考过程」卡片，不混进回答）、排序 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 登录相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`（与 CAS 二选一，由 `auth_user_mode` 决定哪套生效） |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`max_tokens`（单次输出预算，默认 8192，256–200000）、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`、`memory_enabled`（记忆工具与自动召回，默认开）、`embedding_config`（记忆语义检索的 JSON：总开关 / 当前模型 / 模型列表）、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`（`cas` / `ldap` / `oauth2` 三选一）、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`；OAuth2 相关 `oauth2_client_id`、`oauth2_client_secret`、`oauth2_authorize_url`、`oauth2_token_url`、`oauth2_userinfo_url`、`oauth2_userinfo_username_field`（默认 `preferred_username`）、`oauth2_scope`、`oauth2_tls_reject`、`oauth2_timeout_secs` |
 | 同上 | `session_owner` | 会话归属：`session_id` → `owner`（用户名），用于「只看自己的会话」；会话删除时可能残留孤儿行，不生效 |
+| 同上 | `memory` | 全局作用域记忆（另有工作区库里的同名表）：`id, scope, kind, title, content, keywords, session_id, created_at, expires_at, hits, embedding, embedding_model, embedding_dim` |
+| 同上 | `mcp` / `mcp_versions` / `mcp_version_config` / `skills` / `skill_versions` / `skill_version_body` / `user_capability` | 管理员托管的 MCP / 技能登记（带版本）与按用户授权（`username, kind, cap_id, allowed`） |
 | `<工作区>/.rcode/workspace.sqlite` | `session` | 会话元信息（含所属 `workspace_id`） |
 | 同上 | `events` | 一行一条 WireEvent，主键 `(session_id, seq)` |
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
+| 同上 | `memory` | 工作区作用域记忆，列与全局 `memory` 表相同 |
+| 同上 | `handoff` | 压缩兜底写下的交接记录：`id, session_id, reason, content`（Markdown 交接文档）, `files`（JSON 数组）, `before_tokens, created_at, consumed_at`；新建表，老库打开时自动补 |
+| 同上 | `mcp` / `mcp_versions` / `mcp_version_config` / `skills` / `skill_versions` / `skill_version_body` | 工作区级能力库（带版本），见「工作区 MCP / 技能」一节 |
 
 设置面板可新增 / 编辑 / 删除模型、工作区和角色，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**模型**与**角色**都可以在顶栏下拉快速切换（仅管理员）：模型下拉列出全部模型配置（显示 `provider · 模型 ID`，悬停可看名称），角色下拉切换当前角色（即系统提示词的预设人格：编码助手 / 架构设计 / 代码审查 / 测试工程师 / 调试排障 / 技术文档）；内置角色可在「恢复内置角色」按钮一键还原（自定义角色保留）。**普通用户**的模型/角色由管理员在「设置 → 登录 → 普通用户默认配置」里指定，顶栏下拉对他们只读（不会报「仅管理员可执行此操作」），下一次提问起生效。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型、工作区、角色或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
 
@@ -100,11 +110,11 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 - **Linux / macOS**：`bash`，优先 `/bin/bash`；探测不到（精简容器）自动降级 `/bin/sh`，并提示模型只用 POSIX sh 语法。通过 `OsExecutionEnv::with_shell_path()` 显式指定，绕开 rpi-tools 的 `which bash` 探测。
-- **Windows**：`powershell`（rpi-tools 自带，走 `ShellOverride`）；检测不到 PowerShell 的老系统降级为自写 `cmd` 工具（`cmd.exe /C`，含超时、中断、隐藏控制台窗口）。
+- **Windows**：`powershell`（rpi-tools 自带，走 `ShellOverride`）；检测不到 PowerShell 的老系统降级为自写 `cmd` 工具（`cmd.exe /C`，含超时、中断、隐藏控制台窗口）。两者的输出按**系统控制台代码页**解码（`GetConsoleOutputCP()` → `codepage` → `encoding_rs`，中文 Windows 是 GBK/cp936），否则重定向管道里的中文会变成乱码。
 
 手动覆盖：`RCODE_SHELL=cmd|dos|powershell|pwsh`（Windows）、`RCODE_SHELL=sh|bash`（Linux）、`RCODE_SHELL_PATH=/path/to/shell`。
 
-> 工具以宿主用户权限在工作区运行，**没有沙箱隔离**。不要把它直接暴露到公网或不可信输入。
+> 工具以宿主用户权限运行。**Linux** 上有 Landlock 沙箱把 shell 子进程及其后代限制在会话工作区：`RCODE_SANDBOX` 未设=尝试启用、内核不支持时打警告并降级为不隔离；`on`/`1`=必须启用、做不到就拒绝执行命令（fail-closed）；`off`/`0`/`false`/`no`=完全不启用。**Windows / macOS 没有沙箱隔离**，不要把它直接暴露到公网或不可信输入。
 
 ### 模型连接失败：超时、分流与重试
 
@@ -141,17 +151,30 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 ### 上下文自动压缩（compaction）
 
-长会话的历史会不断逼近模型窗口上限。每次提问前（`Session::maybe_compact`，设计参照 dsh 的 `compaction-basic`）用启发式估算全部历史消息的 tokens（UTF-8 字节 / 3，图片按固定 4k 计），超过触发阈值就把**除最近一段原文以外**的全部历史压缩成一条结构化检查点：
+长会话的历史会不断逼近模型窗口上限。每次提问前（`Session::maybe_compact`，摘要路径设计参照 dsh 的 `compaction-basic`）用启发式估算全部历史消息的 tokens（UTF-8 字节 / 3，图片按固定 4k 计），超过触发阈值就压缩。压缩是**分层兜底**的：模型摘要只是其中一层，每一层都能独立把历史变小，失败不会让本轮「什么都没发生」。
 
-1. **触发**：估算 tokens ≥ `compaction_threshold_ratio` × 模型窗口（128k）；
-2. **选区**：从尾部向前累积到 `compaction_retain_ratio` × 窗口为止，边界不会切开 assistant 工具调用与其结果；
-3. **摘要**：把被压缩区消息原样重放 + 追加一条压缩指令，作为最终 user 消息发给同一模型（单次调用、不重试、180s 上限），按固定 Markdown 结构生成检查点（原始请求 / 技术概念 / 文件与代码 / 错误与修复 / 待办 / 当前工作 / 下一步 / 关键上下文）；
-4. **替换**：检查点包在 `<compacted-summary>` 标签里作为一条 user 消息，替换被压缩区写入 `messages` 表——事件流回放不受影响（`events` 表是完整历史），下一次 `build_agent()` 起就用压缩后的上下文；
-5. **失败不阻断**：摘要调用失败（网络 / 限流 / 超时 / 取消）只推一条 `status`，本轮按完整历史照常运行。
+**触发**：估算 tokens > `compaction_threshold_ratio` × 模型窗口（128k，默认 0.8）。`finish_reason=length` 截断续跑时改用 `compaction_retain_ratio`（默认 0.16）这个更低的门槛——截断说明不了上下文压力，只要历史超过保留尾部就值得压。
 
-截断续跑：若本轮以 `finish_reason=length`（输出达到 `max_tokens` 上限、回答被截断）结束，且压缩开关开启、非 `faux` 模式、用户未中断，则**在截断点再触发一次压缩**，并用一条「继续完成未完成部分」的 user 消息重建 Agent，让模型接着做完，而不是直接停在「运行结束」。续跑的本次输出预算临时翻倍（仅作用于该次运行，不改设置），且**最多自动续跑一次**，避免模型反复超预算时死循环。压缩未达阈值或摘要失败时仍会续跑，但沿用当前上下文；`compaction_enabled` 关闭或 `faux` 模式保持原来的直接结束行为。续跑会推结构化 `compaction` 事件（若真的压缩了）与 `status` 提示，`agent_end` 的结束说明也会改成「正在压缩上下文并继续本次任务」。
+触发后依次执行（后面的层只在前面的层不够时才生效）：
 
-设置页「其他配置」新增三项（存 `config` 表）：`compaction_enabled`（默认开）、`compaction_threshold_ratio`（默认 0.8）、`compaction_retain_ratio`（默认 0.16）。`faux` 演示模式不参与压缩。每次压缩成功同时发一条人类可读的 `status` 和一条结构化的 `compaction` 事件（`compacted` / `before_tokens` / `after_tokens`），供统计面板直接读取、不解析文案。
+1. **观察掩码（本地，零成本）**：超过 1500 字符的工具输出、工具调用参数、思考块，统一替换成「头 400 + 尾 200 字符 + `[… N chars masked]`」。不调模型、不会失败，`tool_call_id` 与消息顺序不变所以配对不受影响。这一步同时缩小了摘要要读的区间和要保留的尾部。
+2. **摘要检查点（一次模型调用）**：从尾部向前累积到 `compaction_retain_ratio` × 窗口为止选出保留尾部（边界不会切开 assistant 工具调用与其结果），把被折叠区原样重放 + 追加压缩指令发给同一模型（单次调用、不重试、180s 上限），按固定 Markdown 结构生成检查点（原始请求 / 技术概念 / 文件与代码 / 错误与修复 / 待办 / 当前工作 / 下一步 / 关键上下文），包在 `<compacted-summary>` 标签里作为一条 user 消息替换被折叠区。**只有当压缩后 tokens ≤ 原值 × 0.85 时才采用**；收益不足就丢弃摘要、继续走下面的本地层。连续 2 次摘要失败后本会话直接跳过模型调用（熔断），避免每轮白花一次注定失败的请求。
+3. **硬截断（本地，必定成功）**：保留「原始任务」锚点（第一条 user 消息）+ 一条说明丢弃区间的 note（丢弃条数、用过的工具、动过的文件路径）+ 最近 6 条消息原文；边界落在 `ToolResult` 上时回退，不拆 tool_call/tool_result。
+4. **交接记录（本地，最后一层）**：本地层跑完仍然没变小、或仍高于窗口阈值（0.8）时触发。把原始任务、最近一条用户消息、动过的文件、最近几条助手要点写成 Markdown 交接文档，**存进工作区库 `handoff` 表**（不是散落文件），transcript 换成单条引用该记录 id 的 user 消息，状态栏提示建议开启新会话。`WorkspaceDb` 提供 `save_handoff` / `latest_handoff` / `list_handoffs` / `mark_handoff_consumed`；**目前只写入与可读，还没有自动注入新会话首轮上下文**。
+
+压缩结果写回 `messages` 表，事件流回放不受影响（`events` 表是完整历史），下一次 `build_agent()` 起就用压缩后的上下文。每次压缩成功同时发一条人类可读的 `status` 和一条结构化 `compaction` 事件（`compacted` / `before_tokens` / `after_tokens` / `strategy` / `handoff_id`），`strategy` 取 `mask` / `summary` / `truncate` / `handoff`，统计面板直接读结构化字段、不解析文案。
+
+截断续跑：若本轮以 `finish_reason=length`（输出达到 `max_tokens` 上限、回答被截断）结束，且压缩开关开启、非 `faux` 模式、用户未中断，则**在截断点再触发一次压缩**，并用一条「继续完成未完成部分」的 user 消息重建 Agent，让模型接着做完，而不是直接停在「运行结束」。续跑的本次输出预算临时翻倍（仅作用于该次运行，不改设置），且**最多自动续跑一次**，避免模型反复超预算时死循环。压缩未达阈值时仍会续跑，但沿用当前上下文；`compaction_enabled` 关闭或 `faux` 模式保持原来的直接结束行为。续跑会推结构化 `compaction` 事件（若真的压缩了）与 `status` 提示，`agent_end` 的结束说明也会改成「正在压缩上下文并继续本次任务」。
+
+设置页「其他配置」三项（存 `config` 表）：`compaction_enabled`（默认开）、`compaction_threshold_ratio`（默认 0.8）、`compaction_retain_ratio`（默认 0.16）。`faux` 演示模式不参与压缩。
+
+### 记忆系统
+
+内置 `memory_save` / `memory_search` / `memory_delete`（`src/agent/memory.rs`），让模型把可复用的经验与坑跨任务沉淀下来。记忆分两个作用域，与两个 SQLite 库对应：**global**（`~/.rcode/config.sqlite`，跨工作区通用约定）与 **workspace**（`<工作区>/.rcode/workspace.sqlite`，项目专属），由模型自己决定；记录带 `keywords`、`expires_at`、`hits`。
+
+检索是**语义优先、关键词兜底**：`memory_embedding.rs` 走 OpenAI 兼容的 `POST /embeddings`（设置页「记忆向量」里配模型列表与总开关，存 `config.embedding_config`），按余弦相似度排序；每条向量记录产生它的模型 id 与维度，不同后端的向量不会互相比较。开关关闭、缺 key、网络失败或响应形状不对时，一律退化为关键词打分——召回永远可用，不会因为向量服务不可用而报错。
+
+记忆还有两条自动路径：每次提问前按用户输入召回相关记忆注入上下文（并推 `memory_recalled` 事件），一轮结束后后台用一个静默 Agent 总结本轮是否值得落库（`auto_save_memory_summary`，不写事件流、不广播，只在真的存了记忆时推一条 `memory_saved`）。`memory_enabled` 关闭时整套工具与自动路径都不启用。
 
 ### 上下文统计面板
 
@@ -170,14 +193,16 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 登录默认**关闭**，旧部署升级后行为不变（任何访问者都是隐式 admin）。在「设置 → 登录」里开启：
 
 1. **设置 admin 账号密码**——开启登录的硬性前提，密码以 `HMAC-SHA256(salt, password)` 存储，永不回传浏览器；签名密钥 `auth_secret` 首次开启时随机生成并落库。
-2. **配置普通用户模式**——`cas` 或 `ldap` 二选一（`auth_user_mode`），开启登录后不可同时生效：
+2. **配置普通用户模式**——`cas` / `ldap` / `oauth2` 三选一（`auth_user_mode`），开启登录后不可同时生效：
    - **CAS**：填 CAS 服务器地址与路径（默认 `/login`、`/validate`、`/logout`、回调 `/api/auth/cas/callback`；`srcsys` 可选附加到 `/login`；自签 CA 可关闭证书校验）。保存后可点「测试 CAS 连接」。
    - **LDAP**：填 LDAP 服务器地址（`ldap://host:389` 或 `ldaps://host:636`）与**绑定 DN 模板**（`{}` 替换为用户名；AD 用 `{}@corp.com`，OpenLDAP 用 `cn={},ou=Users,dc=corp,dc=com`）。可选 StartTLS（`ldap://` 连接后升级 TLS）、连接超时、证书校验开关。保存后可点「测试 LDAP 连接」（仅验证目录可达，不做绑定）。
+   - **OAuth2**：填 client id / secret、authorize / token / userinfo 三个地址、scope，以及从 userinfo 取用户名的字段（默认 `preferred_username`）；回调固定 `/api/auth/oauth2/callback`。可选超时与证书校验开关，保存后可点「测试 OAuth2 连接」。
 
 登录后的分流：
 
 - **普通用户（CAS 模式）**在登录页点「统一身份认证登录（CAS）」→ 浏览器跳转 CAS `/login?service=<回调>` → CAS 带 `ticket` 回到 `/api/auth/cas/callback` → 后端用 `/validate`（CAS 2.0 明文 `yes\n<user>`）校验并建立签名 Cookie，身份为非 admin 用户。
 - **普通用户（LDAP 模式）**用登录页的账号密码表单：输入目录账号 + 密码 → `POST /api/auth/login` → 后端用绑定 DN 模板拼出 DN 做 LDAP simple bind，成功即建立签名 Cookie（`role=user,source=ldap`）。登录失败统一提示「用户名或密码错误」，不区分「用户不存在」与「密码错误」。
+- **普通用户（OAuth2 模式）**点「OAuth2 登录」→ `/api/auth/oauth2/login` 302 到授权端点 → 带 `code` 回到 `/api/auth/oauth2/callback` → 后端换 token、拉 userinfo 取用户名字段，建立 `role=user,source=oauth2` 票据。
 - **管理员**用**独立入口**：登录页下方的账号密码表单；访问 `?admin=1` 时登录页只显示这个表单、不显示 CAS。admin 登录从不经过 CAS 或 LDAP（本地密码 `role=admin,source=local`）。在 LDAP 模式下，登录页同一个表单既服务 admin 也服务 LDAP 用户：按用户名是否等于 `admin_user` 在后端分流到本地密码或目录绑定。
 - 身份是 `base64url(json).base64url(hmac)` 的无状态票据（含角色 / 来源 / 过期 / `jti`），`HttpOnly; SameSite=Lax` Cookie；退出登录撤销 `jti`（进程内，重启即全员下线）。
 
@@ -191,7 +216,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - **工作区库里的 MCP / 技能对该工作区的所有会话生效**，普通用户只读可见；仅 admin 能把卡片转入版本管理、启用/禁用、回滚（接口挂在 `/api/capabilities/workspace/` 下，由 admin-only 中间件保护）。卡片转入后工作区库条目会遮蔽同名 `.agents` 文件条目；全局托管库仍低于 `.agents` 文件。
 - 未登录访问受保护 API 返回 `401`，前端自动弹出登录遮罩。
 
-后端实现在 `src/auth.rs`（票据 / 密码 / CAS 客户端）与 `src/api.rs`（`auth_gate` 中间件 + `/api/auth/*` 路由），前端在 `web/login.js` + 设置面板「登录」标签。
+后端实现在 `src/server/auth.rs`（票据 / 密码 / CAS、LDAP、OAuth2 客户端）与 `src/server/api.rs`（`auth_gate` 中间件 + `/api/auth/*` 路由），前端在 `web/core/login.js` + 设置面板「登录」标签。
 
 ## 技能与 MCP（`.agents` 目录）
 
@@ -269,12 +294,12 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 ## 数据与存储
 
 ```
-<用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / config / mcp / mcp_versions / skills / skill_versions
-<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / mcp(+版本) / skills(+版本)
+<用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / roles / config / session_owner / memory / mcp(+版本) / skills(+版本) / user_capability
+<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / memory / handoff / mcp(+版本) / skills(+版本)
 <工作区 B>/.rcode/workspace.sqlite
 ```
 
-两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。
+两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。工作区库的建表语句是 `CREATE TABLE IF NOT EXISTS` 整批执行，老库缺表（如新增的 `handoff`）在打开时自动补齐；`memory` 表的向量列由 `ensure_memory_embedding_columns` 单独 `ALTER TABLE` 补齐。
 
 `events` 表是界面回放的唯一数据源，仍是 append-only、seq 单调递增（复合主键 `(session_id, seq)`，seq 由 `EventBus` 分配）；`messages` 表只用于给 `AgentBuilder::messages` 恢复对话上下文。消息在 `MessageEnd` / `ToolExecutionEnd` / `TurnEnd` / `AgentEnd` 落地时增量写库（复用 `save_messages` 的事务全量替换），运行中被强杀最多丢最后一个工具回合，不再等收尾才整批写；删会话/取消/压缩路径仍各自写库。删除会话会用一个事务删掉三张表里的对应行，不可恢复；想整体清空某工作区的历史，停掉服务后删除该工作区的 `workspace.sqlite`。
 
@@ -284,14 +309,18 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/`、`/app.js`、`/core.js`、`/login.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/vendor/mermaid.min.js`、`/style.css` | 编译进二进制的静态资源（mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载） |
+| GET | `/`、`/favicon.ico`、`/app.js`、`/core.js`、`/login.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/plugins.js`、`/style.css`、`/vendor/mermaid.min.js` | 编译进二进制的静态资源（URL 是扁平的，文件在 `web/core`、`web/render`、`web/feature` 下；mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载；`/favicon.ico` 返回 `site_icon` 配置的图标，未配置时 204） |
 | GET | `/api/auth/session` | 当前登录态（公开）：`{ enabled, authenticated, role, username, user_mode, admin_user, admin_configured, cas_configured, cas }`，从不含密钥/密码哈希 |
-| POST | `/api/auth/login` | 管理员密码登录 `{"username","password"}`；成功写签名 Cookie。**不经 CAS** |
+| POST | `/api/auth/login` | 管理员密码登录 `{"username","password"}`；LDAP 模式下同一个端点也服务普通用户（按用户名分流到本地密码或目录绑定）。**不经 CAS / OAuth2** |
 | POST | `/api/auth/logout` | 退出并撤销当前票据 `jti` |
-| GET / PUT | `/api/auth/settings` | 管理员读写登录配置（密码脱敏：留空=不改、`-`=清除）；开启前必须设 admin 密码，CAS 模式必须填 CAS 地址 |
+| GET / PUT | `/api/auth/settings` | 管理员读写登录配置（密码/密钥脱敏：留空=不改、`-`=清除）；开启前必须设 admin 密码，普通用户模式必须配置对应服务器 |
 | GET | `/api/auth/cas/login?redirect=` | 普通用户登录入口：302 到 CAS `/login?service=<回调>`；已登录则直接回跳 |
 | GET | `/api/auth/cas/callback?ticket=` | CAS 回调：校验 `ticket` 后建立普通用户 Cookie，302 回首页 |
 | POST | `/api/auth/cas/test` | 管理员测试 CAS `/validate` 可达性 |
+| POST | `/api/auth/ldap/test` | 管理员测试 LDAP 目录可达性（不绑定） |
+| GET | `/api/auth/oauth2/login` | OAuth2 模式下的普通用户入口：302 到授权端点 |
+| GET | `/api/auth/oauth2/callback?code=&state=` | OAuth2 回调：换 token、取 userinfo 后建立普通用户 Cookie |
+| POST | `/api/auth/oauth2/test` | 管理员测试 OAuth2 配置可达性 |
 | GET | `/api/config` | 当前身份生效配置（脱敏投影，含 `models` 列表、`active_model_id`、`roles` 列表与 `active_role_id`，供顶栏下拉）；普通用户返回的是管理员配置的默认值 |
 | PUT | `/api/config` | 仅管理员：兼容接口，写杂项 KV 与角色/模型切换：`active_role_id` / `active_model_id` / `system_prompt` / `auto_approve` / 超时与重试参数 |
 | GET | `/api/settings` | 全部模型 / 工作区 / 角色 / 杂项配置（API Key 脱敏） |
@@ -299,7 +328,14 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/roles/reset` | 恢复被删 / 被改的内置角色（自定义角色保留）；重置 active 与镜像提示词 |
 | GET | `/api/agents` | 静态发现：两个 `.agents` 根目录、内置工具清单（名称 / 描述 / 是否需审批）、技能清单、MCP server 配置（脱敏）与解析错误；**不启动** MCP 进程 |
 | POST | `/api/agents` | 使所有会话的缓存 Agent 失效，下一次提问重新扫描 `.agents` 并连接 MCP |
-| POST | `/api/agents/mcp-tools` | 按需列出单个 MCP server 的工具 `{"name":"..."}`；**会实际连接**（stdio 起子进程 / HTTP 建会话），列出后立即断开。能力面板展开 MCP 行时调用 |
+| POST | `/api/agents/mcp-tools` | 按需列出单个 MCP server 的工具 `{"name":"..."}`；**会实际连接**（stdio 起子进程 / HTTP 建会话），列出后立即断开。能力面板展开 MCP 行时调用；打开能力面板时还会对已启用的 server 做一次现场探测并缓存结果，探测失败的卡片标红 |
+| GET / POST | `/api/capabilities/mcp`、`/api/capabilities/skills` | 仅 admin：全局托管库（`config.sqlite`）的 MCP / 技能列表与新增/更新（更新会生成新版本快照） |
+| DELETE | `/api/capabilities/mcp/{id}`、`/api/capabilities/skills/{id}` | 仅 admin：删除托管条目及其全部版本 |
+| GET | `/api/capabilities/{kind}/{id}/versions[/{version}]` | 仅 admin：版本列表 / 单个快照（MCP 配置脱敏，技能返回 `body`） |
+| POST | `/api/capabilities/{kind}/{id}/rollback` | 仅 admin：`{"version":N}`；创建新版本指向旧内容，历史保留 |
+| GET / POST | `/api/capabilities/grants` | 仅 admin：按用户授权托管能力 `{"username","kind":"mcp"\|"skill","cap_id","allowed"}`；改动会让现有会话的能力解析失效 |
+| GET | `/api/plugins` | 前端插件清单（`plugin.yaml` 解析结果：name / type / tools / src，来源目录与解析错误） |
+| GET | `/api/plugins/asset?name=&path=` | 读取某个插件在 manifest 里声明过的 JS / CSS 资源（路径只能取自预校验清单，`..` / 绝对路径请求不到） |
 | GET | `/api/capabilities/workspace/mcp` / `/skills` | 仅 admin：列出当前工作区的 MCP / 技能定义（`env`/`headers` 脱敏，技能正文不回显） |
 | POST | `/api/capabilities/workspace/import-one` | 仅 admin：`{"kind":"mcp"\|"skills","name":"...","path":"<SKILL.md 路径>"}`；把能力面板上点击的单个条目转入工作区库并生成 v1，卡片随后显示「工作区数据库 · v1」 |
 | POST | `/api/capabilities/workspace/import` | 仅 admin：`{"kind":"mcp"\|"skills"}`，把工作区 `.agents` 定义批量导入工作区库（按名去重），返回 `{added, skipped, errors}` |
@@ -312,6 +348,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/sessions` | 在**当前工作区**新建会话，body 可选 `{"title":"..."}` |
 | PUT | `/api/sessions/{id}` | 重命名 `{"title":"..."}`（trim 后 1–80 字），返回更新后的 SessionMeta |
 | DELETE | `/api/sessions/{id}` | 删除会话（session / events / messages 三张表的对应行）；运行中会先中断并等待收尾 |
+| POST | `/api/sessions/{id}/fork` | 从某一轮结尾派生新会话 `{"at_seq":N,"title":"..."}`（都可省略，缺省取最近一次 `agent_end`）；只能锚在 `agent_end` 上，运行中的半截转录不会被复制 |
 | GET | `/api/sessions/{id}/events?since=N` | SSE：先回放 seq > N 的历史，再推实时事件 |
 | POST | `/api/sessions/{id}/prompt` | 发送任务 `{"text":"..."}`，异步执行 |
 | POST | `/api/sessions/{id}/approve` | 审批 `{"request_id":"...","allow":true}`，返回 `{"ok":<是否命中待审批>}` |
@@ -320,6 +357,8 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | GET | `/api/sessions/{id}/diffs` | 该会话的全部 diff 事件 |
 | GET | `/api/sessions/{id}/export` | 导出会话转录为 Markdown 附件下载（`Content-Disposition: attachment`，文件名 `rcode-<标题>.md`） |
 | GET | `/api/sessions/{id}/context-stats` | 上下文统计：窗口压力、provider token 明细、消息构成、逐请求趋势、工具 token 排行、压缩历史（按需计算，无额外存储） |
+| GET | `/api/memory?session=` | 当前身份可见的记忆：工作区作用域 + 全局作用域两组列表 |
+| DELETE | `/api/memory/{id}?session=&scope=` | 删除一条记忆（按 scope 路由到对应库） |
 | GET | `/api/workspace/tree?path=` | 单层目录列表（省略 `path` 为根目录；展开目录时按 `path` 懒加载，目录优先排序，每层最多 600 项、忽略常见构建目录）。前端默认全部折叠 |
 | GET | `/api/workspace/file?path=` | 文件内容预览（上限 512 KiB，UTF-8） |
 | GET | `/api/workspace/download?path=` | 下载工作区文件（≤512 KiB）：附件下载，文件名 RFC 5987 编码（非 ASCII 可存活），Content-Type 按扩展名推断 |
@@ -358,7 +397,9 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | `error` | session / AgentEvent | `message` |
 | `cancelled` | session | `text` |
 | `agents_loaded` | capabilities（Agent 构建时） | `skills`, `mcp_tools`, `mcp_servers`（含连接状态/错误）, `errors` |
-| `compaction` | session（自动压缩成功时） | `compacted`, `before_tokens`, `after_tokens`（结构化记录，供上下文统计面板读取；同一时刻另有一条人类可读的 `status`） |
+| `compaction` | session（自动压缩成功时） | `compacted`, `before_tokens`, `after_tokens`, `strategy`（`mask` / `summary` / `truncate` / `handoff`）, `handoff_id`（仅 handoff 层有值）（结构化记录，供上下文统计面板读取；同一时刻另有一条人类可读的 `status`） |
+| `forked` | api（会话分支） | `from`（源会话 id）, `title`, `at_seq`, `messages`（复制进新会话的消息条数） |
+| `memory_saved` / `memory_recalled` / `memory_deleted` | memory 工具 / session 自动召回与总结 | `memory_saved`: `saved[{id,title,kind,content}]`；`memory_recalled`: `count`, `titles`；`memory_deleted`: `id`。三条都必须在 `EVENT_KINDS` 里注册，否则时间线收不到 |
 
 新增事件的完整改动清单见 [AGENTS.md](AGENTS.md)。
 
@@ -373,11 +414,14 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 ## 已知边界
 
 - 只接了 OpenAI 兼容协议，未接 Anthropic 原生协议。
-- 单进程、会话状态在内存中，无鉴权、无多用户隔离，默认监听 `0.0.0.0:7878`（可通过 `--host`/`--port` 或 `RCODE_HOST`/`RCODE_PORT`/`RCODE_ADDR` 调整）。
-- 工具以宿主用户权限执行，无沙箱；Web 文件 API 做了路径穿越防护，但 Agent 工具本身使用 rpi-tools 自己的 `cwd`。
+- 单进程、会话状态在内存中，默认监听 `0.0.0.0:7878`（可通过 `--host`/`--port` 或 `RCODE_HOST`/`RCODE_PORT`/`RCODE_ADDR` 调整）。
+- 工具以宿主用户权限执行：Linux 有 Landlock 沙箱（内核不支持时默认降级为不隔离并打警告，`RCODE_SANDBOX=on` 可改成 fail-closed），**Windows / macOS 无沙箱**；Web 文件 API 做了路径穿越防护，但 Agent 工具本身使用执行环境自己的 `cwd`。
+- 前端插件只是数据驱动的 JS/CSS 包（重新渲染工具调用输出），**没有原生插件体系**：不向 Rust 进程加载代码、不注册扩展点。
 - `faux` 是确定性脚本，不是模型推理。
 - 重试只在「首个模型事件之前」生效；流式中途失败不会重试（避免重复输出）。间隔是固定值，不读取服务端的 `Retry-After`。
 - 会话恢复靠 `messages` 表；跨版本升级若 `AgentMessage` 结构变化，旧行可能被安全忽略（反序列化失败会退化为空上下文）。
+- 压缩兜底到 handoff 时会丢弃整段历史、只留一条交接记录；该记录目前只写入 `handoff` 表，**还没有自动注入新会话**，需要人工在新会话里让它读取。
+- 记忆的语义检索依赖外部 OpenAI 兼容 `/embeddings` 服务；不可用时退化为关键词匹配，召回质量会下降但不会报错。
 - 设置面板是「整份列表提交」，多标签页同时保存会互相覆盖；改工作区路径后旧会话仍绑定创建时的路径。
 - 旧的 `config.json` / `sessions/` 数据不自动迁移，首次建库从空开始。
 - MCP 只接 stdio 与 Streamable HTTP 的 `tools/list` / `tools/call`；不支持旧版 HTTP+SSE，也未实现 resources / prompts / sampling。
@@ -387,26 +431,46 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 ```
 src/
-  main.rs       启动、配置装配、会话恢复、axum 绑定
-  api.rs        REST + SSE 路由，静态资源
-  protocol.rs   WireEvent / 配置 / 请求响应结构体
-  store.rs      两个 SQLite 库：全局配置（models/workspaces/roles/config）与工作区数据（session/events/messages）
-  events.rs     EventBus、ApprovalBroker、QuestionBroker、ToolTimings
-  session.rs    Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复、自动压缩
-  context_stats.rs  上下文统计：messages 的 provider 用量 + 估算、events 的 compaction 历史 → 统计面板 payload
-  tools.rs      GuardedTool、平台命令工具、审批门、diff 快照
-  interaction.rs  内置 todo_write / ask_user_question 工具（事件广播 + 提问等待）
-  workspace.rs  路径安全、文件树、文件预览、diff 生成、下载/新建/删除、分片上传
-  export.rs     会话导出：AgentMessage 流 → Markdown 转录、文件名与 Content-Disposition
-  skills.rs     .agents/skills 发现、frontmatter 解析、load_skill 工具
-  mcp.rs        .agents/mcp.json 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配
-  capabilities.rs  统筹装配（提示词片段 + 额外工具 + 静态报告）
-  faux.rs       离线演示脚本
+  main.rs       启动、配置装配、会话恢复、axum 绑定（--host/--port 解析）
+  desktop.rs    Tauri 桌面入口（--features desktop），内嵌同一个 axum 服务
+  server/
+    api.rs      REST + SSE 路由、静态资源与 asset_version、审批/提问/分支/记忆等 handler
+    auth.rs     票据、密码、CAS / LDAP / OAuth2 客户端
+    plugins.rs  前端插件发现：plugin.yaml 解析、路径校验、资源读取
+  storage/
+    protocol.rs WireEvent / 配置 / 请求响应结构体、默认值与 clamp
+    store.rs    两个 SQLite 库：全局配置与工作区数据（session/events/messages/memory/handoff/能力版本）
+    events.rs   EventBus、ApprovalBroker、QuestionBroker、ToolTimings
+  agent/
+    session.rs      Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复、分层自动压缩
+    tools.rs        GuardedTool、平台命令工具（含 Windows 输出解码）、审批门、diff 快照
+    lookup_tools.rs 自带的 grep / find / ls（rpi-tools 1.1.0 已移除这些工具）
+    edit_tool.rs    自写 edit 工具：行区间替换、expectedOccurrences、详细失败诊断
+    edit_diff_util.rs  edit 相关的 diff 辅助
+    interaction.rs  内置 todo_write / ask_user_question 工具（事件广播 + 提问等待）
+    memory.rs       memory_save / memory_search / memory_delete 三个工具与两个作用域
+    memory_embedding.rs  记忆语义向量（OpenAI 兼容 /embeddings，失败退化为关键词）
+    capabilities.rs 统筹装配（提示词片段 + 额外工具 + 静态报告）
+    skills.rs       .agents/skills 发现、frontmatter 解析、load_skill 工具
+    mcp.rs          .agents/mcp.json 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配
+    faux.rs         离线演示脚本
+  context_stats/
+    context_stats.rs  上下文统计：messages 的 provider 用量 + 估算、events 的 compaction 历史 → 统计面板 payload
+  workspace/
+    workspace.rs  路径安全、文件树、文件预览、diff 生成、下载/新建/删除、分片上传
+    git.rs        Git 面板后端（固定参数数组调 git，不走 shell；只读 + 日常变更操作）
+  export/
+    export.rs     会话导出：AgentMessage 流 → Markdown 转录、文件名与 Content-Disposition
+  sandbox/
+    sandbox.rs    Linux Landlock shell 沙箱（自重启 helper + RCODE_SANDBOX 模式）
 web/
-  index.html / style.css / vendor/mermaid.min.js（内嵌 UMD 库，不参与 asset_version 的 hash）
-  core.js（状态 / 工具 / 轨迹 trace 助手）/ markdown.js（渲染 + mermaid + 表格导出 Excel）
-  transcript.js（消息流与事件）/ panels.js（右侧五个标签页：时间线轨迹 / 变更 / 文件管理 / 统计 / 能力）
-  sessions.js（会话、配置下拉与导出）/ settings.js（设置，四标签页）/ layout.js（三栏分隔条）/ app.js（入口 + 文件拖拽引用）
+  index.html
+  core/     core.js（状态 / 工具 / 轨迹 trace 助手）、login.js、app.js（入口 + 文件拖拽引用）、style.css
+  render/   markdown.js（渲染 + mermaid + 表格导出 Excel）、transcript.js（消息流与事件）
+  feature/  panels.js（时间线轨迹 / 变更 / 文件管理 / 统计 / 能力）、sessions.js、settings.js、layout.js、plugins.js
+  vendor/   mermaid.min.js（内嵌 UMD 库，不参与 asset_version 的 hash）
 ```
+
+对外 URL 仍是扁平的（`/core.js`、`/panels.js`…），目录只是源码组织；新增文件要同步 `api.rs` 的路由与 `asset_version()` 的数组。
 
 后续开发规范（不变量、扩展步骤、历史坑）见 [AGENTS.md](AGENTS.md)。
