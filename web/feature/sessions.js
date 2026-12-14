@@ -21,7 +21,7 @@ const FILE_ICON = '<svg class="ico-file" viewBox="0 0 24 24" aria-hidden="true">
 const FOLDER_ICON = '<svg class="ico-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
 
 // Relative time for the session list, WorkBuddy style: "刚刚 / N分钟前 /
-// N小时前 / N天前 / M月D日". Kept local so panels.js keeps its exact HH:MM.
+// N小时前 / N天前 / M月D日". Kept local so panels/timeline.js keeps its exact HH:MM.
 function fmtRelative(ts) {
   const t = Number(ts);
   if (!t) return '';

@@ -239,8 +239,19 @@ pub fn router(state: SharedState) -> Router {
         .route("/markdown.js", get(markdown_js))
         .route("/transcript.js", get(transcript_js))
         .route("/panels.js", get(panels_js))
+        .route("/panels-timeline.js", get(panels_timeline_js))
+        .route("/panels-files.js", get(panels_files_js))
+        .route("/panels-capabilities.js", get(panels_capabilities_js))
+        .route("/panels-context.js", get(panels_context_js))
+        .route("/panels-git.js", get(panels_git_js))
+        .route("/panels-git-dialogs.js", get(panels_git_dialogs_js))
+        .route("/panels-bench.js", get(panels_bench_js))
         .route("/sessions.js", get(sessions_js))
         .route("/settings.js", get(settings_js))
+        .route("/settings-list.js", get(settings_list_js))
+        .route("/settings-auth.js", get(settings_auth_js))
+        .route("/settings-capabilities.js", get(settings_capabilities_js))
+        .route("/settings-versions.js", get(settings_versions_js))
         .route("/layout.js", get(layout_js))
         .route("/plugins.js", get(plugins_js))
         .route("/style.css", get(app_css))
@@ -1070,7 +1081,7 @@ fn redirect_with(location: &str, cookies: Vec<String>) -> Response {
 fn asset_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-    let assets: [&[u8]; 12] = [
+    let assets: [&[u8]; 23] = [
         include_str!("../../web/index.html").as_bytes(),
         include_str!("../../web/core/app.js").as_bytes(),
         include_str!("../../web/core/core.js").as_bytes(),
@@ -1078,8 +1089,19 @@ fn asset_version() -> &'static str {
         include_str!("../../web/render/markdown.js").as_bytes(),
         include_str!("../../web/render/transcript.js").as_bytes(),
         include_str!("../../web/feature/panels.js").as_bytes(),
+        include_str!("../../web/feature/panels/timeline.js").as_bytes(),
+        include_str!("../../web/feature/panels/files.js").as_bytes(),
+        include_str!("../../web/feature/panels/capabilities.js").as_bytes(),
+        include_str!("../../web/feature/panels/context.js").as_bytes(),
+        include_str!("../../web/feature/panels/git.js").as_bytes(),
+        include_str!("../../web/feature/panels/git-dialogs.js").as_bytes(),
+        include_str!("../../web/feature/panels/bench.js").as_bytes(),
         include_str!("../../web/feature/sessions.js").as_bytes(),
         include_str!("../../web/feature/settings.js").as_bytes(),
+        include_str!("../../web/feature/settings/list.js").as_bytes(),
+        include_str!("../../web/feature/settings/auth.js").as_bytes(),
+        include_str!("../../web/feature/settings/capabilities.js").as_bytes(),
+        include_str!("../../web/feature/settings/versions.js").as_bytes(),
         include_str!("../../web/feature/layout.js").as_bytes(),
         include_str!("../../web/feature/plugins.js").as_bytes(),
         include_str!("../../web/core/style.css").as_bytes(),
@@ -1161,12 +1183,56 @@ async fn panels_js() -> Response {
     js_response(include_str!("../../web/feature/panels.js"))
 }
 
+async fn panels_timeline_js() -> Response {
+    js_response(include_str!("../../web/feature/panels/timeline.js"))
+}
+
+async fn panels_files_js() -> Response {
+    js_response(include_str!("../../web/feature/panels/files.js"))
+}
+
+async fn panels_capabilities_js() -> Response {
+    js_response(include_str!("../../web/feature/panels/capabilities.js"))
+}
+
+async fn panels_context_js() -> Response {
+    js_response(include_str!("../../web/feature/panels/context.js"))
+}
+
+async fn panels_git_js() -> Response {
+    js_response(include_str!("../../web/feature/panels/git.js"))
+}
+
+async fn panels_git_dialogs_js() -> Response {
+    js_response(include_str!("../../web/feature/panels/git-dialogs.js"))
+}
+
+async fn panels_bench_js() -> Response {
+    js_response(include_str!("../../web/feature/panels/bench.js"))
+}
+
 async fn sessions_js() -> Response {
     js_response(include_str!("../../web/feature/sessions.js"))
 }
 
 async fn settings_js() -> Response {
     js_response(include_str!("../../web/feature/settings.js"))
+}
+
+async fn settings_list_js() -> Response {
+    js_response(include_str!("../../web/feature/settings/list.js"))
+}
+
+async fn settings_auth_js() -> Response {
+    js_response(include_str!("../../web/feature/settings/auth.js"))
+}
+
+async fn settings_capabilities_js() -> Response {
+    js_response(include_str!("../../web/feature/settings/capabilities.js"))
+}
+
+async fn settings_versions_js() -> Response {
+    js_response(include_str!("../../web/feature/settings/versions.js"))
 }
 
 async fn layout_js() -> Response {

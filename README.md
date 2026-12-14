@@ -44,7 +44,7 @@
 
 - **内核**：`rpi-ai` 1.1.0（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 1.1.0（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 1.1.0（read / write / edit / bash / powershell 及执行环境）。**rpi-tools 1.1.0 删掉了独立的 `grep` / `find` / `ls` 工具**，rcode 在 `src/agent/lookup_tools.rs` 里自带一份（从 0.22.1 移植、只读、走 `FileSystem` trait），`edit` 也换成了自写的 `src/agent/edit_tool.rs`（支持行区间替换、`expectedOccurrences`、更详细的失败诊断）。
 - **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）；登录用 `hmac` + `sha2` 做票据签名与密码哈希、`subtle` 常量时间比较、`hex` / `base64` 编解码、`reqwest`（rustls）请求 CAS `/validate`、LDAP bind、OAuth2 token/userinfo 与记忆向量 `/embeddings`；`regex` / `globset` / `schemars` 供自带的 lookup 工具与工具 schema 使用；`encoding_rs` + `codepage` 解码 Windows 控制台输出（PowerShell 5.1 / cmd.exe 重定向管道走系统 OEM 代码页，中文 Windows 是 GBK）；Linux 额外用 `landlock` 做 shell 沙箱；`chrono` / `evalexpr` 是内置小工具。
-- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成 `web/core/`（`core.js` 状态与工具、`login.js`、`app.js` 入口、`style.css`）、`web/render/`（`markdown.js`、`transcript.js`）、`web/feature/`（`panels.js`、`sessions.js`、`settings.js`、`layout.js`、`plugins.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号（`vendor/mermaid.min.js` 除外）。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
+- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成 `web/core/`（`core.js` 状态与工具、`login.js`、`app.js` 入口、`style.css`）、`web/render/`（`markdown.js`、`transcript.js`）、`web/feature/`（`panels.js` 检查器外壳、`panels/` 下的时间线/文件/能力/统计/Git/评测分片、`sessions.js`、`settings.js` 与 `settings/` 下的列表/登录/能力/版本分片、`layout.js`、`plugins.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号（`vendor/mermaid.min.js` 除外）。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
 > 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only `events` 表 + `messages` 表持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
@@ -193,7 +193,7 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 ### 基准评测
 
-右侧「评测」标签（`src/bench/` 模块 + 前端 `panels.js`）用于对比模型与能力版本的成效。数据落在**工作区库**的四张表（`bench_dataset` / `bench_case` / `bench_run` / `bench_result`），评测会话与普通会话一样出现在会话列表里（标题带 `[bench]` 前缀）。
+右侧「评测」标签（`src/bench/` 模块 + 前端 `web/feature/panels/bench.js`）用于对比模型与能力版本的成效。数据落在**工作区库**的四张表（`bench_dataset` / `bench_case` / `bench_run` / `bench_result`），评测会话与普通会话一样出现在会话列表里（标题带 `[bench]` 前缀）。
 
 - **数据集**：上传 `.xlsx`（≤16 MiB，取首个工作表），表头需含「提示词」列（也认 prompt / 输入 / 问题），可选「名称 / 期望 / 判分 / 备注」，中英文表头均可、未知列忽略；可下载空白模板（`GET /api/bench/datasets/template`），也可把已有数据集导出 xlsx、编辑后重新上传。
 - **判分**：每条用例的 `判分` 列接受 contains（包含）/ regex（正则）/ exact（精确）/ manual（人工，不写则按「有无期望内容」自动归为 contains 或 manual）；正则无效或 contains 无期望内容时自动转为人工判分，人工结果在详情页一键记录（通过 / 未通过 + 备注）。
@@ -324,7 +324,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/`、`/favicon.ico`、`/app.js`、`/core.js`、`/login.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/sessions.js`、`/settings.js`、`/layout.js`、`/plugins.js`、`/style.css`、`/vendor/mermaid.min.js` | 编译进二进制的静态资源（URL 是扁平的，文件在 `web/core`、`web/render`、`web/feature` 下；mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载；`/favicon.ico` 返回 `site_icon` 配置的图标，未配置时 204） |
+| GET | `/`、`/favicon.ico`、`/app.js`、`/core.js`、`/login.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/panels-timeline.js`、`/panels-files.js`、`/panels-capabilities.js`、`/panels-context.js`、`/panels-git.js`、`/panels-git-dialogs.js`、`/panels-bench.js`、`/sessions.js`、`/settings.js`、`/settings-list.js`、`/settings-auth.js`、`/settings-capabilities.js`、`/settings-versions.js`、`/layout.js`、`/plugins.js`、`/style.css`、`/vendor/mermaid.min.js` | 编译进二进制的静态资源（URL 是扁平的，文件在 `web/core`、`web/render`、`web/feature` 下；mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载；`/favicon.ico` 返回 `site_icon` 配置的图标，未配置时 204） |
 | GET | `/api/auth/session` | 当前登录态（公开）：`{ enabled, authenticated, role, username, user_mode, admin_user, admin_configured, cas_configured, cas }`，从不含密钥/密码哈希 |
 | POST | `/api/auth/login` | 管理员密码登录 `{"username","password"}`；LDAP 模式下同一个端点也服务普通用户（按用户名分流到本地密码或目录绑定）。**不经 CAS / OAuth2** |
 | POST | `/api/auth/logout` | 退出并撤销当前票据 `jti` |
@@ -500,7 +500,9 @@ web/
   index.html
   core/     core.js（状态 / 工具 / 轨迹 trace 助手）、login.js、app.js（入口 + 文件拖拽引用）、style.css
   render/   markdown.js（渲染 + mermaid + 表格导出 Excel）、transcript.js（消息流与事件）
-  feature/  panels.js（时间线轨迹 / 变更 / 文件管理 / 统计 / 能力 / 记忆 / 评测）、sessions.js、settings.js、layout.js、plugins.js
+  feature/  panels.js（检查器外壳：标签可见性 / switchTab / 任务 / 变更）、sessions.js、settings.js（设置外壳：标签 / 字段 / 通用表单）、layout.js、plugins.js
+    panels/    timeline.js（时间线）、files.js（文件树 / 预览 / 上传）、capabilities.js（能力）、context.js（统计）、git.js + git-dialogs.js（Git）、bench.js（评测）
+    settings/  list.js（模型 / 工作区 / 角色表格 + 弹窗编辑器）、auth.js（登录页 + 站点图标）、capabilities.js（MCP / 技能 / 授权）、versions.js（版本历史）
   vendor/   mermaid.min.js（内嵌 UMD 库，不参与 asset_version 的 hash）
 ```
 
