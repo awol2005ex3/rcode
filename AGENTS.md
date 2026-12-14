@@ -6,9 +6,9 @@
 
 1. **用户自己测试**。助手不编写/运行端到端脚本、不做回归验证、不反复刷接口。交付前只需要保证 `cargo build` 通过（改了 `web/` 下任一 JS 可对全部 JS 跑一次 `node --check web/core/core.js` 等），然后重启服务交给用户。用户反馈现象后按现象定位，不要先跑一遍复现。
 2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把全部 Web 静态文件（`index.html`、`web/core/{core,login,app}.js` + `style.css`、`web/render/{markdown,transcript}.js`、`web/feature/{panels,sessions,settings,layout,plugins}.js`、`vendor/mermaid.min.js`）编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。**对外 URL 是扁平的**（`/core.js`、`/panels.js`…），目录只是源码组织。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（**全部 12 个** Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让各 JS/CSS 的 `?v=...` 随内容变化。**不要删掉这两层，新增 JS 文件必须同步加进 `asset_version()` 的数组与路由**，否则新文件的更新永远无法失效缓存。URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。
-3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core/core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState、轨迹 trace 助手 `tracePush`/`traceEnd`/`traceClose`）、`core/login.js`（登录遮罩、CAS/LDAP/OAuth2/admin 分流、`loadAuth`/`authGate`/`applyAuthUI`、`handleUnauthorized` 401 钩子）、`render/markdown.js`（Markdown 渲染 + mermaid + 表格导出 Excel）、`render/transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`feature/panels.js`（文件 / 时间线 / 变更 / 任务 / Git / 统计 / 能力 / 记忆八个面板、switchTab、分片上传）、`feature/sessions.js`（顶栏模型/角色下拉、会话列表 CRUD、选择、发送/中断/导出/分支）、`feature/settings.js`（设置面板，八标签页）、`feature/layout.js`（三栏分隔条拖拽/折叠）、`feature/plugins.js`（前端插件注册 `RcodePlugins.register`）与入口 `core/app.js`（bindUI + init + 文件拖拽引用）。index.html 按依赖顺序 `<script>` 依次加载（core → login → markdown → transcript → panels → sessions → settings → layout → plugins → app），共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
+3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core/core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState、轨迹 trace 助手 `tracePush`/`traceEnd`/`traceClose`）、`core/login.js`（登录遮罩、CAS/LDAP/OAuth2/admin 分流、`loadAuth`/`authGate`/`applyAuthUI`、`handleUnauthorized` 401 钩子）、`render/markdown.js`（Markdown 渲染 + mermaid + 表格导出 Excel）、`render/transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`feature/panels.js`（文件 / 时间线 / 变更 / 任务 / Git / 统计 / 能力 / 记忆 / 评测九个面板、switchTab、分片上传）、`feature/sessions.js`（顶栏模型/角色下拉、会话列表 CRUD、选择、发送/中断/导出/分支）、`feature/settings.js`（设置面板，八标签页）、`feature/layout.js`（三栏分隔条拖拽/折叠）、`feature/plugins.js`（前端插件注册 `RcodePlugins.register`）与入口 `core/app.js`（bindUI + init + 文件拖拽引用）。index.html 按依赖顺序 `<script>` 依次加载（core → login → markdown → transcript → panels → sessions → settings → layout → plugins → app），共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
 4. **本机产物路径**：全局 `~/.cargo/config.toml` 设了 `target-dir = "D:/cargo-target"`，可执行文件是 `D:/cargo-target/debug/rcode.exe`，**不在**项目 `target/`。别再去项目目录找 exe。
-5. 服务默认 `127.0.0.1:7878`；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
+5. 服务默认 `0.0.0.0:7878`（可用 `--host`/`--port` 或 `RCODE_HOST`/`RCODE_PORT`/`RCODE_ADDR` 覆盖）；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
 6. 后台任务里的长驻服务可能被宿主在轮次结束时回收，报 `exit 1` 且 stderr 为空时先查端口和进程再判断，不要当成崩溃去改代码。长时间测试建议用户自己在终端启动。
 
 ## 2. 产品边界
@@ -19,7 +19,7 @@
   - 不要引入 `rpi-harness`（会话树/JSONL 面向 CLI，Web 场景过重）；
   - 不要依赖 `rpi-runtime::builtin_catalog()`（`pub(crate)`，外部不可用）；
   - rpi-tools 1.1.0 **不再导出独立的 `grep` / `find` / `ls` 工具**，别再从它 import；用 `agent/lookup_tools.rs` 里自带的那份。`edit` 也已换成自写的 `agent/edit_tool.rs`。
-- 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `roles` / `config` / `session_owner` / `memory` / 托管能力表 + 每工作区 `session` / `events` / `messages` / `memory` / `handoff` / 工作区能力表。状态外置（压缩交接记录）也走表，不落散文件。
+- 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `roles` / `config` / `session_owner` / `memory` / 托管能力表 + 每工作区 `session` / `events` / `messages` / `memory` / `handoff` / 工作区能力表 / 评测四表（`bench_dataset` / `bench_case` / `bench_run` / `bench_result`）。状态外置（压缩交接记录）也走表，不落散文件。
 - 前端保持零构建：原生 JS + CSS，不引入框架、打包器、CDN、npm 依赖。
 - `.agents/skills` 与 `.agents/mcp.json` 是**数据驱动的能力**（提示词片段 + 工具），不是代码插件：不允许注册扩展点、动态加载库或执行技能文件里的代码。`mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍只在 SQLite，不得把两者混成一套存储。
 
@@ -36,6 +36,7 @@
      agent/capabilities.rs (装配)     storage/events.rs (EventBus / ApprovalBroker / QuestionBroker / ToolTimings)
      agent/interaction.rs (内置交互工具: todo_write / ask_user_question)
      agent/memory.rs (记忆三工具) ── memory_embedding.rs (语义向量)
+     bench/ (评测: dataset·runner·judge·snapshot·export，见第 3 节表)
         |          |                      ^
   skills.rs     mcp.rs                   |
  (.agents/skills)(.agents/mcp.json)      |
@@ -71,6 +72,7 @@
 | `agent/mcp.rs` | `.agents/mcp.json` 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配 | 会话状态、UI |
 | `agent/capabilities.rs` | 装配提示词片段 + 额外工具、静态发现报告、事件 payload | IO 细节 |
 | `agent/faux.rs` | 离线演示脚本 | 真实 provider 逻辑 |
+| `bench/mod.rs` + `dataset.rs` / `runner.rs` / `judge.rs` / `snapshot.rs` / `export.rs` | 基准评测：xlsx 数据集导入、按用例建会话执行与判分、能力版本快照与 pin（恢复点按内容指纹定位）、xlsx 报告导出。运行串行执行、单例 15 分钟超时、工具自动批准；每条运行快照模型/角色/能力版本入 `bench_run` | 往事件流里发自定义事件、并行跑多个运行（版本 pin 是工作区级状态） |
 | `context_stats/context_stats.rs` | 上下文统计：从 `messages` 汇总 provider 上报的 `Usage` + 无 usage 消息估算（UTF-8 字节/3，与压缩触发同一启发式），从 `events` 读 `compaction` 事件 → 统计面板 payload；只读，不缓存 | 写库、UI |
 | `workspace/workspace.rs` | 路径安全、树、预览、diff 计算、下载/新建/删除、分片上传（临时文件 + 原子改名） | 会话状态 |
 | `workspace/git.rs` | Git 面板后端（固定参数数组调 `git`，不走 shell） | 会话状态 |
@@ -125,6 +127,7 @@
 43. **前端插件只是资源，不是代码扩展点**：`server/plugins.rs` 只解析 manifest 并按**预校验过的资源清单**提供 JS/CSS（`..` 与绝对路径请求不到），Rust 进程不加载任何插件代码；`type` 目前只有 `tool-call-render`。
 44. **分支只能锚在已完成轮次**：`POST /api/sessions/{id}/fork` 的 `at_seq` 必须是 `agent_end` 事件（缺省取最近一次），复制 `messages` 时按最近一条 `compaction` 事件截断，源会话与事件流都不改。
 45. **沙箱只在 Linux，且不要用 `pre_exec`**：Landlock 通过自身隐藏子命令 `__rcode_sandbox_exec` 自重启后 `exec` 真实 shell（多线程进程里 `pre_exec` 有死锁风险）；`RCODE_SANDBOX` 未设=尝试+降级、`on`=fail-closed、`off`=关闭，降级必须打警告而不是静默。Windows / macOS 分支直接返回"不启用"，别在那边引入平台依赖。
+46. **评测运行必须串行、单例有硬超时、工具自动批准**：`bench::runner` 每个（模型 × 变体）组合是一条独立 `bench_run`，批次在后台任务里**按序执行**（两个原因：并行会抢 provider 限流扭曲耗时；变体 pin 会改工作区级能力状态必须互斥）。每个用例新建干净会话（标题带 `[bench]` 前缀、auth 开启时 `claim_session` 归属发起人），`cfg.auto_approve = true` 后跑 prompt，`tokio::time::timeout(CASE_TIMEOUT = 15 分钟)` 到点 `cancel()` 并记失败，绝不能让单个用例挂死整个批次。变体 pin 用快照恢复点回滚：恢复按**内容指纹**（FNV-1a 64 位）找“内容相同的最新版本”，不要改成按版本号回退——rollback API 是追加新版本行，版本号无法指回；应用失败只记 `tracing::error` 并继续跑（快照里如实记录实际状态），恢复失败逐条记警告不中断。判分取最后一条助手文本消息；`passed=NULL` 表示待人工，不算失败。
 
 ### 4.1 SQLite 表结构速查
 
@@ -142,6 +145,8 @@
 | | `messages` | `session_id, idx, json`，主键 `(session_id, idx)` |
 | | `memory` | 与全局 `memory` 同列（工作区作用域） |
 | | `handoff` | `id, session_id, reason, content, files`(JSON), `before_tokens, created_at, consumed_at` + `idx_handoff_created` |
+| | `bench_dataset` / `bench_case` | `bench_dataset`: `id, name, source_file, created_at`；`bench_case`: `id, dataset_id, seq, name, prompt, expected, judge`(contains/regex/exact/manual), `note` + `idx_bench_case_dataset(dataset_id, seq)` |
+| | `bench_run` / `bench_result` | `bench_run`: `id, name, dataset_id, dataset_name, status`(running/done/error), `config_json`(模型/角色快照), `capabilities_json`(技能/MCP 版本快照), `variant_json`(pin + 恢复点，`ensure_bench_run_columns` 补列), `created_at, finished_at, total, done, passed, failed, error`；`bench_result`: 主键 `(run_id, case_id)`，`seq, session_id, answer, judge, passed`(NULL=待人工), `detail, manual_note, duration_ms` + 用量七列 `input_tokens, output_tokens, cache_read_tokens, total_tokens, turns, tool_calls, usage_reported`（`ensure_bench_usage_columns` 补列） + `idx_bench_result_run(run_id, seq)` |
 | | `mcp` / `mcp_versions` / `mcp_version_config` / `skills` / `skill_versions` / `skill_version_body` | 工作区级能力库（带版本） |
 
 首次建库由 `GlobalDb::seed()` 播种一个 `faux` 模型和以启动目录为路径的工作区；`OPENAI_*` 环境变量只在首次播种时额外生成一个 `openai` 模型，**之后不再读环境变量覆盖 DB**。旧 `config.json` / `sessions/` 数据不迁移。所有连接用 `Arc<Mutex<Connection>>`，锁毒化时用 `unwrap_or_else(|e| e.into_inner())`；批量写用事务。
@@ -184,6 +189,7 @@
 - **改压缩兜底**：`agent/session.rs` 里四层（`mask_observations` → `summarize_region` → `hard_truncate` → handoff）各自是独立纯函数，尽量保持本地层不依赖模型调用；改阈值先动 `MIN_SUMMARY_GAIN` / `MAX_CONSECUTIVE_COMPACTION_FAILURES` / `HARD_KEEP_RECENT_MESSAGES` 这几个常量。新增一层时记得同步 `CompactionStrategy`（`as_str()` 与 `compaction_strategy_label()`）、`compaction` 事件的 `strategy` 字段、README 的压缩章节，以及 `storage/store.rs` 的 `handoff` 表（若需要新的落库字段）。**不要**把交接记录改成写文件。
 - **改记忆**：`agent/memory.rs` 负责三工具与作用域路由，`agent/memory_embedding.rs` 只负责向量；检索失败必须退化为 `store.rs` 里的关键词打分，不要把向量服务变成硬依赖。新增记忆事件按第 6 节清单同步 `EVENT_KINDS` 与 `applyEvent`。
 - **改技能 / MCP**：`agent/skills.rs` 只做发现与解析（`split_frontmatter` 是极简实现，只取标量字符串和 `>` / `|` 折叠值，别为两个键引入 YAML 依赖）；`agent/mcp.rs` 做配置解析、两种 transport 的 JSON-RPC 和工具适配；`agent/capabilities.rs` 做装配与静态报告。新增 transport 要保持 `Client::request(method, params, expect, timeout)` 单一入口，并同步 `configs_view` 的脱敏视图与 README 支持矩阵。新增能力工具必须明确 `wrap_tool` 的 `force_approval`，且系统提示词片段要追加到 `cfg.system_prompt` 之后——用户自定义提示词不能丢掉能力目录。新增事件按第 6 节清单同步前端。
+- **改评测模块**：`src/bench/` 五个文件各司其职——`dataset.rs` 只管 xlsx 解析（`calamine`；判分方式归一化在 `normalize_judge`，新判分方式要同时改 `judge.rs`）、`runner.rs` 管调度与执行（批次必须串行、单例 `CASE_TIMEOUT` 15 分钟、`auto_approve=true`，见不变量 46）、`judge.rs` 管四种判分（异常转人工，返回 `passed=None`）、`snapshot.rs` 管能力快照与版本 pin（恢复点按内容指纹定位）、`export.rs` 管 xlsx 报告（`rust_xlsxwriter`）。数据表与 CRUD 在 `store.rs`（`bench_*` 方法与四张建表语句；老库列变更靠 `ensure_bench_run_columns` / `ensure_bench_usage_columns`）。接口在 `api.rs` 的 `bench_*` handler。新增 `bench_run` / `bench_result` 字段时必须同步加进对应的 `ensure_bench_*_columns` 老库补列逻辑，否则旧工作区库打开即报错。评测会话走完整 `Session` 生命周期，改动会话/压缩/审批逻辑时要确认评测路径不受影响。
 
 ## 8. 编码风格
 
@@ -234,6 +240,9 @@
 | 从 `rpi-tools` import `grep` / `find` / `ls` 编译不过 | 1.1.0 已移除这些独立工具，用 `agent/lookup_tools.rs`（见第 2 节） |
 | Windows 命令工具输出中文乱码 | PowerShell 5.1 / cmd.exe 写重定向管道用的是系统 OEM 代码页；`tools.rs::console_encoding()` 用 `GetConsoleOutputCP()` + `codepage` + `encoding_rs` 解码，别改回按 UTF-8 读 |
 | Linux 上 shell 命令莫名报权限错误 | Landlock 沙箱生效中（工作区外默认拒绝、系统目录只读）；`RCODE_SANDBOX=off` 可临时关闭，`on` 是 fail-closed（见不变量 45） |
+| 老工作区库打不开 / 查评测表报 `no such column` | 新增 `bench_run` / `bench_result` 字段没同步加进 `ensure_bench_run_columns` / `ensure_bench_usage_columns`（见不变量 46 与第 7 节评测条目） |
+| 评测运行里的变体跑成了“当前版本” / 跑完能力版本没恢复 | 变体 pin 应用失败只记日志继续跑（快照里如实记录）；恢复失败看 `tracing` 的 `bench variant restore` 警告。恢复按内容指纹找版本，别改成按版本号回退 |
+| 评测运行中途卡住不动 | 某个用例把整个批次挂死了？单例有 `CASE_TIMEOUT`（15 分钟）硬超时，到点会 `cancel()`；若真卡住先查该用例会话的运行状态与 provider 是否限流重试中 |
 | `cargo add 多 crate --features pkg/feat` 报错 | 本机 cargo 1.99 上的已知行为，直接编辑 `Cargo.toml` 更省事 |
 
 ## 10. 改动检查清单
@@ -255,6 +264,7 @@
 - [ ] 设置保存走 `replace_settings` 单事务，`active_*_id` 与 `user_default_*_id` 已校验回写，工作区连接与内存 Session 已补齐；新字段未泄漏 `api_key`。
 - [ ] 每个 Session 仍用自己的 `workspace_path` 构建 Agent，未被全局 active workspace 覆盖。
 - [ ] 平台命令工具策略未被破坏，POSIX 无 bash 的容器仍可降级。
+- [ ] 评测模块未被破坏：运行仍串行、单例硬超时与 `auto_approve` 保留、变体 pin 恢复点按内容指纹回滚、`bench_run`/`bench_result` 新字段已同步老库补列（不变量 46）。
 - [ ] `README.md` 的 API/事件/配置表与本文件的不变量描述同步更新。
 - [ ] 没有引入原生插件体系（动态加载 / 扩展点 / 服务端执行插件代码）、`rpi-harness`、`rpi-runtime`、前端构建工具或无关依赖；前端插件仅走 `plugins.rs` 发现 + `plugins.js` 注册的 JS/CSS 包。
 - [ ] **没有运行端到端/回归测试**；如重启过服务，告知用户需要新建会话再测。

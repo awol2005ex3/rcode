@@ -33,11 +33,12 @@
 | Git 面板 | 「变更」标签内直接做日常 git 操作：暂存 / 提交（含 AI 起草提交信息）/ push / pull（`--ff-only`）/ fetch / 切分支 / stash，丢弃文件改动需二次确认；**多 remote 仓库 push 时弹层多选要推送的 remote**（逐个推送、单个失败不影响其他，无上游则逐 remote `--set-upstream`）；不提供 force push、不改写已推送历史、不写 git config |
 | 记忆系统 | 内置 `memory_save` / `memory_search` / `memory_delete` 三个工具，模型主动沉淀可复用经验与坑；分 **global**（`~/.rcode/config.sqlite`）与 **workspace**（工作区库）两个作用域，带过期时间与命中计数；检索优先走向量语义（可配 OpenAI 兼容 `/embeddings` 后端，按模型 id + 维度隔离），不可用时自动退化为关键词打分；每轮提问前自动召回相关记忆注入上下文，运行结束后后台再跑一次静默总结尝试落库；`memory_saved` / `memory_recalled` / `memory_deleted` 事件在时间线可见 |
 | 会话分支（fork） | 在某一轮回答下方点「从此分支」从该轮结尾派生新会话：复制截至该 `agent_end` 的 `messages`（并按最近一次 `compaction` 事件截断），事件流重新开始，源会话不受影响；锚点必须是已完成轮次，运行中的半截转录不会被复制 |
+| 基准评测 | 右侧「评测」标签：上传 `.xlsx` 数据集（首个工作表，表头需含「提示词」，可选「名称 / 期望 / 判分 / 备注」，中英文表头均可，未知列忽略；可下载空白模板）。运行时为**每个用例新建独立会话**（干净上下文），自动批准工具调用，跑完后按判分方式自动打分：`contains`（包含）/ `regex`（正则）/ `exact`（精确）/ `manual`（人工，界面上一键判过/不过并留备注）。单用例硬超时 15 分钟。可一次勾选多个模型（每个模型一条独立运行），也可选一项带版本历史的技能 / MCP，勾选多个版本 → 每个版本各跑一次（version pin 基于能力版本库，跑前应用、跑完按内容指纹恢复）。运行快照模型 / 角色 / 能力配置，结果页展示逐用例答案、tokens、耗时、轮次与工具调用数；勾选多条运行可页内对比（通过率 / tokens / 耗时 / 能力版本差异表），单次运行与多运行对比都可导出带样式的 `.xlsx` 报告；数据集本身也可导出 xlsx，编辑后可重新上传 |
 | 前端插件 | `<用户目录>/.rcode/plugins/<name>/plugin.yaml`（或 `--plugins-dir`）声明 `name` / `type: tool-call-render` / `tools` / `src`，浏览器按需拉取 JS/CSS 重新渲染对应工具调用的输出；**纯数据驱动，不向 Rust 进程加载任何代码** |
 | Linux shell 沙箱 | Linux 上用 Landlock 把命令工具的子进程（及其所有后代）限制在会话工作区内：工作区全权限、系统目录只读可执行、其余默认拒绝；通过自身 `__rcode_sandbox_exec` 隐藏子命令自重启后 `exec` 真实 shell（避免在多线程进程里 `pre_exec` 死锁）；`RCODE_SANDBOX` 控制开关。**Windows / macOS 没有这层隔离** |
 | 桌面模式（可选） | `cargo build --features desktop` 用 Tauri v2 起一个原生窗口，内嵌同一个 axum 服务（随机 localhost 端口）；默认的 web-only 构建完全跳过 |
 
-界面是 IDE 风格单页应用，提供**深色 / 浅色两套主题**（顶栏 ☀/☾ 按钮切换，选择存浏览器 localStorage，首屏由 index.html 内联脚本提前应用避免闪烁）：左侧会话列表、中间消息流、右侧面板含「文件 / 时间线 / 变更 / 任务 / Git / 统计 / 能力 / 记忆」八个标签页，另有设置面板（按「模型 / 工作区 / 角色 / MCP / 技能 / 授权 / 登录 / 其他」八个标签页分组，后五项仅管理员可见）。
+界面是 IDE 风格单页应用，提供**深色 / 浅色两套主题**（顶栏 ☀/☾ 按钮切换，选择存浏览器 localStorage，首屏由 index.html 内联脚本提前应用避免闪烁）：左侧会话列表、中间消息流、右侧面板含「文件 / 时间线 / 变更 / 任务 / Git / 统计 / 能力 / 记忆 / 评测」九个标签页，另有设置面板（按「模型 / 工作区 / 角色 / MCP / 技能 / 授权 / 登录 / 其他」八个标签页分组，后五项仅管理员可见）。
 
 ## 技术栈
 
@@ -84,6 +85,8 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
 | 同上 | `memory` | 工作区作用域记忆，列与全局 `memory` 表相同 |
 | 同上 | `handoff` | 压缩兜底写下的交接记录：`id, session_id, reason, content`（Markdown 交接文档）, `files`（JSON 数组）, `before_tokens, created_at, consumed_at`；新建表，老库打开时自动补 |
+| 同上 | `bench_dataset` / `bench_case` | 评测数据集与用例：`bench_dataset`（`id, name, source_file, created_at`）；`bench_case`（`dataset_id, seq, name, prompt, expected, judge` ∈ contains/regex/exact/manual, `note`） |
+| 同上 | `bench_run` / `bench_result` | 评测运行与逐用例结果：`bench_run`（`status` ∈ running/done/error, `config_json`（模型/角色快照）, `capabilities_json`（技能/MCP 版本快照）, `variant_json`（版本 pin 与恢复点，老库自动补列）, `total/done/passed/failed`, `error`）；`bench_result`（主键 `(run_id, case_id)`，`session_id, answer, judge, passed`（NULL=待人工）, `detail, manual_note, duration_ms` + provider 用量 `input/output/cache_read/total_tokens, turns, tool_calls, usage_reported`，老库自动补列） |
 | 同上 | `mcp` / `mcp_versions` / `mcp_version_config` / `skills` / `skill_versions` / `skill_version_body` | 工作区级能力库（带版本），见「工作区 MCP / 技能」一节 |
 
 设置面板可新增 / 编辑 / 删除模型、工作区和角色，用「设为当前」切换生效项，改动一次性提交（`PUT /api/settings`）。**模型**与**角色**都可以在顶栏下拉快速切换（仅管理员）：模型下拉列出全部模型配置（显示 `provider · 模型 ID`，悬停可看名称），角色下拉切换当前角色（即系统提示词的预设人格：编码助手 / 架构设计 / 代码审查 / 测试工程师 / 调试排障 / 技术文档）；内置角色可在「恢复内置角色」按钮一键还原（自定义角色保留）。**普通用户**的模型/角色由管理员在「设置 → 登录 → 普通用户默认配置」里指定，顶栏下拉对他们只读（不会报「仅管理员可执行此操作」），下一次提问起生效。**API Key 不回显到浏览器**，只显示掩码；提交时留空表示保持原值，输入 `-` 表示清除。切换模型、工作区、角色或改动配置后会让所有会话的 Agent 缓存失效，下一次提问起生效。
@@ -186,7 +189,19 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - **工具排行**：各工具结果的 token 占用（估算）降序，前端取前 8；
 - **压缩历史**：`events` 表里所有 `compaction` 事件（时间 / seq / 前后 tokens / 被合并条数）。
 
-计算在 `src/context_stats.rs`，只读 `messages` + `events` 两张既有表，无新表、无缓存；provider 未上报 usage 时（如某些兼容网关）面板退化为纯估算。
+计算在 `src/context_stats/context_stats.rs`，只读 `messages` + `events` 两张既有表，无新表、无缓存；provider 未上报 usage 时（如某些兼容网关）面板退化为纯估算。
+
+### 基准评测
+
+右侧「评测」标签（`src/bench/` 模块 + 前端 `panels.js`）用于对比模型与能力版本的成效。数据落在**工作区库**的四张表（`bench_dataset` / `bench_case` / `bench_run` / `bench_result`），评测会话与普通会话一样出现在会话列表里（标题带 `[bench]` 前缀）。
+
+- **数据集**：上传 `.xlsx`（≤16 MiB，取首个工作表），表头需含「提示词」列（也认 prompt / 输入 / 问题），可选「名称 / 期望 / 判分 / 备注」，中英文表头均可、未知列忽略；可下载空白模板（`GET /api/bench/datasets/template`），也可把已有数据集导出 xlsx、编辑后重新上传。
+- **判分**：每条用例的 `判分` 列接受 contains（包含）/ regex（正则）/ exact（精确）/ manual（人工，不写则按「有无期望内容」自动归为 contains 或 manual）；正则无效或 contains 无期望内容时自动转为人工判分，人工结果在详情页一键记录（通过 / 未通过 + 备注）。
+- **运行**：`POST /api/bench/runs` 传模型列表 × 版本变体列表，每个组合生成一条独立运行并后台串行执行（避免并行抢 provider 限流、且版本 pin 会改工作区状态必须互斥）。每个用例新建干净会话、自动批准工具调用、单例硬超时 15 分钟；跑完提取最后一条助手文本做判分，并把 provider 上报的 tokens / 轮次 / 工具调用数与耗时一并落库。运行执行中每 3 秒轮询刷新。
+- **能力版本对比**：运行前可对任意一项带版本历史的技能 / MCP 选多个版本（`version = 0` 表示该次运行禁用它），runner 会临时切换能力版本库的 active 版本（快照恢复点按**内容指纹**定位，不依赖版本号——回滚式切换会新增版本行），跑完自动恢复原状；每条运行快照实际加载的模型 / 角色 / 技能 / MCP 版本存进 `capabilities_json`，报告里如实展示。
+- **对比与导出**：勾选多条运行可页内预览对比（通过率 / 总·均 tokens / 平均耗时 / 工具调用 / 能力版本差异表，`bench_diff` 只列真正不同的项）；≥2 条时可导出多运行对比 xlsx，单条运行可导出单运行报告（概览页 + 逐用例详情页，带样式）。
+
+评测是「读写真实工作区」的：用例提示词会让 Agent 真正调用工具改文件，请只在专用工作区里跑；版本 pin 期间该工作区的其它会话也会加载被切换的能力版本，串行执行 + 自动恢复就是为此设计的。
 
 ## 登录与权限
 
@@ -295,11 +310,11 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 ```
 <用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / roles / config / session_owner / memory / mcp(+版本) / skills(+版本) / user_capability
-<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / memory / handoff / mcp(+版本) / skills(+版本)
+<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / memory / handoff / mcp(+版本) / skills(+版本) / bench_dataset / bench_case / bench_run / bench_result
 <工作区 B>/.rcode/workspace.sqlite
 ```
 
-两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。工作区库的建表语句是 `CREATE TABLE IF NOT EXISTS` 整批执行，老库缺表（如新增的 `handoff`）在打开时自动补齐；`memory` 表的向量列由 `ensure_memory_embedding_columns` 单独 `ALTER TABLE` 补齐。
+两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。工作区库的建表语句是 `CREATE TABLE IF NOT EXISTS` 整批执行，老库缺表（如新增的 `handoff`、评测四表）在打开时自动补齐；评测老库的两处列变更由 `ensure_bench_run_columns`（`bench_run.variant_json`）与 `ensure_bench_usage_columns`（`bench_result` 的用量七列）单独 `ALTER TABLE` 补齐；`memory` 表的向量列由 `ensure_memory_embedding_columns` 单独 `ALTER TABLE` 补齐。
 
 `events` 表是界面回放的唯一数据源，仍是 append-only、seq 单调递增（复合主键 `(session_id, seq)`，seq 由 `EventBus` 分配）；`messages` 表只用于给 `AgentBuilder::messages` 恢复对话上下文。消息在 `MessageEnd` / `ToolExecutionEnd` / `TurnEnd` / `AgentEnd` 落地时增量写库（复用 `save_messages` 的事务全量替换），运行中被强杀最多丢最后一个工具回合，不再等收尾才整批写；删会话/取消/压缩路径仍各自写库。删除会话会用一个事务删掉三张表里的对应行，不可恢复；想整体清空某工作区的历史，停掉服务后删除该工作区的 `workspace.sqlite`。
 
@@ -369,6 +384,16 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/workspace/mkdir` | `{"path"}`；建目录（含缺失父目录），已存在则报错 |
 | POST | `/api/workspace/delete` | `{"path"}`；删文件或**递归**删目录，前端已二次确认；路径不存在时静默成功（幂等），禁止删工作区根 |
 | POST | `/api/git/*` | Git 面板后端：`status` / `diff` / `log` / `branches` / `amend-check` 为只读；`stage` / `commit` / `push` / `fetch` / `pull` / `stash` / `stash-pop` / `checkout` / `create-branch` / `discard` / `generate-message` / `head-message` 为变更操作。push 可选 `{"remotes":["origin","gh"]}` 多选：逐个推送并返回 `{ok, results:[{remote, ok, message}]}`，缺省时沿用上游 / 默认 remote |
+| GET / POST | `/api/bench/datasets` | 评测数据集列表 / 上传（`{"filename","data_b64"}`，base64 编码的 xlsx，≤16 MiB） |
+| GET / DELETE | `/api/bench/datasets/{id}` | 数据集详情（含全部用例） / 删除（连带用例） |
+| GET | `/api/bench/datasets/{id}/export` | 导出数据集为 xlsx（可编辑后重新上传） |
+| GET | `/api/bench/datasets/template` | 下载带表头与判分说明的空白评测集模板 xlsx |
+| GET / POST | `/api/bench/runs` | 运行列表 / 启动评测（`{"dataset_id","models":[{"registry_id"}],"variants":[{"label","pins":[{"kind","id","version"}]}],"name"}`，均可省略用默认；每个模型×变体组合生成一条运行，后台串行执行） |
+| GET / DELETE | `/api/bench/runs/{id}` | 运行详情（含逐用例结果与用量） / 删除（连带结果） |
+| GET | `/api/bench/runs/{id}/export` | 导出单次运行报告 xlsx（概览 + 逐用例详情） |
+| PATCH | `/api/bench/results/{id}` | 人工判分 `{"passed":bool,"note":"..."}`（该结果转为 manual） |
+| POST | `/api/bench/compare` | `{"run_ids":[...]}`：`"preview":true` 返回页内对比 JSON（通过率 / tokens / 耗时 / 能力版本差异），否则导出多运行对比 xlsx（≥2 条） |
+| GET | `/api/bench/models` / `/api/bench/capabilities` | 运行对话框数据源：可用的启用模型（不含 API Key） / 带版本历史的技能与 MCP 清单（密钥脱敏） |
 
 错误返回 `400 {"error":"..."}`；开启登录后未登录访问受保护 API 返回 `401`（前端弹登录遮罩），已登录但越权（普通用户访问 admin 接口 / 跨用户访问会话）返回 `403`。SSE 回放结束后会推一个**不写入 `events` 表**的控制事件 `replay_end`，其 `payload.running` 告诉前端当前是否仍在运行；心跳 15 秒一次。
 
@@ -426,6 +451,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 - 旧的 `config.json` / `sessions/` 数据不自动迁移，首次建库从空开始。
 - MCP 只接 stdio 与 Streamable HTTP 的 `tools/list` / `tools/call`；不支持旧版 HTTP+SSE，也未实现 resources / prompts / sampling。
 - `.agents` 能力按会话缓存：每个会话各自与 MCP server 握手，多个会话会各自启动 stdio 子进程；改动配置后需在「能力」面板重新加载。
+- 评测运行按「请求时刻」钉住模型与角色：运行中改设置不影响已创建的运行，但变体能力 pin 是**工作区级**的，pin 期间该工作区其它会话也会加载被切换的技能/MCP 版本（runner 串行执行 + 跑完自动恢复就是为此设计，请勿在同一工作区并发跑评测）。人工判分只记录通过/未通过与备注，不会重跑用例；计数口径是 `done = 全部已跑用例`、`failed = 判未通过`，待人工（`passed=NULL`）算进 `done` 但不算失败。
 
 ## 目录
 
@@ -454,6 +480,13 @@ src/
     skills.rs       .agents/skills 发现、frontmatter 解析、load_skill 工具
     mcp.rs          .agents/mcp.json 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配
     faux.rs         离线演示脚本
+  bench/
+    mod.rs        评测模块入口
+    dataset.rs    xlsx 数据集解析与导入（中英文表头、判分方式归一化）
+    runner.rs     评测执行：按用例建会话、自动批准、单例超时、收集用量与判分；模型×变体批次调度（串行、版本 pin 应用/恢复）
+    judge.rs      四种判分：contains / regex / exact / manual（异常自动转人工）
+    snapshot.rs   能力（技能/MCP）快照与版本 pin：内容指纹定位恢复点，跑完恢复原状
+    export.rs     xlsx 报告：数据集模板 / 数据集导出 / 单运行报告 / 多运行对比
   context_stats/
     context_stats.rs  上下文统计：messages 的 provider 用量 + 估算、events 的 compaction 历史 → 统计面板 payload
   workspace/
@@ -467,7 +500,7 @@ web/
   index.html
   core/     core.js（状态 / 工具 / 轨迹 trace 助手）、login.js、app.js（入口 + 文件拖拽引用）、style.css
   render/   markdown.js（渲染 + mermaid + 表格导出 Excel）、transcript.js（消息流与事件）
-  feature/  panels.js（时间线轨迹 / 变更 / 文件管理 / 统计 / 能力）、sessions.js、settings.js、layout.js、plugins.js
+  feature/  panels.js（时间线轨迹 / 变更 / 文件管理 / 统计 / 能力 / 记忆 / 评测）、sessions.js、settings.js、layout.js、plugins.js
   vendor/   mermaid.min.js（内嵌 UMD 库，不参与 asset_version 的 hash）
 ```
 
