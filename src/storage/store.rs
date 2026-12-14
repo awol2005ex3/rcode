@@ -156,6 +156,26 @@ fn ensure_memory_embedding_columns(conn: &Connection) -> Result<()> {
 /// `active_version` column. `CREATE TABLE IF NOT EXISTS` cannot add it, so
 /// patch the two tables in place; version tables themselves are covered by the
 /// schema batch above.
+/// `bench_run` gained `variant_json` after the first release; add it to older
+/// databases the same way as the usage columns.
+fn ensure_bench_run_columns(conn: &Connection) -> Result<()> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('bench_run') WHERE name='variant_json'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if exists == 0 {
+        conn.execute(
+            "ALTER TABLE bench_run ADD COLUMN variant_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )
+        .with_context(|| "add bench_run.variant_json")?;
+    }
+    Ok(())
+}
+
 /// `CREATE TABLE IF NOT EXISTS` cannot add the usage columns to a
 /// `bench_result` table created by an earlier build, so add them explicitly.
 fn ensure_bench_usage_columns(conn: &Connection) -> Result<()> {
@@ -1855,6 +1875,17 @@ impl GlobalDb {
 
     /// Roll an MCP server's active config back to a historical version by
     /// creating a NEW version row pointing at the old content (history kept).
+    /// Flip the enabled flag of one managed MCP server (benchmark variants
+    /// switch capabilities off without touching their version history).
+    pub fn set_mcp_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "UPDATE mcp SET enabled=?1, updated_at=?2 WHERE id=?3",
+            params![i64::from(enabled), crate::protocol::now_ms(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn mcp_rollback(&self, id: &str, version: i64, actor: &str) -> Result<()> {
         let config = self
             .mcp_version_config(id, version)?
@@ -1985,6 +2016,16 @@ impl GlobalDb {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Flip the enabled flag of one managed skill (see `set_mcp_enabled`).
+    pub fn set_skill_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "UPDATE skills SET enabled=?1, updated_at=?2 WHERE id=?3",
+            params![i64::from(enabled), crate::protocol::now_ms(), id],
+        )?;
+        Ok(())
     }
 
     pub fn skill_rollback(&self, id: &str, version: i64, actor: &str) -> Result<()> {
@@ -2293,6 +2334,9 @@ CREATE TABLE IF NOT EXISTS bench_run (
   status            TEXT NOT NULL DEFAULT 'running',
   config_json       TEXT NOT NULL DEFAULT '{}',
   capabilities_json TEXT NOT NULL DEFAULT '{}',
+  -- Version pins applied for this run (skill/MCP id + version) and the restore
+  -- points needed to undo them. Empty object = "whatever was active".
+  variant_json      TEXT NOT NULL DEFAULT '{}',
   created_at        INTEGER NOT NULL,
   finished_at       INTEGER,
   total             INTEGER NOT NULL DEFAULT 0,
@@ -2385,7 +2429,13 @@ pub struct BenchRunNew {
     pub dataset_name: String,
     pub config_json: String,
     pub capabilities_json: String,
+    #[serde(default = "default_variant_json")]
+    pub variant_json: String,
     pub total: i64,
+}
+
+fn default_variant_json() -> String {
+    "{}".into()
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2397,6 +2447,8 @@ pub struct BenchRun {
     pub status: String,
     pub config_json: String,
     pub capabilities_json: String,
+    #[serde(default = "default_variant_json")]
+    pub variant_json: String,
     pub created_at: i64,
     pub finished_at: Option<i64>,
     pub total: i64,
@@ -2462,13 +2514,14 @@ fn bench_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BenchRun> {
         status: r.get(4)?,
         config_json: r.get(5)?,
         capabilities_json: r.get(6)?,
-        created_at: r.get(7)?,
-        finished_at: r.get(8)?,
-        total: r.get(9)?,
-        done: r.get(10)?,
-        passed: r.get(11)?,
-        failed: r.get(12)?,
-        error: r.get(13)?,
+        variant_json: r.get(7)?,
+        created_at: r.get(8)?,
+        finished_at: r.get(9)?,
+        total: r.get(10)?,
+        done: r.get(11)?,
+        passed: r.get(12)?,
+        failed: r.get(13)?,
+        error: r.get(14)?,
     })
 }
 
@@ -2488,6 +2541,7 @@ impl WorkspaceDb {
         ensure_workspace_capability_columns(&conn)?;
         ensure_memory_embedding_columns(&conn)?;
         ensure_bench_usage_columns(&conn)?;
+        ensure_bench_run_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -3280,8 +3334,8 @@ impl WorkspaceDb {
         let id = new_id("br");
         conn.execute(
             "INSERT INTO bench_run (id,name,dataset_id,dataset_name,status,config_json,
-                                    capabilities_json,created_at,total)
-             VALUES (?1,?2,?3,?4,'running',?5,?6,?7,?8)",
+                                    capabilities_json,variant_json,created_at,total)
+             VALUES (?1,?2,?3,?4,'running',?5,?6,?7,?8,?9)",
             params![
                 id,
                 run.name,
@@ -3289,6 +3343,7 @@ impl WorkspaceDb {
                 run.dataset_name,
                 run.config_json,
                 run.capabilities_json,
+                run.variant_json,
                 crate::protocol::now_ms(),
                 run.total
             ],
@@ -3300,7 +3355,7 @@ impl WorkspaceDb {
         let conn = lock(&self.conn);
         let mut stmt = conn.prepare(
             "SELECT id,name,dataset_id,dataset_name,status,config_json,capabilities_json,
-                    created_at,finished_at,total,done,passed,failed,error
+                    variant_json,created_at,finished_at,total,done,passed,failed,error
              FROM bench_run ORDER BY created_at DESC",
         )?;
         Ok(stmt.query_map([], bench_run_row)?.filter_map(Result::ok).collect())
@@ -3310,10 +3365,22 @@ impl WorkspaceDb {
         let conn = lock(&self.conn);
         let mut stmt = conn.prepare(
             "SELECT id,name,dataset_id,dataset_name,status,config_json,capabilities_json,
-                    created_at,finished_at,total,done,passed,failed,error
+                    variant_json,created_at,finished_at,total,done,passed,failed,error
              FROM bench_run WHERE id=?1",
         )?;
         Ok(stmt.query_map(params![id], bench_run_row)?.filter_map(Result::ok).next())
+    }
+
+    /// Overwrite the capability snapshot of a run. Called once the run's
+    /// version pins are applied, so the stored snapshot reflects what the
+    /// sessions actually loaded (and what restoring has to undo).
+    pub fn bench_run_set_capabilities(&self, id: &str, capabilities_json: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "UPDATE bench_run SET capabilities_json=?1 WHERE id=?2",
+            params![capabilities_json, id],
+        )?;
+        Ok(())
     }
 
     pub fn bench_run_update_status(&self, id: &str, status: &str, error: &str) -> Result<()> {

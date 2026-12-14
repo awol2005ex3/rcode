@@ -1265,3 +1265,10 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .bench-cmp th { background: rgba(77, 143, 224, 0.12); }
 .bench-cmp tr:nth-child(even) td { background: rgba(127, 127, 127, 0.04); }
 .b-rate { font-size: 14px; color: var(--accent, #4d8fe0); }
+.bench-tag.var { background: rgba(227, 179, 65, 0.18); color: #b38600; }
+.bench-select { font-size: 12px; padding: 4px; border-radius: 6px; max-width: 100%; }
+.bench-cap-box { border: 1px solid var(--panel-3, #e3e3e3); border-radius: 8px; padding: 6px 8px; margin: 6px 0; }
+.bench-cap-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.bench-ver-opt { display: flex; gap: 8px; align-items: center; padding: 2px 6px; }
+.bench-diff { border: 1px solid var(--panel-3, #e3e3e3); border-radius: 8px; padding: 6px 10px; margin: 6px 0; font-size: 12px; }
+.bench-diff-table { margin-top: 6px; }

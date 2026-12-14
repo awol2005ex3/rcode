@@ -2647,6 +2647,7 @@ function renderBench() {
       <input type="checkbox" class="bench-cmp" data-id="${esc(r.id)}" ${checked} title="选中用于对比">
       <span class="bench-name">${esc(r.name)}</span>
       <span class="bench-tag">${esc(model)}</span>
+      ${cfg.variant_label && cfg.variant_label !== '当前版本' ? `<span class="bench-tag var">${esc(cfg.variant_label)}</span>` : ''}
       <span class="bench-meta">${benchStatusText(r.status)} · ${r.passed}/${r.done}/${r.total}${rate}</span>
       <button class="bench-btn" data-act="detail" data-id="${esc(r.id)}">详情</button>
       <a class="bench-btn" href="/api/bench/runs/${encodeURIComponent(r.id)}/export">导出</a>
@@ -2745,57 +2746,159 @@ async function benchAction(btn) {
   }
 }
 
-// Run dialog: choose one or more models. Each model becomes its own run so
-// the comparison report can line the models up directly.
+// Run dialog: choose models and (optionally) which skill / MCP versions to
+// evaluate. Runs are created for every (model × version combination), so the
+// comparison lines up "model A + skill v2" against "model A + skill v3".
 async function benchRunDialog(datasetId) {
   const dataset = S.bench.datasets.find((d) => d.id === datasetId);
   let data;
+  let caps;
   try {
-    data = await api('/api/bench/models');
+    [data, caps] = await Promise.all([api('/api/bench/models'), api('/api/bench/capabilities')]);
   } catch (err) {
-    alert(`加载模型列表失败：${err.message}`);
+    alert(`加载模型/能力列表失败：${err.message}`);
     return;
   }
   const models = data.models || [];
   const active = models.find((m) => m.active);
+  const capsList = [...(caps.skills || []), ...(caps.mcp_servers || [])].filter((c) => (c.versions || []).length > 0);
   const box = $('#bench-detail');
   if (!box) return;
   box.innerHTML = `
     <div class="bench-sub">运行「${esc(dataset ? dataset.name : datasetId)}」</div>
     <div class="bench-run-dialog">
-      <div class="bench-meta">选择要评测的模型（可多选，每个模型生成一条独立运行）：</div>
+      <div class="bench-meta">选择要评测的模型（可多选）：</div>
       ${models.map((m) => `
         <label class="bench-model-opt">
           <input type="checkbox" class="bench-model" value="${esc(m.id)}" ${m === active ? 'checked' : ''}>
           <span>${esc(m.name)}</span>
           <span class="bench-meta">${esc(m.provider)} · ${esc(m.model_id)}${m.active ? ' · 当前' : ''}</span>
         </label>`).join('') || '<div class="pane-empty small">没有已启用的模型</div>'}
+
+      <div class="bench-meta">对比版本（可选）：选择一项能力，勾选多个版本即会为每个版本各跑一次；不选则使用当前版本。</div>
+      ${capsList.length ? `
+        <select id="bench-cap-pick" class="bench-select">
+          <option value="">＋ 添加要对比版本的能力…</option>
+          ${capsList.map((c) => `<option value="${esc(c.kind + '|' + c.id)}">${c.kind === 'skill' ? '技能' : 'MCP'} · ${esc(c.name)}（当前 v${c.active_version}，${esc(c.origin)}）</option>`).join('')}
+        </select>
+        <div id="bench-variants"></div>` : '<div class="pane-empty small">没有带版本历史的能力；在设置里编辑技能/MCP 后才会产生版本。</div>'}
+
       <label class="bench-meta">运行名称前缀（可选）
-        <input id="bench-run-name" type="text" placeholder="留空自动命名：数据集 · 模型 · 时间"></label>
+        <input id="bench-run-name" type="text" placeholder="留空自动命名：数据集 · 模型 · 版本 · 时间"></label>
       <div class="bench-manual">
         <button class="bench-btn primary" data-act="run-go">开始运行</button>
         <button class="bench-btn" data-act="run-cancel">取消</button>
       </div>
     </div>`;
+
+  // Selected capabilities and, for each, the versions chosen for comparison.
+  const picked = new Map(); // key -> {cap, versions:Set<number>, baseline:boolean}
+  const renderVariants = () => {
+    const host = $('#bench-variants');
+    if (!host) return;
+    if (!picked.size) { host.innerHTML = ''; return; }
+    host.innerHTML = [...picked.entries()].map(([key, p]) => {
+      const cur = p.cap.active_version;
+      const opts = p.cap.versions.map((v) => {
+        const lab = `v${v.version}${v.version === cur ? '（当前）' : ''}`;
+        return `<label class="bench-ver-opt">
+          <input type="checkbox" class="bench-ver" data-key="${esc(key)}" value="${v.version}" ${p.versions.has(v.version) ? 'checked' : ''}>
+          <span>${lab}</span>
+          <span class="bench-meta">${esc(v.note || '')}${v.created_by ? ' · ' + esc(v.created_by) : ''}</span>
+        </label>`;
+      }).join('');
+      return `
+        <div class="bench-cap-box">
+          <div class="bench-cap-head">
+            <b>${p.cap.kind === 'skill' ? '技能' : 'MCP'} · ${esc(p.cap.name)}</b>
+            <button class="bench-btn danger" data-remove="${esc(key)}">移除</button>
+          </div>
+          <label class="bench-model-opt">
+            <input type="checkbox" class="bench-baseline" data-key="${esc(key)}" ${p.baseline ? 'checked' : ''}>
+            <span>同时跑“当前版本 v${cur}”作为基准</span>
+          </label>
+          <div class="bench-meta">勾选要对比的版本：</div>
+          ${opts}
+        </div>`;
+    }).join('');
+    host.querySelectorAll('.bench-ver').forEach((el) => {
+      el.onchange = () => {
+        const p = picked.get(el.dataset.key);
+        if (el.checked) p.versions.add(Number(el.value)); else p.versions.delete(Number(el.value));
+      };
+    });
+    host.querySelectorAll('.bench-baseline').forEach((el) => {
+      el.onchange = () => { picked.get(el.dataset.key).baseline = el.checked; };
+    });
+    host.querySelectorAll('[data-remove]').forEach((el) => {
+      el.onclick = () => { picked.delete(el.dataset.remove); renderVariants(); };
+    });
+  };
+  const pickSel = $('#bench-cap-pick');
+  if (pickSel) {
+    pickSel.onchange = () => {
+      const key = pickSel.value;
+      if (!key) return;
+      const [kind, id] = key.split('|');
+      const cap = capsList.find((c) => c.kind === kind && c.id === id);
+      if (cap) {
+        // One capability at a time: mixing two pins would multiply the run
+        // count and make a pass-rate change impossible to attribute.
+        picked.clear();
+        picked.set(key, { cap, versions: new Set(), baseline: true });
+      }
+      pickSel.value = '';
+      renderVariants();
+    };
+  }
+
   box.querySelector('[data-act="run-cancel"]').onclick = () => { S.bench.detail = null; renderBench(); };
   box.querySelector('[data-act="run-go"]').onclick = async () => {
     const modelIds = [...box.querySelectorAll('.bench-model:checked')].map((b) => b.value);
     if (!modelIds.length) { alert('请至少选择一个模型'); return; }
+    const variants = buildBenchVariants(picked);
+    if (variants === null) { alert('请至少为一个能力勾选一个版本'); return; }
     const prefix = ($('#bench-run-name') || {}).value || '';
-    const name = modelIds.length === 1 && prefix.trim()
+    const name = modelIds.length === 1 && variants.length <= 1 && prefix.trim()
       ? `${prefix.trim()} · ${models.find((m) => m.id === modelIds[0]).name}`
       : undefined;
     try {
       const res = await api('/api/bench/runs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dataset_id: datasetId, name, model_ids: modelIds }),
+        body: JSON.stringify({ dataset_id: datasetId, name, model_ids: modelIds, variants }),
       });
       S.bench.detail = null;
       await loadBench();
       if (res.ids && res.ids.length) await openBenchRun(res.ids[0]);
     } catch (err) { alert(`启动失败：${err.message}`); }
   };
+}
+
+// Turn the picked capability into the API's `variants` list. Only one
+// capability is compared per batch, so every run differs from the baseline in
+// exactly one way and the comparison stays attributable ("this run only
+// changed skill git to v3").
+function buildBenchVariants(picked) {
+  const [p] = picked.values();
+  if (!p) return [];
+  const cur = p.cap.active_version;
+  const kindLabel = p.cap.kind === 'skill' ? '技能' : 'MCP';
+  const out = [];
+  if (p.baseline) {
+    out.push({
+      label: `${kindLabel} ${p.cap.name} v${cur}（基准）`,
+      pins: [{ kind: p.cap.kind, id: p.cap.id, version: cur }],
+    });
+  }
+  for (const v of [...p.versions].sort((a, b) => a - b)) {
+    if (v === cur) continue; // the baseline already covers it
+    out.push({
+      label: `${kindLabel} ${p.cap.name} v${v}`,
+      pins: [{ kind: p.cap.kind, id: p.cap.id, version: v }],
+    });
+  }
+  return out.length ? out : null;
 }
 
 // In-page comparison of the checked runs: pass rate, tokens, latency, tools.
@@ -2841,8 +2944,9 @@ function benchRunSummary(run) {
       <span>模型ID</span><b>${esc(cfg.model || '-')}</b>
       <span>角色</span><b>${esc(cfg.role || '-')}</b>
       <span>数据集</span><b>${esc(run.dataset_name)}</b>
-      <span>技能</span><b>${esc((caps.skills || []).join('、') || '（无）')}</b>
-      <span>MCP</span><b>${esc((caps.mcp_servers || []).join('、') || '（无）')}</b>
+      <span>版本变体</span><b>${esc(cfg.variant_label || '当前版本')}</b>
+      <span>技能</span><b>${esc(capVersionText(caps.skills_detail || caps.skills))}</b>
+      <span>MCP</span><b>${esc(capVersionText(caps.mcp_detail || caps.mcp_servers))}</b>
       <span>通过 / 未通过 / 待人工</span><b>${run.passed} / ${run.failed} / ${pending}</b>
       <span>已执行 / 总数</span><b>${run.done} / ${run.total} ${rate}</b>
       ${run.error ? `<span>错误</span><b class="b-fail">${esc(run.error)}</b>` : ''}
@@ -2884,16 +2988,17 @@ function benchCompareHtml(cmp) {
   const runs = cmp.runs || [];
   const metrics = [
     ['模型', (r) => esc(r.model)],
-    ['模型ID', (r) => esc(r.model_id)],
+    ['版本变体', (r) => `<span class="bench-tag">${esc(r.variant_label || '当前版本')}</span>`],
     ['状态', (r) => benchStatusText(r.status)],
     ['通过率', (r) => (r.done > 0 ? `<b class="b-rate">${(r.pass_rate * 100).toFixed(1)}%</b>` : '—')],
     ['通过 / 未通过 / 待人工', (r) => `${r.passed} / ${r.failed} / ${r.pending}`],
+    ['技能版本', (r) => esc(capVersionText(r.skills))],
+    ['MCP 版本', (r) => esc(capVersionText(r.mcp_servers))],
     ['总 tokens', (r) => (r.total_tokens ? r.total_tokens.toLocaleString('en-US') : '—')],
     ['平均 tokens / 用例', (r) => (r.avg_tokens ? r.avg_tokens.toLocaleString('en-US') : '—')],
     ['平均耗时 / 用例', (r) => `${(r.avg_duration_ms / 1000).toFixed(1)}s`],
     ['工具调用', (r) => String(r.tool_calls)],
   ];
-  // Per-case matrix: ✓ / ✗ / ? for each model column.
   const mark = (p) => (p === 1 ? '<span class="b-ok">✓</span>' : p === 0 ? '<span class="b-fail">✗</span>' : '<span class="b-pend">?</span>');
   const cellOf = (col, name) => {
     const c = (col.cells || []).find((x) => x.case === name);
@@ -2902,13 +3007,35 @@ function benchCompareHtml(cmp) {
   const head = `<tr><th>指标</th>${runs.map((r) => `<th>${esc(r.name)}</th>`).join('')}</tr>`;
   const metricRows = metrics.map(([label, fn]) => `<tr><td>${label}</td>${runs.map((r) => `<td>${fn(r)}</td>`).join('')}</tr>`).join('');
   const caseRows = (cmp.case_names || []).map((name) => `<tr><td>${esc(name)}</td>${cmp.matrix.map((col) => `<td>${cellOf(col, name)}</td>`).join('')}</tr>`).join('');
+
+  // "配置差异": what each run changed relative to the first selected run.
+  const diffs = (cmp.diffs || []).map((d) => `
+    <div class="bench-diff">
+      <b>${esc(d.name)}</b>
+      <span class="bench-meta"> 相比「${esc(runs[0] ? runs[0].name : '')}」</span>
+      ${(d.changes || []).length
+        ? `<table class="bench-cmp bench-diff-table"><thead><tr><th>配置项</th><th>基准</th><th>本运行</th></tr></thead>
+            <tbody>${d.changes.map((c) => `<tr><td>${esc(c.label)}</td><td>${esc(c.from)}</td><td><b>${esc(c.to)}</b></td></tr>`).join('')}</tbody></table>`
+        : '<div class="bench-meta">配置完全相同</div>'}
+    </div>`).join('');
+
   return `
     <div class="bench-cmp-wrap">
+      <div class="bench-sub">配置差异（判断差异是否只来自一个变量）</div>
+      ${diffs || '<div class="bench-meta">只选了一条运行，没有可对比的差异。</div>'}
+      <div class="bench-sub">指标对比</div>
       <table class="bench-cmp"><thead>${head}</thead><tbody>${metricRows}</tbody></table>
       <div class="bench-sub">逐用例结果</div>
-      <table class="bench-cmp"><thead><tr><th>用例</th>${runs.map((r) => `<th>${esc(r.model)}</th>`).join('')}</tr></thead>
+      <table class="bench-cmp"><thead><tr><th>用例</th>${runs.map((r) => `<th>${esc(r.variant_label || r.model)}</th>`).join('')}</tr></thead>
         <tbody>${caseRows || '<tr><td colspan="99" class="bench-meta">暂无用例结果</td></tr>'}</tbody></table>
     </div>`;
+}
+
+// `git v2、fs` from the versioned snapshot; legacy runs have no detail.
+function capVersionText(items) {
+  if (!Array.isArray(items)) return '—';
+  if (!items.length) return '（无）';
+  return items.map((it) => (it.version > 0 ? `${it.name} v${it.version}` : it.name)).join('、');
 }
 
 function renderBenchDetail() {

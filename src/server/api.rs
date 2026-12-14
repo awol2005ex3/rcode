@@ -285,6 +285,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/bench/results/{id}", axum::routing::patch(bench_result_manual))
         .route("/api/bench/compare", axum::routing::post(bench_compare))
         .route("/api/bench/models", get(bench_models))
+        .route("/api/bench/capabilities", get(bench_capabilities))
         .route(
             "/api/workspaces/{id}/activate",
             axum::routing::post(activate_workspace),
@@ -3941,6 +3942,9 @@ struct BenchRunStartRequest {
     /// Registry ids to evaluate; empty = the caller's currently active model.
     #[serde(default)]
     model_ids: Vec<String>,
+    /// Skill / MCP version pins to evaluate, one run each; empty = as-is.
+    #[serde(default)]
+    variants: Vec<crate::bench::snapshot::Variant>,
 }
 
 async fn bench_run_start(
@@ -3952,8 +3956,78 @@ async fn bench_run_start(
         .into_iter()
         .map(|id| crate::bench::runner::ModelPick { registry_id: id })
         .collect();
-    let ids = crate::bench::runner::start_batch(state, user.0, &req.dataset_id, picks, req.name).await?;
+    let ids = crate::bench::runner::start_batch(state, user.0, &req.dataset_id, picks, req.variants, req.name).await?;
     Ok(Json(json!({ "ids": ids })))
+}
+
+/// Skills and MCP servers with their version history, for building variants
+/// in the run dialog. Secrets (env / headers) are never included.
+async fn bench_capabilities(
+    State(state): State<SharedState>, user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let mut skills = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for s in db.ws_skill_list()? {
+        seen.insert(s.name.clone());
+        let versions = db.ws_skill_versions(&s.id).unwrap_or_default();
+        skills.push(json!({
+            "id": s.id, "name": s.name, "kind": "skill", "origin": "workspace-db",
+            "enabled": s.enabled, "active_version": s.active_version,
+            "versions": version_views(&versions, s.active_version),
+        }));
+    }
+    for s in state.global.skills_list()? {
+        if !seen.insert(s.name.clone()) {
+            continue;
+        }
+        let versions = state.global.skill_versions(&s.id).unwrap_or_default();
+        skills.push(json!({
+            "id": s.id, "name": s.name, "kind": "skill", "origin": "global-db",
+            "enabled": s.enabled, "active_version": s.active_version,
+            "versions": version_views(&versions, s.active_version),
+        }));
+    }
+    let mut mcps = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in db.ws_mcp_list()? {
+        seen.insert(m.name.clone());
+        let versions = db.ws_mcp_versions(&m.id).unwrap_or_default();
+        mcps.push(json!({
+            "id": m.id, "name": m.name, "kind": "mcp", "origin": "workspace-db",
+            "enabled": m.enabled, "active_version": m.active_version,
+            "versions": version_views(&versions, m.active_version),
+        }));
+    }
+    for m in state.global.mcp_list()? {
+        if !seen.insert(m.name.clone()) {
+            continue;
+        }
+        let versions = state.global.mcp_versions(&m.id).unwrap_or_default();
+        mcps.push(json!({
+            "id": m.id, "name": m.name, "kind": "mcp", "origin": "global-db",
+            "enabled": m.enabled, "active_version": m.active_version,
+            "versions": version_views(&versions, m.active_version),
+        }));
+    }
+    Ok(Json(json!({ "skills": skills, "mcp_servers": mcps })))
+}
+
+fn version_views(versions: &[crate::protocol::CapabilityVersion], active: i64) -> Vec<Value> {
+    let mut rows: Vec<Value> = versions
+        .iter()
+        .map(|v| {
+            json!({
+                "version": v.version,
+                "note": v.note,
+                "created_at": v.created_at,
+                "created_by": v.created_by,
+                "active": v.version == active,
+            })
+        })
+        .collect();
+    rows.sort_by_key(|v| std::cmp::Reverse(v.get("version").and_then(|x| x.as_i64()).unwrap_or(0)));
+    rows
 }
 
 /// Selectable models for the run dialog (registry entries only — API keys are
@@ -4080,6 +4154,47 @@ struct BenchCompareRequest {
     preview: bool,
 }
 
+/// Rows that changed between two runs: skill/MCP versions and model.
+fn bench_diff(base: &Value, other: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let get = |v: &Value, key: &str| v.get(key).cloned().unwrap_or(Value::Null);
+    if get(base, "model_id") != get(other, "model_id") {
+        out.push(json!({
+            "label": "模型",
+            "from": get(base, "model"), "to": get(other, "model"),
+        }));
+    }
+    for kind in ["skills", "mcp_servers"] {
+        let a: Vec<Value> = get(base, kind).as_array().cloned().unwrap_or_default();
+        let b: Vec<Value> = get(other, kind).as_array().cloned().unwrap_or_default();
+        let mut names: Vec<String> = a
+            .iter()
+            .chain(b.iter())
+            .filter_map(|x| x.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .collect();
+        names.sort();
+        names.dedup();
+        for name in names {
+            let va = a.iter().find(|x| x.get("name").and_then(|n| n.as_str()) == Some(name.as_str())).and_then(|x| x.get("version").and_then(|v| v.as_i64()));
+            let vb = b.iter().find(|x| x.get("name").and_then(|n| n.as_str()) == Some(name.as_str())).and_then(|x| x.get("version").and_then(|v| v.as_i64()));
+            if va != vb {
+                let fmt = |v: Option<i64>| match v {
+                    Some(0) => "关闭".to_string(),
+                    Some(n) => format!("v{n}"),
+                    None => "未加载".to_string(),
+                };
+                let label = if kind == "skills" { "技能" } else { "MCP" };
+                out.push(json!({
+                    "label": format!("{label} {name}"),
+                    "from": fmt(va),
+                    "to": fmt(vb),
+                }));
+            }
+        }
+    }
+    out
+}
+
 async fn bench_compare(
     State(state): State<SharedState>, user: CurrentUser,
     Json(req): Json<BenchCompareRequest>,
@@ -4100,6 +4215,8 @@ async fn bench_compare(
             let results = db.bench_result_list(id)?;
             let rows = join_report_rows(&db, &run.dataset_id, results);
             let cfg: Value = serde_json::from_str(&run.config_json).unwrap_or(Value::Null);
+            let caps_json: Value =
+                serde_json::from_str(&run.capabilities_json).unwrap_or(Value::Null);
             let (mut tokens, mut dur, mut tools, mut usage_reported) = (0i64, 0i64, 0i64, 0i64);
             for row in &rows {
                 let u = row.result.usage;
@@ -4129,6 +4246,9 @@ async fn bench_compare(
                 "avg_duration_ms": (dur as f64 / n).round() as i64,
                 "tool_calls": tools,
                 "usage_coverage": usage_reported,
+                "variant_label": cfg.get("variant_label").and_then(|v| v.as_str()).unwrap_or(""),
+                "skills": caps_json.get("skills_detail").cloned().unwrap_or(Value::Null),
+                "mcp_servers": caps_json.get("mcp_detail").cloned().unwrap_or(Value::Null),
             }));
             for row in &rows {
                 if !names.contains(&row.case_name) {
@@ -4145,7 +4265,26 @@ async fn bench_compare(
                 })).collect::<Vec<_>>(),
             }));
         }
-        return Ok(Json(json!({ "runs": summary, "case_names": names, "matrix": matrix })).into_response());
+        // Which model / capability versions differ from the first selected run
+        // — this is the "what am I actually comparing" table.
+        let diffs: Vec<Value> = summary
+            .iter()
+            .skip(1)
+            .map(|other| {
+                json!({
+                    "run_id": other.get("run_id"),
+                    "name": other.get("name"),
+                    "changes": bench_diff(&summary[0], other),
+                })
+            })
+            .collect();
+        return Ok(Json(json!({
+            "runs": summary,
+            "case_names": names,
+            "matrix": matrix,
+            "diffs": diffs,
+        }))
+        .into_response());
     }
     if req.run_ids.len() < 2 {
         return Err(ApiError::bad(anyhow!("至少选择两个运行进行对比")));

@@ -18,6 +18,7 @@ use crate::api::{AppState, SharedState};
 use crate::auth::Principal;
 use crate::protocol::{now_ms, AppConfig, SessionMeta};
 use crate::session::Session;
+use crate::bench::snapshot;
 use crate::store::{BenchResultRow, BenchRunNew, WorkspaceDb};
 
 /// Hard ceiling per case so a stuck model call cannot wedge a whole run.
@@ -30,13 +31,15 @@ pub struct ModelPick {
     pub registry_id: String,
 }
 
-/// Kick off one run per selected model in the background. Returns the ids of
-/// the created runs (same order as the picks).
+/// Kick off runs in the background — one per (model × variant) combination,
+/// so "model A with skill v1" and "model A with skill v2" sit side by side in
+/// the comparison. Returns the ids of the created runs.
 pub async fn start_batch(
     state: SharedState,
     user: Principal,
     dataset_id: &str,
     models: Vec<ModelPick>,
+    variants: Vec<snapshot::Variant>,
     name: Option<String>,
 ) -> Result<Vec<String>> {
     let root = state.workspace_for(&user).await?;
@@ -56,64 +59,175 @@ pub async fn start_batch(
         .map(|d| d.name)
         .unwrap_or_else(|| dataset_id.to_string());
 
-    // Default: the caller's active model.
+    // Defaults: the caller's active model, and whatever is active right now.
     let picks = if models.is_empty() { vec![ModelPick { registry_id: String::new() }] } else { models };
+    let variants = if variants.is_empty() { vec![snapshot::Variant::default()] } else { variants };
     let registry = state.global.models()?;
-    let snapshot = capability_snapshot(&state, &user).await;
     let role = role_name(&state).unwrap_or_else(|| "未知".into());
 
-    let mut run_ids = Vec::new();
+    // Validate every pin before creating any run, so a typo does not leave a
+    // half-scheduled batch behind.
+    for v in &variants {
+        for pin in &v.pins {
+            if !matches!(pin.kind.as_str(), "skill" | "mcp") {
+                bail!("未知的能力类型：{}", pin.kind);
+            }
+            let found = if pin.kind == "skill" {
+                db.ws_skill_list().unwrap_or_default().iter().any(|s| s.id == pin.id)
+                    || state.global.skills_list().unwrap_or_default().iter().any(|s| s.id == pin.id)
+            } else {
+                db.ws_mcp_list().unwrap_or_default().iter().any(|m| m.id == pin.id)
+                    || state.global.mcp_list().unwrap_or_default().iter().any(|m| m.id == pin.id)
+            };
+            if !found {
+                bail!("{} 不存在：{}", pin.kind, pin.id);
+            }
+        }
+    }
+
+    let base_snapshot = snapshot::snapshot(&state, &user).await;
+    let mut planned: Vec<(String, usize)> = Vec::new(); // (run_id, variant index)
     for pick in picks {
         let cfg = if pick.registry_id.is_empty() {
             state.effective_config_for(&user).await?
         } else {
             state.global.effective_config_with_model(&pick.registry_id)?
         };
-        let (model_label, registry_id) = registry
-            .iter()
-            .find(|m| m.id == pick.registry_id || (pick.registry_id.is_empty() && m.model_id == cfg.model_id && m.provider == cfg.provider))
-            .map(|m| (m.name.clone(), m.id.clone()))
-            .unwrap_or_else(|| (cfg.model_id.clone(), pick.registry_id.clone()));
-        let config_view = json!({
-            "provider": cfg.provider,
-            "model": cfg.model_id,
-            "model_name": model_label,
-            "model_registry_id": registry_id,
-            "role": role,
-            "base_url": cfg.base_url,
-            "auto_approve": true,
-            "max_tokens": cfg.max_tokens,
+        let found = registry.iter().find(|m| {
+            m.id == pick.registry_id
+                || (pick.registry_id.is_empty() && m.model_id == cfg.model_id && m.provider == cfg.provider)
         });
-        let run_name = match &name {
-            Some(n) if !n.trim().is_empty() => n.clone(),
-            _ => format!("{} · {} · {}", dataset_name, model_label, local_time()),
+        let (model_label, registry_id) = match found {
+            Some(m) => (m.name.clone(), m.id.clone()),
+            None => (cfg.model_id.clone(), pick.registry_id.clone()),
         };
-        let run_id = db.bench_run_create(&BenchRunNew {
-            name: run_name,
-            dataset_id: dataset_id.to_string(),
-            dataset_name: dataset_name.clone(),
-            config_json: config_view.to_string(),
-            capabilities_json: snapshot.to_string(),
-            total: cases.len() as i64,
-        })?;
-        run_ids.push(run_id);
+        for (vi, v) in variants.iter().enumerate() {
+            let variant_label = variant_label(v, &base_snapshot, &db, &state);
+            let config_view = json!({
+                "provider": cfg.provider,
+                "model": cfg.model_id,
+                "model_name": model_label,
+                "model_registry_id": registry_id,
+                "role": role,
+                "base_url": cfg.base_url,
+                "auto_approve": true,
+                "max_tokens": cfg.max_tokens,
+                "variant_label": variant_label,
+            });
+            let run_name = match &name {
+                Some(n) if !n.trim().is_empty() => n.clone(),
+                _ => {
+                    let mut parts = vec![dataset_name.clone(), model_label.clone()];
+                    if !v.pins.is_empty() {
+                        parts.push(variant_label.clone());
+                    }
+                    parts.push(local_time());
+                    parts.join(" · ")
+                }
+            };
+            let variant_json = json!({ "label": variant_label, "pins": v.pins }).to_string();
+            let run_id = db.bench_run_create(&BenchRunNew {
+                name: run_name,
+                dataset_id: dataset_id.to_string(),
+                dataset_name: dataset_name.clone(),
+                config_json: config_view.to_string(),
+                // Rewritten per run once its pins are applied, so the recorded
+                // versions are the ones the session actually loaded.
+                capabilities_json: snapshot::snapshot_json(&base_snapshot).to_string(),
+                variant_json,
+                total: cases.len() as i64,
+            })?;
+            planned.push((run_id, vi));
+        }
     }
 
     let state = state.clone();
     let user = user.clone();
-    let ids = run_ids.clone();
+    let run_ids: Vec<String> = planned.iter().map(|(id, _)| id.clone()).collect();
     tokio::spawn(async move {
         // Runs execute one after another: parallel model calls would compete
-        // for the same provider rate limits and skew the timings.
-        for id in ids {
+        // for the same provider rate limits and skew the timings, and version
+        // pins mutate workspace-wide state that must never overlap.
+        let mut applied: Option<(usize, Vec<snapshot::RestorePoint>)> = None;
+        for (id, vi) in planned {
+            if let Some((cur, _)) = &applied {
+                if *cur != vi {
+                    if let Some((_, points)) = applied.take() {
+                        restore_variant(&state, &user, &points).await;
+                    }
+                }
+            }
+            if applied.is_none() {
+                applied = apply_variant(&state, &user, &variants[vi])
+                    .await
+                    .map(|points| (vi, points));
+            }
             if let Err(e) = execute(&state, user.clone(), id.clone()).await {
                 tracing::error!("bench run {id} failed: {e:#}");
             }
+        }
+        if let Some((_, points)) = applied.take() {
+            restore_variant(&state, &user, &points).await;
         }
     });
     Ok(run_ids)
 }
 
+/// Readable label for a variant, e.g. `skill git v2 → v3 · mcp fs 关闭`.
+fn variant_label(
+    v: &snapshot::Variant,
+    base: &snapshot::CapabilitySnapshot,
+    db: &WorkspaceDb,
+    state: &AppState,
+) -> String {
+    if !v.label.trim().is_empty() {
+        return v.label.trim().to_string();
+    }
+    if v.pins.is_empty() {
+        return "当前版本".into();
+    }
+    let parts: Vec<String> = v
+        .pins
+        .iter()
+        .map(|p| {
+            let target = if p.version == 0 { "关闭".to_string() } else { format!("v{}", p.version) };
+            match snapshot::describe_current(base, &p.kind, &p.id, db, state) {
+                Some(cur) => format!("{} {} → {}", p.kind, cur, target),
+                None => format!("{} {} {}", p.kind, p.id, target),
+            }
+        })
+        .collect();
+    parts.join(" · ")
+}
+
+/// Apply one variant's pins. `None` means the pins could not be applied, in
+/// which case the runs still execute (against whatever is active) and the
+/// snapshot they record tells the reader what really happened.
+async fn apply_variant(
+    state: &SharedState,
+    user: &Principal,
+    v: &snapshot::Variant,
+) -> Option<Vec<snapshot::RestorePoint>> {
+    let root = state.workspace_for(user).await.ok()?;
+    let ws = state.global.ensure_workspace(&root, "workspace").ok()?;
+    let db = state.workspace_db(&ws.id).await?;
+    match snapshot::apply(&db, state, v, &user.username) {
+        Ok(points) => Some(points),
+        Err(e) => {
+            tracing::error!("apply bench variant failed: {e:#}");
+            None
+        }
+    }
+}
+
+async fn restore_variant(state: &SharedState, user: &Principal, points: &[snapshot::RestorePoint]) {
+    let Ok(root) = state.workspace_for(user).await else { return };
+    let Ok(ws) = state.global.ensure_workspace(&root, "workspace") else { return };
+    let Some(db) = state.workspace_db(&ws.id).await else { return };
+    for w in snapshot::restore(&db, state, points, &user.username) {
+        tracing::warn!("bench variant restore: {w}");
+    }
+}
 /// Run every case sequentially, updating the run row as it goes.
 async fn execute(state: &SharedState, user: Principal, run_id: String) -> Result<()> {
     let root = state.workspace_for(&user).await?;
@@ -128,6 +242,11 @@ async fn execute(state: &SharedState, user: Principal, run_id: String) -> Result
     let cases = db.bench_dataset_cases(&run.dataset_id)?;
     let ws_id = ws.id.clone();
     let ws_path = ws.path.clone();
+
+    // Record the capability state as it is NOW (version pins already applied
+    // by `start_batch`), so the report shows the versions actually loaded.
+    let live = snapshot::snapshot(state, &user).await;
+    let _ = db.bench_run_set_capabilities(&run_id, &snapshot::snapshot_json(&live).to_string());
 
     // The run row already pinned the model at creation time; re-resolve it so
     // a later registry edit does not silently change what gets evaluated.
@@ -260,46 +379,6 @@ fn final_answer(messages: &[AgentMessage]) -> String {
 
 fn run_name(db: &WorkspaceDb, run_id: &str) -> String {
     db.bench_run_get(run_id).ok().flatten().map(|r| r.name).unwrap_or_else(|| run_id.to_string())
-}
-
-/// Names-only snapshot of the skills / MCP servers a session in this workspace
-/// would load right now (workspace DB rows + granted global rows), mirroring
-/// `Session::resolve_managed_capabilities` without provisioning anything.
-async fn capability_snapshot(state: &AppState, user: &Principal) -> Value {
-    let (_, db) = match state.workspace_db_for(user).await {
-        Ok(v) => v,
-        Err(_) => return json!({ "skills": [], "mcp_servers": [], "note": "工作区数据库不可用" }),
-    };
-    let enforced = state.auth.read().await.enabled;
-    let is_admin = !enforced || user.is_admin();
-    let allowed_mcp = state.global.grants_for_user(&user.username, "mcp").unwrap_or_default();
-    let allowed_skill = state.global.grants_for_user(&user.username, "skill").unwrap_or_default();
-
-    let mut skills: Vec<String> = db
-        .ws_skill_list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| s.enabled)
-        .map(|s| s.name)
-        .collect();
-    let mut mcp: Vec<String> = db
-        .ws_mcp_list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|m| m.enabled)
-        .map(|m| m.name)
-        .collect();
-    for m in state.global.mcp_list().unwrap_or_default() {
-        if m.enabled && (is_admin || allowed_mcp.iter().any(|id| id == &m.id)) && !mcp.contains(&m.name) {
-            mcp.push(m.name);
-        }
-    }
-    for s in state.global.skills_list().unwrap_or_default() {
-        if s.enabled && (is_admin || allowed_skill.iter().any(|id| id == &s.id)) && !skills.contains(&s.name) {
-            skills.push(s.name);
-        }
-    }
-    json!({ "skills": skills, "mcp_servers": mcp })
 }
 
 fn role_name(state: &AppState) -> Option<String> {

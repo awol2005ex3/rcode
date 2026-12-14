@@ -124,8 +124,12 @@ fn summary_values(run: &BenchRun, cfg: &Value, caps: &Value) -> Vec<(String, Str
         ("模型ID".to_string(), cfg_get(cfg, "model")),
         ("角色".to_string(), cfg_get(cfg, "role")),
         ("Provider".to_string(), cfg_get(cfg, "provider")),
-        ("已启用技能".to_string(), json_join(caps, "skills")),
-        ("已启用 MCP".to_string(), json_join(caps, "mcp_servers")),
+        ("版本变体".to_string(), {
+            let v = cfg_get(cfg, "variant_label");
+            if v == "-" { "当前版本".to_string() } else { v }
+        }),
+        ("已启用技能".to_string(), version_list(caps, "skills_detail", "skills")),
+        ("已启用 MCP".to_string(), version_list(caps, "mcp_detail", "mcp_servers")),
         ("用例总数".to_string(), run.total.to_string()),
         ("已执行".to_string(), run.done.to_string()),
         ("通过".to_string(), run.passed.to_string()),
@@ -140,6 +144,89 @@ fn summary_values(run: &BenchRun, cfg: &Value, caps: &Value) -> Vec<(String, Str
         v.push(("错误".to_string(), run.error.clone()));
     }
     v
+}
+
+/// `git v2、fs（文件）` from the versioned snapshot, falling back to the plain
+/// name list for runs recorded before versions were tracked.
+fn version_list(caps: &Value, detail_key: &str, plain_key: &str) -> String {
+    let Some(items) = caps.get(detail_key).and_then(|v| v.as_array()) else {
+        return json_join(caps, plain_key);
+    };
+    if items.is_empty() {
+        return "（无）".into();
+    }
+    let parts: Vec<String> = items
+        .iter()
+        .map(|it| {
+            let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            match it.get("version").and_then(|v| v.as_i64()).unwrap_or(0) {
+                0 => name.to_string(),
+                n => format!("{name} v{n}"),
+            }
+        })
+        .collect();
+    parts.join("、")
+}
+
+/// Column header: run name plus the version variant when one was pinned.
+fn column_title(run: &BenchRun) -> String {
+    let cfg = run_cfg(run);
+    let variant = cfg_get(&cfg, "variant_label");
+    if variant == "-" || variant.is_empty() {
+        run.name.clone()
+    } else {
+        format!("{} [{}]", run.name, variant)
+    }
+}
+
+/// Changed (label, base value, other value) triples between two runs:
+/// model, and every skill / MCP whose version (or load state) differs.
+fn config_diff(base: &BenchRun, other: &BenchRun) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let (bc, oc) = (run_cfg(base), run_cfg(other));
+    if cfg_get(&bc, "model") != cfg_get(&oc, "model") {
+        out.push(("模型".into(), model_name_of(&bc), model_name_of(&oc)));
+    }
+    if cfg_get(&bc, "role") != cfg_get(&oc, "role") {
+        out.push(("角色".into(), cfg_get(&bc, "role"), cfg_get(&oc, "role")));
+    }
+    let (bcap, ocap) = (
+        serde_json::from_str(&base.capabilities_json).unwrap_or(Value::Null),
+        serde_json::from_str(&other.capabilities_json).unwrap_or(Value::Null),
+    );
+    for (label, key) in [("技能", "skills_detail"), ("MCP", "mcp_detail")] {
+        let mut names: Vec<String> = Vec::new();
+        for caps in [&bcap, &ocap] {
+            for it in caps.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                if let Some(n) = it.get("name").and_then(|v| v.as_str()) {
+                    if !names.iter().any(|x| x == n) {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+        }
+        names.sort();
+        for name in names {
+            let get = |caps: &Value| -> Option<String> {
+                caps.get(key)
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.iter().find(|x| x.get("name").and_then(|v| v.as_str()) == Some(name.as_str())))
+                    .map(|it| match it.get("version").and_then(|v| v.as_i64()).unwrap_or(0) {
+                        0 => "已加载（无版本）".to_string(),
+                        n => format!("v{n}"),
+                    })
+            };
+            let (a, b) = (get(&bcap), get(&ocap));
+            if a != b {
+                out.push((
+                    format!("{label} {name}"),
+                    a.unwrap_or_else(|| "未加载".into()),
+                    b.unwrap_or_else(|| "未加载".into()),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Human label for the model: registry display name when recorded, else the
@@ -269,7 +356,7 @@ pub fn compare_report(runs: &[(BenchRun, Vec<ReportRow>)]) -> Result<Vec<u8>> {
     let _ = matrix.write_string(0, 0, "用例");
     let _ = matrix.set_cell_format(0, 0, &f_header());
     for (i, (run, _)) in runs.iter().enumerate() {
-        let _ = matrix.write_string(0, 1 + i as u16, &run.name);
+        let _ = matrix.write_string(0, 1 + i as u16, &column_title(run));
         let _ = matrix.set_cell_format(0, 1 + i as u16, &f_header());
     }
     let mut names: Vec<String> = Vec::new();
@@ -299,6 +386,15 @@ pub fn compare_report(runs: &[(BenchRun, Vec<ReportRow>)]) -> Result<Vec<u8>> {
     let mut total_line = (names.len() + 2) as u32;
     let metric_rows: Vec<(&str, Vec<String>)> = vec![
         ("模型", runs.iter().map(|(run, _)| model_name_of(&run_cfg(run))).collect()),
+        (
+            "版本变体（技能/MCP）",
+            runs.iter()
+                .map(|(run, _)| {
+                    let v = cfg_get(&run_cfg(run), "variant_label");
+                    if v == "-" { "当前版本".to_string() } else { v }
+                })
+                .collect(),
+        ),
         (
             "通过率（按已执行）",
             runs.iter()
@@ -351,6 +447,97 @@ pub fn compare_report(runs: &[(BenchRun, Vec<ReportRow>)]) -> Result<Vec<u8>> {
             let _ = matrix.set_cell_format(total_line, 1 + ci as u16, &f_label());
         }
         total_line += 1;
+    }
+
+    // "配置差异": what changes between the first run and every other run.
+    let diff = wb.add_worksheet().set_name("配置差异")?;
+    diff.set_column_width(0, 30)?;
+    diff.set_column_width(1, 34)?;
+    diff.set_column_width(2, 34)?;
+    diff.set_column_width(3, 20)?;
+    for (c, text) in ["对比基准", "配置项", "基准值", "对比值"].iter().enumerate() {
+        let _ = diff.write_string(0, c as u16, *text);
+        let _ = diff.set_cell_format(0, c as u16, &f_header());
+    }
+    let mut dline: u32 = 1;
+    if let Some((base, _)) = runs.first() {
+        for (run, _) in runs.iter().skip(1) {
+            let changes = config_diff(base, run);
+            if changes.is_empty() {
+                let _ = diff.write_string(dline, 0, column_title(run));
+                let _ = diff.write_string(dline, 1, "（配置完全相同）");
+                let _ = diff.set_cell_format(dline, 1, &f_wrap());
+                dline += 1;
+                continue;
+            }
+            for (label, from, to) in changes {
+                let _ = diff.write_string(dline, 0, column_title(run));
+                let _ = diff.write_string(dline, 1, label);
+                let _ = diff.write_string(dline, 2, from);
+                let _ = diff.write_string(dline, 3, to);
+                for c in 0u16..4 {
+                    let _ = diff.set_cell_format(dline, c, &f_wrap());
+                }
+                dline += 1;
+            }
+        }
+    }
+
+    // "能力版本": one row per skill / MCP server, one column per run.
+    let vers = wb.add_worksheet().set_name("能力版本")?;
+    vers.set_column_width(0, 10)?;
+    vers.set_column_width(1, 24)?;
+    vers.set_column_width(2, 16)?;
+    for i in 0..runs.len() {
+        vers.set_column_width(3 + i as u16, 18)?;
+    }
+    for (c, text) in ["类型", "名称", "来源"].iter().enumerate() {
+        let _ = vers.write_string(0, c as u16, *text);
+        let _ = vers.set_cell_format(0, c as u16, &f_header());
+    }
+    for (i, (run, _)) in runs.iter().enumerate() {
+        let _ = vers.write_string(0, 3 + i as u16, column_title(run));
+        let _ = vers.set_cell_format(0, 3 + i as u16, &f_header());
+    }
+    let mut vline: u32 = 1;
+    for (kind, detail_key) in [("技能", "skills_detail"), ("MCP", "mcp_detail")] {
+        let mut names: Vec<String> = Vec::new();
+        for (run, _) in runs {
+            let caps: Value = serde_json::from_str(&run.capabilities_json).unwrap_or(Value::Null);
+            for it in caps.get(detail_key).and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                if let Some(n) = it.get("name").and_then(|v| v.as_str()) {
+                    if !names.iter().any(|x| x == n) {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+        }
+        for name in names {
+            let _ = vers.write_string(vline, 0, kind);
+            let _ = vers.write_string(vline, 1, &name);
+            let mut origin = String::new();
+            for (i, (run, _)) in runs.iter().enumerate() {
+                let caps: Value = serde_json::from_str(&run.capabilities_json).unwrap_or(Value::Null);
+                let item = caps
+                    .get(detail_key)
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.iter().find(|x| x.get("name").and_then(|v| v.as_str()) == Some(name.as_str())))
+                    .cloned();
+                let cell = match &item {
+                    Some(it) => match it.get("version").and_then(|v| v.as_i64()).unwrap_or(0) {
+                        0 => "已加载（无版本）".to_string(),
+                        n => format!("v{n}"),
+                    },
+                    None => "未加载".to_string(),
+                };
+                if origin.is_empty() {
+                    origin = item.as_ref().and_then(|it| it.get("origin")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                }
+                let _ = vers.write_string(vline, 3 + i as u16, cell);
+            }
+            let _ = vers.write_string(vline, 2, &origin);
+            vline += 1;
+        }
     }
 
     let overview = wb.add_worksheet().set_name("各运行概览")?;
@@ -485,6 +672,7 @@ mod tests {
             status: "done".into(),
             config_json: r#"{"provider":"openai","model":"qwen","role":"编码助手"}"#.into(),
             capabilities_json: r#"{"skills":["git"],"mcp_servers":[]}"#.into(),
+            variant_json: "{}".into(),
             created_at: 0,
             finished_at: Some(1),
             total: 2,
@@ -531,6 +719,37 @@ mod tests {
         assert!(bytes.len() > 1000);
         // xlsx = zip archive, magic "PK".
         assert_eq!(&bytes[0..2], b"PK");
+    }
+
+    fn run_with_caps(model: &str, variant: &str, caps: &str) -> BenchRun {
+        let mut run = sample_run();
+        run.name = format!("{model}-{variant}");
+        run.config_json = format!(
+            r#"{{"provider":"openai","model":"{model}","model_name":"{model}","role":"编码助手","variant_label":"{variant}"}}"#
+        );
+        run.capabilities_json = caps.to_string();
+        run
+    }
+
+    #[test]
+    fn config_diff_reports_skill_and_mcp_version_changes() {
+        let base = run_with_caps(
+            "m1",
+            "当前版本",
+            r#"{"skills_detail":[{"name":"git","version":2,"origin":"workspace-db"}],
+                "mcp_detail":[{"name":"fs","version":1,"origin":"workspace-db"}]}"#,
+        );
+        let other = run_with_caps(
+            "m1",
+            "skill git v2 → v3",
+            r#"{"skills_detail":[{"name":"git","version":3,"origin":"workspace-db"}],
+                "mcp_detail":[]}"#,
+        );
+        let changes = config_diff(&base, &other);
+        assert!(changes.iter().any(|(l, a, b)| l == "技能 git" && a == "v2" && b == "v3"));
+        assert!(changes.iter().any(|(l, a, b)| l == "MCP fs" && a == "v1" && b == "未加载"));
+        assert!(!changes.iter().any(|(l, _, _)| l == "模型"));
+        assert!(column_title(&other).contains("[skill git v2 → v3]"));
     }
 
     #[test]
