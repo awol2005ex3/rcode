@@ -12,4 +12,5 @@ pub mod memory;
 pub mod memory_embedding;
 pub mod session;
 pub mod skills;
+pub mod subagent;
 pub mod tools;

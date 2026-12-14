@@ -446,6 +446,24 @@
               <input id="cfg-memory" type="checkbox" />
               <span><strong>记忆</strong><em>Agent 可主动把可复用的经验/坑存入 memory 表，后续任务按语义相关性自动触发未过期记忆（过期的忽略并物理删除）；关闭后不再保存/触发</em></span>
             </label>
+            <label class="switch-row">
+              <input id="cfg-subagent" type="checkbox" />
+              <span><strong>子 Agent 委派</strong><em>允许 Agent 把独立子任务交给子 agent：子 agent 用全新上下文、跑在独立会话里（可回放），敏感操作仍要在本会话里批准</em></span>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>委派深度<em>1 = 只能派一层；2 = 子 agent 还能再派一层；0 = 禁止委派</em></span>
+                <input id="cfg-subagent-depth" type="number" min="0" max="4" step="1" />
+              </label>
+              <label class="field">
+                <span>子 Agent 超时（秒）<em>单个子 agent 运行的硬上限</em></span>
+                <input id="cfg-subagent-timeout" type="number" min="30" max="3600" step="30" />
+              </label>
+              <label class="field">
+                <span>并发上限<em>同时运行的子 agent 数量（进程级）</em></span>
+                <input id="cfg-subagent-concurrency" type="number" min="1" max="16" step="1" />
+              </label>
+            </div>
             <div class="field" id="embedding-section">
               <span>记忆语义检索（Embedding）<em>用向量相似度对记忆做相关性排序，命不中或接口不可用时自动退回关键词匹配。不同模型向量长度不同，切换后旧向量不再参与比较。</em></span>
               <label class="switch-row">

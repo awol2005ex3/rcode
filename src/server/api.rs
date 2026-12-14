@@ -1403,6 +1403,27 @@ async fn put_config(
             &clamp_compaction_ratio(ratio, DEFAULT_COMPACTION_RETAIN_RATIO).to_string(),
         )?;
     }
+    if let Some(value) = patch.subagent_enabled {
+        state.global.set_config("subagent_enabled", &value.to_string())?;
+    }
+    if let Some(depth) = patch.subagent_max_depth {
+        state.global.set_config(
+            "subagent_max_depth",
+            &crate::protocol::clamp_subagent_depth(depth).to_string(),
+        )?;
+    }
+    if let Some(secs) = patch.subagent_timeout_secs {
+        state.global.set_config(
+            "subagent_timeout_secs",
+            &crate::protocol::clamp_subagent_timeout_secs(secs).to_string(),
+        )?;
+    }
+    if let Some(count) = patch.subagent_max_concurrency {
+        state.global.set_config(
+            "subagent_max_concurrency",
+            &crate::protocol::clamp_subagent_concurrency(count).to_string(),
+        )?;
+    }
     refresh_config(&state).await?;
     Ok(Json(config_view(&state, &user.0).await?))
 }
@@ -1518,6 +1539,27 @@ async fn put_settings(
     }
     if let Some(value) = patch.memory_enabled {
         kv.insert("memory_enabled".to_string(), value.to_string());
+    }
+    if let Some(value) = patch.subagent_enabled {
+        kv.insert("subagent_enabled".to_string(), value.to_string());
+    }
+    if let Some(depth) = patch.subagent_max_depth {
+        kv.insert(
+            "subagent_max_depth".to_string(),
+            crate::protocol::clamp_subagent_depth(depth).to_string(),
+        );
+    }
+    if let Some(secs) = patch.subagent_timeout_secs {
+        kv.insert(
+            "subagent_timeout_secs".to_string(),
+            crate::protocol::clamp_subagent_timeout_secs(secs).to_string(),
+        );
+    }
+    if let Some(count) = patch.subagent_max_concurrency {
+        kv.insert(
+            "subagent_max_concurrency".to_string(),
+            crate::protocol::clamp_subagent_concurrency(count).to_string(),
+        );
     }
     if let Some(embedding) = patch.embedding {
         match serde_json::to_string(&embedding) {
@@ -2885,13 +2927,46 @@ async fn find_session(
     if !state.owns_session(user, id).await? {
         return Err(ApiError::forbidden("无权访问其他用户的会话"));
     }
-    state
-        .sessions
-        .read()
-        .await
-        .get(id)
-        .cloned()
-        .ok_or_else(|| ApiError::bad(anyhow!("会话 {id} 不存在")))
+    // Bind before the branch: a temporary guard would live until the end of
+    // the block, and this lock must never be held across an await.
+    let existing = state.sessions.read().await.get(id).cloned();
+    if let Some(session) = existing {
+        return Ok(session);
+    }
+    // A session created while the server runs (a sub-agent child session) is
+    // not in the in-memory map yet: load it from its workspace DB on demand.
+    if let Some(session) = load_persisted_session(state, id).await {
+        state
+            .sessions
+            .write()
+            .await
+            .insert(id.to_string(), session.clone());
+        return Ok(session);
+    }
+    Err(ApiError::bad(anyhow!("会话 {id} 不存在")))
+}
+
+/// Rebuild the runtime handle of a persisted session that is missing from the
+/// in-memory map. Sub-agent child sessions are created mid-run, so they only
+/// reach the map when someone opens them.
+async fn load_persisted_session(state: &SharedState, id: &str) -> Option<Arc<Session>> {
+    let workspaces = state.workspaces.read().await;
+    for db in workspaces.values() {
+        let Ok(metas) = db.list_sessions() else {
+            continue;
+        };
+        let Some(meta) = metas.into_iter().find(|m| m.id == id) else {
+            continue;
+        };
+        return Some(Session::new(
+            db.clone(),
+            state.global.clone(),
+            meta,
+            state.config.clone(),
+            state.auto_approve.clone(),
+        ));
+    }
+    None
 }
 
 /// Sessions are grouped by workspace. With auth on, each user sees only the

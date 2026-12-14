@@ -148,6 +148,10 @@ async function openSettings() {
     $('#cfg-compaction-threshold').value = S.settings.compaction_threshold_ratio ?? 0.8;
     $('#cfg-compaction-retain').value = S.settings.compaction_retain_ratio ?? 0.16;
     $('#cfg-memory').checked = S.settings.memory_enabled !== false;
+    $('#cfg-subagent').checked = S.settings.subagent_enabled !== false;
+    $('#cfg-subagent-depth').value = S.settings.subagent_max_depth ?? 1;
+    $('#cfg-subagent-timeout').value = S.settings.subagent_timeout_secs ?? 600;
+    $('#cfg-subagent-concurrency').value = S.settings.subagent_max_concurrency ?? 4;
     renderEmbeddingConfig();
     $('#cfg-site-title').value = S.settings.site_title || 'rcode';
     $('#cfg-site-icon').value = S.settings.site_icon && S.settings.site_icon.startsWith('data:') ? '' : (S.settings.site_icon || 'r');
@@ -196,6 +200,10 @@ async function saveSettings() {
     compaction_threshold_ratio: Number($('#cfg-compaction-threshold').value) || 0.8,
     compaction_retain_ratio: Number($('#cfg-compaction-retain').value) || 0.16,
     memory_enabled: $('#cfg-memory').checked,
+    subagent_enabled: $('#cfg-subagent').checked,
+    subagent_max_depth: Number($('#cfg-subagent-depth').value) || 0,
+    subagent_timeout_secs: Number($('#cfg-subagent-timeout').value) || 600,
+    subagent_max_concurrency: Number($('#cfg-subagent-concurrency').value) || 4,
     embedding: collectEmbeddingConfig(),
     site_title: $('#cfg-site-title').value.trim() || 'rcode',
     site_icon: S.settings.site_icon || 'r',

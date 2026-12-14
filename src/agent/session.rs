@@ -990,6 +990,31 @@ impl Session {
             tools.extend(crate::agent::memory::build_memory_tools(mt));
         }
         tools.extend(caps.extra_tools);
+        // Sub-agent delegation (see `agent/subagent.rs`): the agent can hand an
+        // independent sub-task to a child agent. The child runs in its own
+        // session (replayable) and its approval requests are forwarded here, so
+        // the user approves them in the parent session. A silent bus means a
+        // background run (the memory summarizer) — never delegate from there.
+        let subagent_section = if cfg.subagent_enabled && !bus.is_silent() {
+            let defs = crate::agent::subagent::discover(&runtime.workspace);
+            let host = Arc::new(crate::agent::subagent::SubagentHost {
+                parent_session_id: self.meta.id.clone(),
+                workspace_id: self.meta.workspace_id.clone(),
+                workspace: runtime.workspace.clone(),
+                store: self.store.clone(),
+                global: self.global.clone(),
+                approvals: self.approvals.clone(),
+                timings: self.timings.clone(),
+                parent_bus: bus.clone(),
+                cfg: cfg.clone(),
+                auto_approve: self.auto_approve.clone(),
+                depth: 0,
+            });
+            tools.push(Arc::new(crate::agent::subagent::SubagentTool::new(host)));
+            crate::agent::subagent::prompt_section(&defs)
+        } else {
+            String::new()
+        };
         bus.emit("agents_loaded", caps.event);
 
         // Fixed per-build context overhead: the composed system prompt and the
@@ -998,11 +1023,12 @@ impl Session {
         // from the log (a replayed session reconstructs them) without re-running
         // `.agents` discovery or an MCP handshake at read time.
         let composed_prompt = format!(
-            "{}\n\n{}\n{}\n{}",
+            "{}\n\n{}\n{}\n{}{}",
             cfg.system_prompt,
             BASELINE_SYSTEM_PROMPT,
             shell_kind().hint(),
-            caps.system_prompt
+            caps.system_prompt,
+            subagent_section
         );
         let tool_defs: Vec<Value> = tools
             .iter()
@@ -1348,11 +1374,11 @@ pub(crate) fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider
 }
 
 #[derive(Clone, Copy)]
-struct RetryPolicy {
+pub(crate) struct RetryPolicy {
     /// Extra attempts after the first overload-style failure; `0` disables it.
-    max_attempts: u32,
-    interval: Duration,
-    connect_timeout_secs: u64,
+    pub(crate) max_attempts: u32,
+    pub(crate) interval: Duration,
+    pub(crate) connect_timeout_secs: u64,
 }
 
 /// How a provider terminal `Error` must be handled.
@@ -1384,7 +1410,7 @@ enum ModelErrorKind {
 ///
 /// `opts.signal` is the agent's abort token, so `Session`'s connect watchdog /
 /// user cancel can interrupt both the in-flight HTTP request and the backoff.
-fn make_stream_fn(
+pub(crate) fn make_stream_fn(
     provider: Arc<dyn Provider>,
     stream_idle_timeout: Duration,
     retry: RetryPolicy,
@@ -1672,7 +1698,7 @@ fn message_text(message: &AgentMessage) -> String {
 /// Translate `rpi_agent::AgentEvent` (not `Serialize`) into the wire envelope.
 /// `length_will_continue` changes the `length` end note from "run over" to
 /// "compacting and continuing" so the transcript does not contradict itself.
-fn map_agent_event(
+pub(crate) fn map_agent_event(
     bus: &SharedBus,
     timings: &ToolTimings,
     event: AgentEvent,

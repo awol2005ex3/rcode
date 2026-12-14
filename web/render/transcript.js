@@ -98,6 +98,7 @@ function endThinking() {
 
 function resetTranscript() {
   $('#transcript').innerHTML = EMPTY_HTML;
+  S.subagents.clear();
   bindSuggestions();
 }
 
@@ -400,6 +401,12 @@ function applyEvent(event) {
       endThinking();
       appendNote(p.text || '任务已中断', 'warn');
       setState('idle', '已中断');
+      break;
+    case 'subagent_started':
+      showSubagent(p);
+      break;
+    case 'subagent_finished':
+      finishSubagent(p);
       break;
     case 'agents_loaded': {
       const skills = (p.skills || []).length;
@@ -767,6 +774,40 @@ function resolveQuestionCard(p) {
   if (item && item.state === 'wait') {
     item.state = 'run'; updateToolCard(item); renderTimeline();
     if (item.traceEntry) tracePush('tool', { name: item.name, args: item.args, state: 'run' }, `tool-${item.id}`);
+  }
+}
+
+// ── sub agents ─────────────────────────────────────────────────────────────
+// A delegated sub-task runs in its own session (replayable there). The parent
+// transcript only shows a summary card with a link to that session.
+function showSubagent(p) {
+  const card = appendHtml(
+    `<div class="subagent-head">` +
+      `<span class="subagent-glyph">&#9670;</span>` +
+      `<span class="subagent-name">子 agent · ${esc(p.name || '')}</span>` +
+      `<span class="subagent-state">运行中…</span>` +
+    `</div>` +
+    `<div class="subagent-task">${esc(p.task || '')}</div>` +
+    `<div class="subagent-summary"></div>` +
+    `<button class="subagent-open" hidden>打开子会话</button>`,
+    'subagent-card');
+  S.subagents.set(p.run_id || '', card);
+}
+
+function finishSubagent(p) {
+  const card = S.subagents.get(p.run_id);
+  if (!card) return;
+  const state = card.querySelector('.subagent-state');
+  if (state) state.textContent = p.ok ? '完成' : (p.reason || '未完成');
+  card.classList.toggle('failed', !p.ok);
+  const summary = card.querySelector('.subagent-summary');
+  if (summary) summary.textContent = p.summary || '';
+  const open = card.querySelector('.subagent-open');
+  if (open && p.session_id) {
+    open.hidden = false;
+    open.onclick = () => {
+      if (typeof selectSession === 'function') selectSession(p.session_id);
+    };
   }
 }
 

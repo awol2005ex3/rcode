@@ -138,7 +138,7 @@ pub fn parse_skill(
 /// Minimal frontmatter reader: enough for `name` / `description` scalar and
 /// folded (`>` / `|`) values. Pulling in a YAML crate for two string keys
 /// would be heavier than the whole feature.
-fn split_frontmatter(text: &str) -> (BTreeMap<String, String>, String) {
+pub(crate) fn split_frontmatter(text: &str) -> (BTreeMap<String, String>, String) {
     let normalized = text.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut map: BTreeMap<String, String> = BTreeMap::new();

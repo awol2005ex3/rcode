@@ -91,6 +91,14 @@ fn memory_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
     }
 }
 
+/// Read the sub-agent master switch. Absent key defaults to enabled.
+fn subagent_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
+    match kv.get("subagent_enabled") {
+        None => true,
+        Some(v) => v == "true" || v == "1",
+    }
+}
+
 /// Read the embedding subsystem config from the global `config` KV table.
 /// Absent / invalid JSON falls back to the default (enabled, one model).
 fn embedding_config_from_kv(kv: &HashMap<String, String>) -> crate::protocol::EmbeddingConfig {
@@ -997,6 +1005,23 @@ impl GlobalDb {
             "INSERT OR IGNORE INTO config (key,value) VALUES ('memory_enabled','true')",
             [],
         )?;
+        // Sub-agent delegation: on by default, one level deep.
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('subagent_enabled','true')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('subagent_max_depth',?1)",
+            params![crate::protocol::DEFAULT_SUBAGENT_MAX_DEPTH.to_string()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('subagent_timeout_secs',?1)",
+            params![crate::protocol::DEFAULT_SUBAGENT_TIMEOUT_SECS.to_string()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('subagent_max_concurrency',?1)",
+            params![crate::protocol::DEFAULT_SUBAGENT_MAX_CONCURRENCY.to_string()],
+        )?;
         // Auth is off by default so existing installs keep working unchanged.
         let auth = AuthConfig::default();
         let auth_kvs: Vec<(&str, String)> = vec![
@@ -1386,6 +1411,22 @@ impl GlobalDb {
         );
         out.memory_enabled = memory_enabled_from_kv(&kv);
         out.embedding = embedding_config_from_kv(&kv);
+        out.subagent_enabled = subagent_enabled_from_kv(&kv);
+        out.subagent_max_depth = crate::protocol::clamp_subagent_depth(
+            kv.get("subagent_max_depth")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_MAX_DEPTH),
+        );
+        out.subagent_timeout_secs = crate::protocol::clamp_subagent_timeout_secs(
+            kv.get("subagent_timeout_secs")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_TIMEOUT_SECS),
+        );
+        out.subagent_max_concurrency = crate::protocol::clamp_subagent_concurrency(
+            kv.get("subagent_max_concurrency")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_MAX_CONCURRENCY),
+        );
         Ok(out)
     }
 
@@ -1464,6 +1505,22 @@ impl GlobalDb {
                 .unwrap_or_else(|| "r".to_string()),
             memory_enabled: memory_enabled_from_kv(&kv),
             embedding: embedding_config_from_kv(&kv),
+            subagent_enabled: subagent_enabled_from_kv(&kv),
+            subagent_max_depth: crate::protocol::clamp_subagent_depth(
+                kv.get("subagent_max_depth")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_MAX_DEPTH),
+            ),
+            subagent_timeout_secs: crate::protocol::clamp_subagent_timeout_secs(
+                kv.get("subagent_timeout_secs")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_TIMEOUT_SECS),
+            ),
+            subagent_max_concurrency: crate::protocol::clamp_subagent_concurrency(
+                kv.get("subagent_max_concurrency")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_MAX_CONCURRENCY),
+            ),
         })
     }
 

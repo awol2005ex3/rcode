@@ -21,7 +21,7 @@
   - rpi-tools 1.1.0 **不再导出独立的 `grep` / `find` / `ls` 工具**，别再从它 import；用 `agent/lookup_tools.rs` 里自带的那份。`edit` 也已换成自写的 `agent/edit_tool.rs`。
 - 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `roles` / `config` / `session_owner` / `memory` / 托管能力表 + 每工作区 `session` / `events` / `messages` / `memory` / `handoff` / 工作区能力表 / 评测四表（`bench_dataset` / `bench_case` / `bench_run` / `bench_result`）。状态外置（压缩交接记录）也走表，不落散文件。
 - 前端保持零构建：原生 JS + CSS，不引入框架、打包器、CDN、npm 依赖。
-- `.agents/skills` 与 `.agents/mcp.json` 是**数据驱动的能力**（提示词片段 + 工具），不是代码插件：不允许注册扩展点、动态加载库或执行技能文件里的代码。`mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍只在 SQLite，不得把两者混成一套存储。
+- `.agents/skills` 与 `.agents/mcp.json` 是**数据驱动的能力**（提示词片段 + 工具），不是代码插件：不允许注册扩展点、动态加载库或执行技能文件里的代码。`.agents/subagents/*.md` 同理，是子 agent 的**定义**（角色提示词 + 可选模型 / 工具白名单），仍然只是数据，不是插件。`mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍只在 SQLite，不得把两者混成一套存储。
 
 ## 3. 分层与模块职责
 
@@ -35,6 +35,7 @@
              |                                    WorkspaceDb <ws>/.rcode/workspace.sqlite
      agent/capabilities.rs (装配)     storage/events.rs (EventBus / ApprovalBroker / QuestionBroker / ToolTimings)
      agent/interaction.rs (内置交互工具: todo_write / ask_user_question)
+     agent/subagent.rs (子 agent 委派: subagent 工具)
      agent/memory.rs (记忆三工具) ── memory_embedding.rs (语义向量)
      bench/ (评测: dataset·runner·judge·snapshot·export，见第 3 节表)
         |          |                      ^
@@ -67,6 +68,7 @@
 | `agent/lookup_tools.rs` | 自带的 `grep` / `find` / `ls`（rpi-tools 1.1.0 已移除这些导出） | 业务语义 |
 | `agent/edit_tool.rs` / `edit_diff_util.rs` | 自写 `edit` 工具（行区间、`expectedOccurrences`、失败诊断）与 diff 辅助 | 审批、HTTP |
 | `agent/interaction.rs` | 内置 `todo_write` / `ask_user_question`：事件广播 + 提问等待（经 QuestionBroker） | 会话状态、UI |
+| `agent/subagent.rs` | 子 agent 委派：`.agents/subagents/*.md` 定义发现、`subagent` 工具（同步等子 agent 跑完）、子会话建立与审批转发 | 事件映射（复用 `session.rs` 的 `map_agent_event`）、会话 CRUD |
 | `agent/memory.rs` / `memory_embedding.rs` | 记忆三工具与两个作用域；语义向量检索（失败退化为关键词） | 会话状态、UI |
 | `agent/skills.rs` | `.agents/skills` 发现、frontmatter 解析、`load_skill` 工具 | MCP、网络 |
 | `agent/mcp.rs` | `.agents/mcp.json` 解析、stdio/HTTP JSON-RPC 客户端、MCP 工具适配 | 会话状态、UI |
@@ -128,6 +130,7 @@
 44. **分支只能锚在已完成轮次**：`POST /api/sessions/{id}/fork` 的 `at_seq` 必须是 `agent_end` 事件（缺省取最近一次），复制 `messages` 时按最近一条 `compaction` 事件截断，源会话与事件流都不改。
 45. **沙箱只在 Linux，且不要用 `pre_exec`**：Landlock 通过自身隐藏子命令 `__rcode_sandbox_exec` 自重启后 `exec` 真实 shell（多线程进程里 `pre_exec` 有死锁风险）；`RCODE_SANDBOX` 未设=尝试+降级、`on`=fail-closed、`off`=关闭，降级必须打警告而不是静默。Windows / macOS 分支直接返回"不启用"，别在那边引入平台依赖。
 46. **评测运行必须串行、单例有硬超时、工具自动批准**：`bench::runner` 每个（模型 × 变体）组合是一条独立 `bench_run`，批次在后台任务里**按序执行**（两个原因：并行会抢 provider 限流扭曲耗时；变体 pin 会改工作区级能力状态必须互斥）。每个用例新建干净会话（标题带 `[bench]` 前缀、auth 开启时 `claim_session` 归属发起人），`cfg.auto_approve = true` 后跑 prompt，`tokio::time::timeout(CASE_TIMEOUT = 15 分钟)` 到点 `cancel()` 并记失败，绝不能让单个用例挂死整个批次。变体 pin 用快照恢复点回滚：恢复按**内容指纹**（FNV-1a 64 位）找“内容相同的最新版本”，不要改成按版本号回退——rollback API 是追加新版本行，版本号无法指回；应用失败只记 `tracing::error` 并继续跑（快照里如实记录实际状态），恢复失败逐条记警告不中断。判分取最后一条助手文本消息；`passed=NULL` 表示待人工，不算失败。
+47. **子 agent 是同步委派、独立会话、审批回父会话**：`subagent` 工具**等子 agent 跑完**再把结论作为 tool result 交回同一轮（`rpi-agent` 的工具批次本身并发执行，父 agent 一条消息里发起多个委派仍然并行）；不要改成「立即返回 started subagent <name>、稍后再唤醒父 agent」——rcode 的会话一次 prompt 只有一轮 run，再唤醒需要额外的注入通道。子 agent 必须是**独立会话**（落库、可回放），事件写在它自己的 `EventBus` 上；只有审批事件转发到父会话（共享 `ApprovalBroker`），否则子 agent 的写文件 / 执行命令会卡在没人能批的状态。子 agent **不继承父 agent 的对话历史**，需要的信息由 `task` / `context` 参数显式交代；子 agent 内部不加载 MCP / 技能（每次握手都要起子进程），也不给 `todo_write` / `ask_user_question`（它们的等待会打在错误的会话上）。委派深度由 `subagent_max_depth` 控制，子 agent 只有在深度预算允许时才拿到 `subagent` 工具。
 
 ### 4.1 SQLite 表结构速查
 
@@ -188,6 +191,7 @@
 - **改 `faux` 演示**：`demo_steps` 里每个 `FauxStep` 对应一次 `stream_simple` 调用（一次工具回合 = 一步），改动步数要确认最后一轮仍是文本回复，否则 Agent 可能不停调用工具；每次 prompt 前会 `script.set_responses(...)` 重置共享队列。
 - **改压缩兜底**：`agent/session.rs` 里四层（`mask_observations` → `summarize_region` → `hard_truncate` → handoff）各自是独立纯函数，尽量保持本地层不依赖模型调用；改阈值先动 `MIN_SUMMARY_GAIN` / `MAX_CONSECUTIVE_COMPACTION_FAILURES` / `HARD_KEEP_RECENT_MESSAGES` 这几个常量。新增一层时记得同步 `CompactionStrategy`（`as_str()` 与 `compaction_strategy_label()`）、`compaction` 事件的 `strategy` 字段、README 的压缩章节，以及 `storage/store.rs` 的 `handoff` 表（若需要新的落库字段）。**不要**把交接记录改成写文件。
 - **改记忆**：`agent/memory.rs` 负责三工具与作用域路由，`agent/memory_embedding.rs` 只负责向量；检索失败必须退化为 `store.rs` 里的关键词打分，不要把向量服务变成硬依赖。新增记忆事件按第 6 节清单同步 `EVENT_KINDS` 与 `applyEvent`。
+- **改子 agent**：`agent/subagent.rs` 管三件事——定义发现（frontmatter 复用 `skills::split_frontmatter`，工作区覆盖用户目录）、委派工具、子会话与审批转发。新增委派事件要同步 `web/core/core.js` 的 `EVENT_KINDS`、`web/render/transcript.js` 的 `applyEvent` 与 README 事件表（漏一项就是「后端发了但界面没反应」）。改「子 agent 能用哪些工具」时要同时看 `tools.rs::needs_approval` 与审批转发链路：子 agent 的工具集合默认与父 agent 相同，敏感工具的审批会转发到父会话，子进程没人批就会卡死。
 - **改技能 / MCP**：`agent/skills.rs` 只做发现与解析（`split_frontmatter` 是极简实现，只取标量字符串和 `>` / `|` 折叠值，别为两个键引入 YAML 依赖）；`agent/mcp.rs` 做配置解析、两种 transport 的 JSON-RPC 和工具适配；`agent/capabilities.rs` 做装配与静态报告。新增 transport 要保持 `Client::request(method, params, expect, timeout)` 单一入口，并同步 `configs_view` 的脱敏视图与 README 支持矩阵。新增能力工具必须明确 `wrap_tool` 的 `force_approval`，且系统提示词片段要追加到 `cfg.system_prompt` 之后——用户自定义提示词不能丢掉能力目录。新增事件按第 6 节清单同步前端。
 - **改评测模块**：`src/bench/` 五个文件各司其职——`dataset.rs` 只管 xlsx 解析（`calamine`；判分方式归一化在 `normalize_judge`，新判分方式要同时改 `judge.rs`）、`runner.rs` 管调度与执行（批次必须串行、单例 `CASE_TIMEOUT` 15 分钟、`auto_approve=true`，见不变量 46）、`judge.rs` 管四种判分（异常转人工，返回 `passed=None`）、`snapshot.rs` 管能力快照与版本 pin（恢复点按内容指纹定位）、`export.rs` 管 xlsx 报告（`rust_xlsxwriter`）。数据表与 CRUD 在 `store.rs`（`bench_*` 方法与四张建表语句；老库列变更靠 `ensure_bench_run_columns` / `ensure_bench_usage_columns`）。接口在 `api.rs` 的 `bench_*` handler。新增 `bench_run` / `bench_result` 字段时必须同步加进对应的 `ensure_bench_*_columns` 老库补列逻辑，否则旧工作区库打开即报错。评测会话走完整 `Session` 生命周期，改动会话/压缩/审批逻辑时要确认评测路径不受影响。
 

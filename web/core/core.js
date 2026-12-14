@@ -18,6 +18,10 @@ const EVENT_KINDS = [
   // applyEvent(), leaving the timeline silent even though the backend logged
   // the event to the `events` table.
   'memory_saved', 'memory_recalled', 'memory_deleted',
+  // Sub-agent delegation: the parent transcript shows a summary card for the
+  // child session. Both kinds must be listed here or the SSE subscription
+  // never forwards them.
+  'subagent_started', 'subagent_finished',
 ];
 
 const EMPTY_HTML = `
@@ -41,6 +45,9 @@ const S = {
   // Structured interaction state, driven by the event stream so replay works.
   // `todos` is the latest checklist; `questions` maps request_id -> card node.
   todos: [], todoCard: null, questions: new Map(),
+  // Sub-agent summary cards: run_id -> card node. The child itself is a real
+  // session, reachable from the card.
+  subagents: new Map(),
   // Trajectory trace: every transcript-worthy event (user / assistant / thinking
   // / tool / context) in order, plus a seq -> trace-index map for in-place updates.
   // Kept separate from S.tools (which stays tool-only, feeding the badge).

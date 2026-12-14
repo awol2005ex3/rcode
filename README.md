@@ -25,6 +25,7 @@
 | 真实模型 / 离线演示 | `faux` 脚本化 provider 无需密钥即可跑通全流程；`openai` 兼容协议可接任意 OpenAI 兼容服务 |
 | 多模型 / 多工作区 | 模型和工作区都可在设置里配置多条并随时切换；会话按工作区分组展示 |
 | 技能（Skills） | 发现 `<工作区>/.agents/skills` 与 `<用户目录>/.agents/skills` 下的 `SKILL.md`；系统提示词只放名称与描述清单，模型用只读 `load_skill` 工具按需取回正文 |
+| 子 Agent 委派 | 模型用内置 `subagent` 工具把独立子任务交给子 agent：子 agent 用**全新上下文**、跑在**独立会话**里（可在会话列表打开、回放、导出），父会话只收到一张摘要卡片；同一轮里多个互不依赖的委派**并发执行**；子 agent 的敏感操作（写文件 / 执行命令）仍在**父会话**里等用户批准。类型来自内置「通用研究员」与 `.agents/subagents/*.md`（frontmatter 指定 `name` / `description` / `model` / `tools`，正文即系统提示词） |
 | MCP 工具 | 读取两处 `.agents/mcp.json`，连接 stdio / Streamable HTTP server，把 `tools/list` 的每个工具映射成带 `mcp_` 前缀、走审批门的 Agent 工具 |
 | 消息渲染 | 助手消息支持 Markdown 渲染（标题 / 列表 / 表格 / 引用 / 代码块 / 任务列表 / 链接 / 图片 / 分隔线，默认转义防 XSS）；推理过程在消息流中以可折叠的「思考过程」块实时输出（纯文本，不按 Markdown 解析），完成后自动收起；` ```mermaid ` 代码块通过内嵌的官方 Mermaid 库（本地、按需懒加载、无运行时 CDN）渲染成图表；表格带「导出 Excel」按钮（零依赖生成 `.xlsx`，表头样式 / 列宽 / 数值识别） |
 | 会话导出 | 顶栏「导出」按钮把当前会话下载为 Markdown 文件：用户消息引用块、最终回复正文，中间的助手说明与工具调用/结果折叠进 `<details>`；数据来自 `messages` 表（Agent 的真实上下文），运行中会话导出已提交的部分 |
@@ -235,14 +236,14 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 ## 技能与 MCP（`.agents` 目录）
 
-除 SQLite 里的模型/工作区配置外，Agent 还能从磁盘上的 `.agents` 目录获得两类**数据驱动的能力**。它们不是插件：不注册代码扩展点、不动态加载库，只是「系统提示词片段 + 工具」，且只在 `AgentBuilder` 构建时注入。
+除 SQLite 里的模型/工作区配置外，Agent 还能从磁盘上的 `.agents` 目录获得三类**数据驱动的能力**（技能 / MCP / 子 Agent 定义）。它们不是插件：不注册代码扩展点、不动态加载库，只是「系统提示词片段 + 工具」，且只在 `AgentBuilder` 构建时注入。
 
 扫描两个根目录，**工作区覆盖同名用户级配置**：
 
-| 来源 | 技能 | MCP 配置 |
-| --- | --- | --- |
-| `<操作系统用户目录>/.agents/` | `skills/<name>/SKILL.md`（也接受 `skills/<name>.md`） | `mcp.json` |
-| `<工作区>/.agents/` | 同上 | 同上 |
+| 来源 | 技能 | MCP 配置 | 子 Agent 定义 |
+| --- | --- | --- | --- |
+| `<操作系统用户目录>/.agents/` | `skills/<name>/SKILL.md`（也接受 `skills/<name>.md`） | `mcp.json` | `subagents/<name>.md` |
+| `<工作区>/.agents/` | 同上 | 同上 | 同上 |
 
 `.agents/mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍全部在 SQLite、不写回该文件；`GET /api/settings` 也不返回它的内容。
 
@@ -260,6 +261,22 @@ description: >
 ```
 
 系统提示词只注入 `name` + `description` 清单（最多 80 条、每条描述截断 220 字），正文留在磁盘上。模型判断任务匹配后调用只读工具 `load_skill {"name":"ponytail"}` 取回正文和技能目录内文件清单，再用 `load_skill {"name":"...","file":"..."}` 读取附带参考文件（`file` 走路径安全检查，拒绝绝对路径与 `..`）。技能无副作用，不需要审批。
+
+### 子 Agent
+
+`subagents/<name>.md` 定义一种子 agent，frontmatter 给元信息，正文就是它的系统提示词：
+
+```markdown
+---
+name: reviewer
+description: 代码审查员，专注找 bug 与边界条件
+model: deepseek-chat         # 可选：models 表的 id 或 model_id，省略则继承父 agent 的模型
+tools: read, grep, find, ls  # 可选：工具白名单，省略则继承父 agent 的全量内置工具
+---
+（正文：这个子 agent 的角色设定与工作方式）
+```
+
+系统提示词里只注入 `name` + `description` 清单，模型调用 `subagent {"type": "reviewer", "task": "..."}` 时才真正展开。内置一个通用 `researcher` 类型（没有角色设定，专注把一个子任务查清楚）。子 agent 的运行是一条独立会话，事件与消息都落在它自己的库里，父会话只留摘要。
 
 ### MCP
 
@@ -424,6 +441,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | `agents_loaded` | capabilities（Agent 构建时） | `skills`, `mcp_tools`, `mcp_servers`（含连接状态/错误）, `errors` |
 | `compaction` | session（自动压缩成功时） | `compacted`, `before_tokens`, `after_tokens`, `strategy`（`mask` / `summary` / `truncate` / `handoff`）, `handoff_id`（仅 handoff 层有值）（结构化记录，供上下文统计面板读取；同一时刻另有一条人类可读的 `status`） |
 | `forked` | api（会话分支） | `from`（源会话 id）, `title`, `at_seq`, `messages`（复制进新会话的消息条数） |
+| `subagent_started` / `subagent_finished` | subagent 工具 | `subagent_started`: `run_id`, `name`, `description`, `task`, `depth`；`subagent_finished`: `run_id`, `name`, `ok`, `reason`, `session_id`（子会话 id）, `title`, `duration_ms`, `tool_calls`, `summary`。两条都必须在 `EVENT_KINDS` 里注册，否则父会话看不到子 agent 卡片 |
 | `memory_saved` / `memory_recalled` / `memory_deleted` | memory 工具 / session 自动召回与总结 | `memory_saved`: `saved[{id,title,kind,content}]`；`memory_recalled`: `count`, `titles`；`memory_deleted`: `id`。三条都必须在 `EVENT_KINDS` 里注册，否则时间线收不到 |
 
 新增事件的完整改动清单见 [AGENTS.md](AGENTS.md)。
@@ -450,6 +468,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 - 设置面板是「整份列表提交」，多标签页同时保存会互相覆盖；改工作区路径后旧会话仍绑定创建时的路径。
 - 旧的 `config.json` / `sessions/` 数据不自动迁移，首次建库从空开始。
 - MCP 只接 stdio 与 Streamable HTTP 的 `tools/list` / `tools/call`；不支持旧版 HTTP+SSE，也未实现 resources / prompts / sampling。
+- 子 agent 目前只有「全新上下文」一种委派形态：不继承父 agent 的对话历史（需要的信息由 `task` / `context` 参数显式交代），子 agent 内部不加载 MCP / 技能能力，委派深度实际只到 1 层；子 agent 的会话与父会话同工作区、同库，删除会话时各自独立。
 - `.agents` 能力按会话缓存：每个会话各自与 MCP server 握手，多个会话会各自启动 stdio 子进程；改动配置后需在「能力」面板重新加载。
 - 评测运行按「请求时刻」钉住模型与角色：运行中改设置不影响已创建的运行，但变体能力 pin 是**工作区级**的，pin 期间该工作区其它会话也会加载被切换的技能/MCP 版本（runner 串行执行 + 跑完自动恢复就是为此设计，请勿在同一工作区并发跑评测）。人工判分只记录通过/未通过与备注，不会重跑用例；计数口径是 `done = 全部已跑用例`、`failed = 判未通过`，待人工（`passed=NULL`）算进 `done` 但不算失败。
 

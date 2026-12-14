@@ -150,6 +150,15 @@ pub struct AppConfig {
     /// (so the user can switch between different embedding backends) and the
     /// active one. Designed to be reused by future RAG features, not just memory.
     pub embedding: EmbeddingConfig,
+    /// Master switch for the sub-agent (delegation) tool.
+    pub subagent_enabled: bool,
+    /// Maximum delegation depth: `1` = the agent may spawn children, children
+    /// may not delegate further.
+    pub subagent_max_depth: u32,
+    /// Hard timeout (seconds) for one child run.
+    pub subagent_timeout_secs: u64,
+    /// Maximum number of children running at the same time (process-wide).
+    pub subagent_max_concurrency: usize,
 }
 
 /// A single embedding backend. Different models may return different vector
@@ -233,6 +242,10 @@ impl Default for AppConfig {
             https_proxy: String::new(),
             memory_enabled: true,
             embedding: EmbeddingConfig::default(),
+            subagent_enabled: true,
+            subagent_max_depth: DEFAULT_SUBAGENT_MAX_DEPTH,
+            subagent_timeout_secs: DEFAULT_SUBAGENT_TIMEOUT_SECS,
+            subagent_max_concurrency: DEFAULT_SUBAGENT_MAX_CONCURRENCY,
         }
     }
 }
@@ -248,6 +261,13 @@ pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 pub const MIN_MAX_TOKENS: u32 = 256;
 pub const MAX_MAX_TOKENS: u32 = 200_000;
 pub const MAX_RETRY_MAX_ATTEMPTS: u32 = 20;
+/// Sub-agent delegation defaults: one level deep, ten minutes per child.
+pub const DEFAULT_SUBAGENT_MAX_DEPTH: u32 = 1;
+pub const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_SUBAGENT_MAX_CONCURRENCY: usize = 4;
+pub const MAX_SUBAGENT_MAX_DEPTH: u32 = 4;
+pub const MAX_SUBAGENT_TIMEOUT_SECS: u64 = 3600;
+pub const MAX_SUBAGENT_MAX_CONCURRENCY: usize = 16;
 /// Defaults mirroring dsh compaction-basic: trigger at 80% of the window,
 /// keep the most recent 16% verbatim.
 pub const DEFAULT_COMPACTION_THRESHOLD_RATIO: f64 = 0.8;
@@ -282,6 +302,29 @@ pub fn clamp_max_tokens(value: u32) -> u32 {
         DEFAULT_MAX_TOKENS
     } else {
         value.clamp(MIN_MAX_TOKENS, MAX_MAX_TOKENS)
+    }
+}
+
+/// Delegation depth. `0` disables delegation entirely.
+pub fn clamp_subagent_depth(value: u32) -> u32 {
+    value.min(MAX_SUBAGENT_MAX_DEPTH)
+}
+
+/// Per-child timeout. `0` means "use default".
+pub fn clamp_subagent_timeout_secs(value: u64) -> u64 {
+    if value == 0 {
+        DEFAULT_SUBAGENT_TIMEOUT_SECS
+    } else {
+        value.clamp(30, MAX_SUBAGENT_TIMEOUT_SECS)
+    }
+}
+
+/// Concurrent children. `0` means "use default".
+pub fn clamp_subagent_concurrency(value: usize) -> usize {
+    if value == 0 {
+        DEFAULT_SUBAGENT_MAX_CONCURRENCY
+    } else {
+        value.clamp(1, MAX_SUBAGENT_MAX_CONCURRENCY)
     }
 }
 
@@ -636,6 +679,15 @@ pub struct ConfigPatch {
     /// wholesale (model list, active model, master switch).
     #[serde(default)]
     pub embedding: Option<EmbeddingConfig>,
+    /// Sub-agent delegation settings (`None` keeps the current value).
+    #[serde(default)]
+    pub subagent_enabled: Option<bool>,
+    #[serde(default)]
+    pub subagent_max_depth: Option<u32>,
+    #[serde(default)]
+    pub subagent_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub subagent_max_concurrency: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1041,6 +1093,12 @@ pub struct SettingsView {
     pub memory_enabled: bool,
     /// Embedding subsystem config (models, active model, master switch).
     pub embedding: EmbeddingConfig,
+    /// Sub-agent delegation: master switch, depth budget, per-child timeout and
+    /// the process-wide concurrency limit.
+    pub subagent_enabled: bool,
+    pub subagent_max_depth: u32,
+    pub subagent_timeout_secs: u64,
+    pub subagent_max_concurrency: usize,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -1086,4 +1144,13 @@ pub struct SettingsPatch {
     /// wholesale (model list, active model, master switch).
     #[serde(default)]
     pub embedding: Option<EmbeddingConfig>,
+    /// Sub-agent delegation settings (`None` keeps the current value).
+    #[serde(default)]
+    pub subagent_enabled: Option<bool>,
+    #[serde(default)]
+    pub subagent_max_depth: Option<u32>,
+    #[serde(default)]
+    pub subagent_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub subagent_max_concurrency: Option<usize>,
 }
