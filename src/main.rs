@@ -24,6 +24,7 @@
 // and `pub use workspace::workspace` would fight over the same root name.
 
 mod agent;
+mod bench;
 mod server;
 mod storage;
 
@@ -45,6 +46,7 @@ mod context_stats_dir;
 pub use agent::{
     capabilities, edit_diff_util, edit_tool, faux, interaction, mcp, session, skills, tools,
 };
+pub use bench::{dataset, export as bench_export, judge, runner};
 pub use export_dir::export;
 pub use sandbox_dir::sandbox;
 pub use server::{api, auth, plugins};

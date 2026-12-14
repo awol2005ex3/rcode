@@ -274,6 +274,17 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/capabilities/workspace/{kind}/{id}/rollback", axum::routing::post(workspace_cap_rollback))
         .route("/api/plugins", get(get_plugins))
         .route("/api/plugins/asset", get(get_plugin_asset))
+        // benchmark evaluation
+        .route("/api/bench/datasets", get(bench_datasets).post(bench_dataset_upload))
+        .route("/api/bench/datasets/{id}", get(bench_dataset_detail).delete(bench_dataset_delete))
+        .route("/api/bench/datasets/{id}/export", get(bench_dataset_export))
+        .route("/api/bench/datasets/template", get(bench_dataset_template))
+        .route("/api/bench/runs", get(bench_runs).post(bench_run_start))
+        .route("/api/bench/runs/{id}", get(bench_run_detail).delete(bench_run_delete))
+        .route("/api/bench/runs/{id}/export", get(bench_run_export))
+        .route("/api/bench/results/{id}", axum::routing::patch(bench_result_manual))
+        .route("/api/bench/compare", axum::routing::post(bench_compare))
+        .route("/api/bench/models", get(bench_models))
         .route(
             "/api/workspaces/{id}/activate",
             axum::routing::post(activate_workspace),
@@ -3815,4 +3826,365 @@ async fn git_discard(
     // Reject absolute paths and `..`.
     crate::workspace::safe_join(&workspace, &body.path)?;
     Ok(Json(crate::git::discard(&workspace, &body.path).await?))
+}
+// ---------------------------------------------------------------------------
+// benchmark evaluation
+// ---------------------------------------------------------------------------
+
+const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+#[derive(serde::Deserialize)]
+struct BenchUploadRequest {
+    name: Option<String>,
+    filename: String,
+    /// Base64-encoded .xlsx bytes (frontend reads the file via FileReader).
+    data_b64: String,
+}
+
+async fn bench_datasets(
+    State(state): State<SharedState>, user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    Ok(Json(json!({ "datasets": db.bench_dataset_list()? })))
+}
+
+async fn bench_dataset_upload(
+    State(state): State<SharedState>, user: CurrentUser,
+    Json(req): Json<BenchUploadRequest>,
+) -> Result<Json<Value>, ApiError> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(req.data_b64.as_bytes())
+        .map_err(|e| ApiError::bad(anyhow!("base64 解码失败：{e}")))?;
+    // A dataset is a structured table, not a payload dump: 16 MiB is far
+    // beyond any reasonable case sheet.
+    if raw.len() > 16 * 1024 * 1024 {
+        return Err(ApiError::bad(anyhow!("文件过大（上限 16 MiB）")));
+    }
+    let cases = crate::bench::dataset::parse_xlsx(&raw)?;
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let name = req
+        .name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| req.filename.trim_end_matches(".xlsx").to_string());
+    let id = crate::bench::dataset::import(&db, &name, &req.filename, cases)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn bench_dataset_detail(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let dataset = db
+        .bench_dataset_list()?
+        .into_iter()
+        .find(|d| d.id == id)
+        .ok_or_else(|| ApiError::bad(anyhow!("数据集不存在：{id}")))?;
+    let cases = db.bench_dataset_cases(&id)?;
+    Ok(Json(json!({ "dataset": dataset, "cases": cases })))
+}
+
+async fn bench_dataset_template() -> Result<Response, ApiError> {
+    let bytes = crate::bench::export::dataset_template()?;
+    Ok(xlsx_response(bytes, "评测集模板.xlsx"))
+}
+
+async fn bench_dataset_export(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let dataset = db
+        .bench_dataset_list()?
+        .into_iter()
+        .find(|d| d.id == id)
+        .ok_or_else(|| ApiError::bad(anyhow!("数据集不存在：{id}")))?;
+    let cases = db.bench_dataset_cases(&id)?;
+    let bytes = crate::bench::export::dataset_report(&cases)?;
+    Ok(xlsx_response(bytes, &format!("评测集-{}.xlsx", dataset.name)))
+}
+
+fn xlsx_response(bytes: Vec<u8>, filename: &str) -> Response {
+    let stem = filename.trim_end_matches(".xlsx");
+    let (ascii, encoded) = crate::export::content_disposition(stem);
+    let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}.xlsx");
+    (
+        [
+            (CONTENT_TYPE, XLSX_MIME),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn bench_dataset_delete(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    Ok(Json(json!({ "ok": db.bench_dataset_delete(&id)? })))
+}
+
+async fn bench_runs(
+    State(state): State<SharedState>, user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    Ok(Json(json!({ "runs": db.bench_run_list()? })))
+}
+
+#[derive(serde::Deserialize)]
+struct BenchRunStartRequest {
+    dataset_id: String,
+    name: Option<String>,
+    /// Registry ids to evaluate; empty = the caller's currently active model.
+    #[serde(default)]
+    model_ids: Vec<String>,
+}
+
+async fn bench_run_start(
+    State(state): State<SharedState>, user: CurrentUser,
+    Json(req): Json<BenchRunStartRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let picks = req
+        .model_ids
+        .into_iter()
+        .map(|id| crate::bench::runner::ModelPick { registry_id: id })
+        .collect();
+    let ids = crate::bench::runner::start_batch(state, user.0, &req.dataset_id, picks, req.name).await?;
+    Ok(Json(json!({ "ids": ids })))
+}
+
+/// Selectable models for the run dialog (registry entries only — API keys are
+/// never returned to the browser).
+async fn bench_models(
+    State(state): State<SharedState>, user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = state.effective_config_for(&user.0).await?;
+    let models: Vec<Value> = state
+        .global
+        .models()?
+        .into_iter()
+        .filter(|m| m.enabled)
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "name": m.name,
+                "provider": m.provider,
+                "model_id": m.model_id,
+                "active": m.model_id == cfg.model_id && m.provider == cfg.provider,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "models": models, "active": { "model": cfg.model_id, "provider": cfg.provider } })))
+}
+
+/// One joined result row for the detail API / report builder.
+type ReportRow = crate::bench::export::ReportRow;
+
+fn join_report_rows(
+    db: &WorkspaceDb,
+    dataset_id: &str,
+    results: Vec<crate::store::BenchResultRow>,
+) -> Vec<ReportRow> {
+    let names: std::collections::HashMap<String, (String, String)> = db
+        .bench_dataset_cases(dataset_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, (c.name, c.expected)))
+        .collect();
+    results
+        .into_iter()
+        .map(|result| {
+            let (case_name, expected) = names
+                .get(&result.case_id)
+                .cloned()
+                .unwrap_or_else(|| (result.case_id.clone(), String::new()));
+            ReportRow { result, case_name, expected }
+        })
+        .collect()
+}
+
+fn report_rows_to_json(rows: &[ReportRow]) -> Vec<Value> {
+    rows.iter()
+        .map(|r| {
+            json!({
+                "id": r.result.id,
+                "case_id": r.result.case_id,
+                "case_name": r.case_name,
+                "seq": r.result.seq,
+                "session_id": r.result.session_id,
+                "answer": r.result.answer,
+                "judge": r.result.judge,
+                "passed": r.result.passed,
+                "detail": r.result.detail,
+                "manual_note": r.result.manual_note,
+                "duration_ms": r.result.duration_ms,
+                "usage": r.result.usage,
+                "expected": r.expected,
+            })
+        })
+        .collect()
+}
+
+async fn bench_run_detail(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let run = db
+        .bench_run_get(&id)?
+        .ok_or_else(|| ApiError::bad(anyhow!("运行不存在：{id}")))?;
+    let results = db.bench_result_list(&id)?;
+    let rows = join_report_rows(&db, &run.dataset_id, results);
+    Ok(Json(json!({ "run": run, "results": report_rows_to_json(&rows) })))
+}
+
+async fn bench_run_delete(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    Ok(Json(json!({ "ok": db.bench_run_delete(&id)? })))
+}
+
+async fn bench_run_export(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let run = db
+        .bench_run_get(&id)?
+        .ok_or_else(|| ApiError::bad(anyhow!("运行不存在：{id}")))?;
+    let results = db.bench_result_list(&id)?;
+    let rows = join_report_rows(&db, &run.dataset_id, results);
+    let bytes = crate::bench::export::run_report(&run, &rows)?;
+    let (ascii, encoded) = crate::export::content_disposition(&format!("评测报告-{}", run.name));
+    let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}.xlsx");
+    Ok((
+        [
+            (CONTENT_TYPE, XLSX_MIME),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct BenchCompareRequest {
+    run_ids: Vec<String>,
+    /// When true, return the aggregated comparison as JSON instead of a file.
+    #[serde(default)]
+    preview: bool,
+}
+
+async fn bench_compare(
+    State(state): State<SharedState>, user: CurrentUser,
+    Json(req): Json<BenchCompareRequest>,
+) -> Result<Response, ApiError> {
+    // In-page preview mode: return the aggregated comparison as JSON.
+    if req.preview {
+        if req.run_ids.is_empty() {
+            return Err(ApiError::bad(anyhow!("请至少选择一个运行")));
+        }
+        let (_, db) = state.workspace_db_for(&user.0).await?;
+        let mut summary = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut matrix: Vec<Value> = Vec::new();
+        for id in &req.run_ids {
+            let run = db
+                .bench_run_get(id)?
+                .ok_or_else(|| ApiError::bad(anyhow!("运行不存在：{id}")))?;
+            let results = db.bench_result_list(id)?;
+            let rows = join_report_rows(&db, &run.dataset_id, results);
+            let cfg: Value = serde_json::from_str(&run.config_json).unwrap_or(Value::Null);
+            let (mut tokens, mut dur, mut tools, mut usage_reported) = (0i64, 0i64, 0i64, 0i64);
+            for row in &rows {
+                let u = row.result.usage;
+                tokens += u.total_tokens;
+                dur += row.result.duration_ms;
+                tools += u.tool_calls;
+                if u.reported {
+                    usage_reported += 1;
+                }
+            }
+            let n = rows.len().max(1) as f64;
+            summary.push(json!({
+                "run_id": run.id,
+                "name": run.name,
+                "model": cfg.get("model_name").and_then(|v| v.as_str()).unwrap_or_else(|| cfg.get("model").and_then(|v| v.as_str()).unwrap_or("-")),
+                "model_id": cfg.get("model").and_then(|v| v.as_str()).unwrap_or("-"),
+                "role": cfg.get("role").and_then(|v| v.as_str()).unwrap_or("-"),
+                "status": run.status,
+                "total": run.total,
+                "done": run.done,
+                "passed": run.passed,
+                "failed": run.failed,
+                "pending": (run.done - run.passed - run.failed).max(0),
+                "pass_rate": if run.done > 0 { run.passed as f64 / run.done as f64 } else { 0.0 },
+                "total_tokens": tokens,
+                "avg_tokens": (tokens as f64 / n).round() as i64,
+                "avg_duration_ms": (dur as f64 / n).round() as i64,
+                "tool_calls": tools,
+                "usage_coverage": usage_reported,
+            }));
+            for row in &rows {
+                if !names.contains(&row.case_name) {
+                    names.push(row.case_name.clone());
+                }
+            }
+            matrix.push(json!({
+                "run_id": run.id,
+                "cells": rows.iter().map(|r| json!({
+                    "case": r.case_name,
+                    "passed": r.result.passed,
+                    "tokens": r.result.usage.total_tokens,
+                    "duration_ms": r.result.duration_ms,
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        return Ok(Json(json!({ "runs": summary, "case_names": names, "matrix": matrix })).into_response());
+    }
+    if req.run_ids.len() < 2 {
+        return Err(ApiError::bad(anyhow!("至少选择两个运行进行对比")));
+    }
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let mut runs = Vec::new();
+    for id in &req.run_ids {
+        let run = db
+            .bench_run_get(id)?
+            .ok_or_else(|| ApiError::bad(anyhow!("运行不存在：{id}")))?;
+        let results = db.bench_result_list(id)?;
+        let rows = join_report_rows(&db, &run.dataset_id, results);
+        runs.push((run, rows));
+    }
+    let bytes = crate::bench::export::compare_report(&runs)?;
+    let (ascii, encoded) = crate::export::content_disposition("评测对比");
+    let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}.xlsx");
+    Ok((
+        [
+            (CONTENT_TYPE, XLSX_MIME),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct BenchManualRequest {
+    passed: bool,
+    note: Option<String>,
+}
+
+async fn bench_result_manual(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<BenchManualRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, db) = state.workspace_db_for(&user.0).await?;
+    let ok = db.bench_result_set_manual(&id, req.passed, req.note.as_deref().unwrap_or(""))?;
+    Ok(Json(json!({ "ok": ok })))
 }

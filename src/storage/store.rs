@@ -156,6 +156,34 @@ fn ensure_memory_embedding_columns(conn: &Connection) -> Result<()> {
 /// `active_version` column. `CREATE TABLE IF NOT EXISTS` cannot add it, so
 /// patch the two tables in place; version tables themselves are covered by the
 /// schema batch above.
+/// `CREATE TABLE IF NOT EXISTS` cannot add the usage columns to a
+/// `bench_result` table created by an earlier build, so add them explicitly.
+fn ensure_bench_usage_columns(conn: &Connection) -> Result<()> {
+    const COLS: [(&str, &str); 7] = [
+        ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("total_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("turns", "INTEGER NOT NULL DEFAULT 0"),
+        ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+        ("usage_reported", "INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (name, decl) in COLS {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('bench_result') WHERE name=?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            conn.execute(&format!("ALTER TABLE bench_result ADD COLUMN {name} {decl}"), [])
+                .with_context(|| format!("add bench_result.{name}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_workspace_capability_columns(conn: &Connection) -> Result<()> {
     for table in ["mcp", "skills"] {
         let has_version: i64 = conn
@@ -1249,6 +1277,25 @@ impl GlobalDb {
         self.effective_config_resolved(true)
     }
 
+    /// The global projection with the model block swapped for one specific
+    /// registry entry. Benchmark runs use this to evaluate any configured
+    /// model without touching the globally active one.
+    pub fn effective_config_with_model(&self, model_registry_id: &str) -> Result<AppConfig> {
+        let model = self
+            .models()?
+            .into_iter()
+            .find(|m| m.id == model_registry_id)
+            .ok_or_else(|| anyhow::anyhow!("模型不存在：{model_registry_id}"))?;
+        let mut out = self.effective_config()?;
+        out.provider = model.provider;
+        out.model_id = model.model_id;
+        out.base_url = model.base_url;
+        out.api_key = model.api_key;
+        out.supports_vision = model.supports_vision;
+        out.reasoning = model.reasoning;
+        Ok(out)
+    }
+
     fn effective_config_resolved(&self, for_regular_user: bool) -> Result<AppConfig> {
         let mut out = AppConfig::default();
         let kv = self.config_map()?;
@@ -2218,6 +2265,67 @@ CREATE TABLE IF NOT EXISTS handoff (
   consumed_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_handoff_created ON handoff(created_at);
+-- Benchmark evaluation module. Datasets hold cases (prompt + expectation +
+-- judge mode); runs snapshot the model/role/capability configuration used and
+-- one result row is written per executed case.
+CREATE TABLE IF NOT EXISTS bench_dataset (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  source_file TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bench_case (
+  id         TEXT PRIMARY KEY,
+  dataset_id TEXT NOT NULL,
+  seq        INTEGER NOT NULL,
+  name       TEXT NOT NULL,
+  prompt     TEXT NOT NULL,
+  expected   TEXT NOT NULL DEFAULT '',
+  judge      TEXT NOT NULL DEFAULT 'manual',
+  note       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_bench_case_dataset ON bench_case(dataset_id, seq);
+CREATE TABLE IF NOT EXISTS bench_run (
+  id                TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  dataset_id        TEXT NOT NULL,
+  dataset_name      TEXT NOT NULL DEFAULT '',
+  status            TEXT NOT NULL DEFAULT 'running',
+  config_json       TEXT NOT NULL DEFAULT '{}',
+  capabilities_json TEXT NOT NULL DEFAULT '{}',
+  created_at        INTEGER NOT NULL,
+  finished_at       INTEGER,
+  total             INTEGER NOT NULL DEFAULT 0,
+  done              INTEGER NOT NULL DEFAULT 0,
+  passed            INTEGER NOT NULL DEFAULT 0,
+  failed            INTEGER NOT NULL DEFAULT 0,
+  error             TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS bench_result (
+  id          TEXT NOT NULL,
+  run_id      TEXT NOT NULL,
+  case_id     TEXT NOT NULL,
+  seq         INTEGER NOT NULL,
+  session_id  TEXT NOT NULL DEFAULT '',
+  answer      TEXT NOT NULL DEFAULT '',
+  judge       TEXT NOT NULL,
+  passed      INTEGER,
+  detail      TEXT NOT NULL DEFAULT '',
+  manual_note TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  -- Provider-reported usage summed over the case transcript. 0 when the
+  -- endpoint sent no usage block; `usage_reported` distinguishes the two.
+  input_tokens      INTEGER NOT NULL DEFAULT 0,
+  output_tokens     INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens      INTEGER NOT NULL DEFAULT 0,
+  turns             INTEGER NOT NULL DEFAULT 0,
+  tool_calls        INTEGER NOT NULL DEFAULT 0,
+  usage_reported    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (run_id, case_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bench_result_run ON bench_result(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_bench_result_id ON bench_result(id);
 "#;
 
 /// One row of the workspace `handoff` table: the externally stored state a
@@ -2235,6 +2343,135 @@ pub struct HandoffRecord {
     pub consumed_at: Option<i64>,
 }
 
+// ---- benchmark evaluation records ----
+
+/// One case parsed from an uploaded dataset, before it gets an id.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BenchCaseDraft {
+    pub name: String,
+    pub prompt: String,
+    pub expected: String,
+    /// contains | regex | exact | manual
+    pub judge: String,
+    pub note: String,
+    pub seq: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BenchDataset {
+    pub id: String,
+    pub name: String,
+    pub source_file: String,
+    pub created_at: i64,
+    pub case_count: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BenchCase {
+    pub id: String,
+    pub dataset_id: String,
+    pub seq: i64,
+    pub name: String,
+    pub prompt: String,
+    pub expected: String,
+    pub judge: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BenchRunNew {
+    pub name: String,
+    pub dataset_id: String,
+    pub dataset_name: String,
+    pub config_json: String,
+    pub capabilities_json: String,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BenchRun {
+    pub id: String,
+    pub name: String,
+    pub dataset_id: String,
+    pub dataset_name: String,
+    pub status: String,
+    pub config_json: String,
+    pub capabilities_json: String,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub total: i64,
+    pub done: i64,
+    pub passed: i64,
+    pub failed: i64,
+    pub error: String,
+}
+
+/// Token / turn statistics summed over the case's transcript. `reported` is
+/// false when the provider never sent a usage block (figures are 0).
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct BenchUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub total_tokens: i64,
+    pub turns: i64,
+    pub tool_calls: i64,
+    pub reported: bool,
+}
+
+pub fn collect_usage(messages: &[AgentMessage]) -> BenchUsage {
+    let mut u = BenchUsage::default();
+    for m in messages {
+        if let AgentMessage::Assistant(a) = m {
+            u.turns += 1;
+            if a.usage.total_tokens > 0 {
+                u.reported = true;
+                u.input_tokens += a.usage.input;
+                u.output_tokens += a.usage.output;
+                u.cache_read_tokens += a.usage.cache_read;
+                u.total_tokens += a.usage.total_tokens;
+            }
+            u.tool_calls += a.content.iter().filter(|c| matches!(c, rpi_ai::Content::ToolCall(_))).count() as i64;
+        }
+    }
+    u
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BenchResultRow {
+    pub id: String,
+    pub run_id: String,
+    pub case_id: String,
+    pub seq: i64,
+    pub session_id: String,
+    pub answer: String,
+    pub judge: String,
+    pub passed: Option<i64>,
+    pub detail: String,
+    pub manual_note: String,
+    pub duration_ms: i64,
+    pub usage: BenchUsage,
+}
+
+fn bench_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BenchRun> {
+    Ok(BenchRun {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        dataset_id: r.get(2)?,
+        dataset_name: r.get(3)?,
+        status: r.get(4)?,
+        config_json: r.get(5)?,
+        capabilities_json: r.get(6)?,
+        created_at: r.get(7)?,
+        finished_at: r.get(8)?,
+        total: r.get(9)?,
+        done: r.get(10)?,
+        passed: r.get(11)?,
+        failed: r.get(12)?,
+        error: r.get(13)?,
+    })
+}
+
 #[derive(Clone)]
 pub struct WorkspaceDb {
     conn: Arc<Mutex<Connection>>,
@@ -2250,6 +2487,7 @@ impl WorkspaceDb {
         conn.execute_batch(SCHEMA_WORKSPACE)?;
         ensure_workspace_capability_columns(&conn)?;
         ensure_memory_embedding_columns(&conn)?;
+        ensure_bench_usage_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -2951,6 +3189,249 @@ impl WorkspaceDb {
     pub fn purge_expired_workspace_memory(&self) -> Result<usize> {
         let conn = lock(&self.conn);
         memory_purge_expired_conn(&conn)
+    }
+
+    // ---- benchmark evaluation ----
+
+    pub fn bench_dataset_create(
+        &self,
+        name: &str,
+        source_file: &str,
+        cases: &[BenchCaseDraft],
+    ) -> Result<String> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        let id = new_id("bd");
+        let now = crate::protocol::now_ms();
+        tx.execute(
+            "INSERT INTO bench_dataset (id,name,source_file,created_at) VALUES (?1,?2,?3,?4)",
+            params![id, name, source_file, now],
+        )?;
+        for c in cases {
+            tx.execute(
+                "INSERT INTO bench_case (id,dataset_id,seq,name,prompt,expected,judge,note)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![new_id("bc"), id, c.seq, c.name, c.prompt, c.expected, c.judge, c.note],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn bench_dataset_list(&self) -> Result<Vec<BenchDataset>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT d.id,d.name,d.source_file,d.created_at,
+                    (SELECT COUNT(*) FROM bench_case c WHERE c.dataset_id=d.id)
+             FROM bench_dataset d ORDER BY d.created_at DESC",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(BenchDataset {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    source_file: r.get(2)?,
+                    created_at: r.get(3)?,
+                    case_count: r.get(4)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    pub fn bench_dataset_cases(&self, dataset_id: &str) -> Result<Vec<BenchCase>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,dataset_id,seq,name,prompt,expected,judge,note
+             FROM bench_case WHERE dataset_id=?1 ORDER BY seq",
+        )?;
+        Ok(stmt
+            .query_map(params![dataset_id], |r| {
+                Ok(BenchCase {
+                    id: r.get(0)?,
+                    dataset_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    name: r.get(3)?,
+                    prompt: r.get(4)?,
+                    expected: r.get(5)?,
+                    judge: r.get(6)?,
+                    note: r.get(7)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    pub fn bench_dataset_delete(&self, id: &str) -> Result<bool> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        if tx.execute("DELETE FROM bench_dataset WHERE id=?1", params![id])? == 0 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM bench_case WHERE dataset_id=?1", params![id])?;
+        // Runs keep their own copy of the case snapshot fields, so history
+        // stays readable after the dataset is deleted.
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn bench_run_create(&self, run: &BenchRunNew) -> Result<String> {
+        let conn = lock(&self.conn);
+        let id = new_id("br");
+        conn.execute(
+            "INSERT INTO bench_run (id,name,dataset_id,dataset_name,status,config_json,
+                                    capabilities_json,created_at,total)
+             VALUES (?1,?2,?3,?4,'running',?5,?6,?7,?8)",
+            params![
+                id,
+                run.name,
+                run.dataset_id,
+                run.dataset_name,
+                run.config_json,
+                run.capabilities_json,
+                crate::protocol::now_ms(),
+                run.total
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn bench_run_list(&self) -> Result<Vec<BenchRun>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,name,dataset_id,dataset_name,status,config_json,capabilities_json,
+                    created_at,finished_at,total,done,passed,failed,error
+             FROM bench_run ORDER BY created_at DESC",
+        )?;
+        Ok(stmt.query_map([], bench_run_row)?.filter_map(Result::ok).collect())
+    }
+
+    pub fn bench_run_get(&self, id: &str) -> Result<Option<BenchRun>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,name,dataset_id,dataset_name,status,config_json,capabilities_json,
+                    created_at,finished_at,total,done,passed,failed,error
+             FROM bench_run WHERE id=?1",
+        )?;
+        Ok(stmt.query_map(params![id], bench_run_row)?.filter_map(Result::ok).next())
+    }
+
+    pub fn bench_run_update_status(&self, id: &str, status: &str, error: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        let finished = if status == "running" { None } else { Some(crate::protocol::now_ms()) };
+        conn.execute(
+            "UPDATE bench_run SET status=?1, error=?2, finished_at=?3 WHERE id=?4",
+            params![status, error, finished, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn bench_run_delete(&self, id: &str) -> Result<bool> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction()?;
+        if tx.execute("DELETE FROM bench_run WHERE id=?1", params![id])? == 0 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM bench_result WHERE run_id=?1", params![id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn bench_result_upsert(&self, r: &BenchResultRow) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO bench_result (id,run_id,case_id,seq,session_id,answer,judge,passed,
+                                       detail,manual_note,duration_ms,
+                                       input_tokens,output_tokens,cache_read_tokens,total_tokens,
+                                       turns,tool_calls,usage_reported)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'',?10,?11,?12,?13,?14,?15,?16,?17)
+             ON CONFLICT(run_id, case_id) DO UPDATE SET
+               session_id=excluded.session_id, answer=excluded.answer, judge=excluded.judge,
+               passed=excluded.passed, detail=excluded.detail, duration_ms=excluded.duration_ms,
+               input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
+               cache_read_tokens=excluded.cache_read_tokens, total_tokens=excluded.total_tokens,
+               turns=excluded.turns, tool_calls=excluded.tool_calls,
+               usage_reported=excluded.usage_reported",
+            params![
+                new_id("bres"),
+                r.run_id,
+                r.case_id,
+                r.seq,
+                r.session_id,
+                r.answer,
+                r.judge,
+                r.passed,
+                r.detail,
+                r.duration_ms,
+                r.usage.input_tokens,
+                r.usage.output_tokens,
+                r.usage.cache_read_tokens,
+                r.usage.total_tokens,
+                r.usage.turns,
+                r.usage.tool_calls,
+                i64::from(r.usage.reported),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Recompute the run counters from its result rows (called after each case
+    /// so a crash mid-run still leaves consistent numbers).
+    pub fn bench_run_refresh_counters(&self, run_id: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "UPDATE bench_run SET
+               done   = (SELECT COUNT(*) FROM bench_result WHERE run_id=?1),
+               passed = (SELECT COUNT(*) FROM bench_result WHERE run_id=?1 AND passed=1),
+               failed = (SELECT COUNT(*) FROM bench_result WHERE run_id=?1 AND passed=0)
+             WHERE id=?1",
+            params![run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn bench_result_set_manual(&self, result_id: &str, passed: bool, note: &str) -> Result<bool> {
+        let conn = lock(&self.conn);
+        Ok(conn.execute(
+            "UPDATE bench_result SET passed=?1, manual_note=?2, judge='manual' WHERE id=?3",
+            params![i64::from(passed), note, result_id],
+        )? > 0)
+    }
+
+    pub fn bench_result_list(&self, run_id: &str) -> Result<Vec<BenchResultRow>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id,run_id,case_id,seq,session_id,answer,judge,passed,detail,manual_note,duration_ms,
+                    input_tokens,output_tokens,cache_read_tokens,total_tokens,turns,tool_calls,usage_reported
+             FROM bench_result WHERE run_id=?1 ORDER BY seq",
+        )?;
+        Ok(stmt
+            .query_map(params![run_id], |r| {
+                Ok(BenchResultRow {
+                    id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    case_id: r.get(2)?,
+                    seq: r.get(3)?,
+                    session_id: r.get(4)?,
+                    answer: r.get(5)?,
+                    judge: r.get(6)?,
+                    passed: r.get(7)?,
+                    detail: r.get(8)?,
+                    manual_note: r.get(9)?,
+                    duration_ms: r.get(10)?,
+                    usage: BenchUsage {
+                        input_tokens: r.get(11)?,
+                        output_tokens: r.get(12)?,
+                        cache_read_tokens: r.get(13)?,
+                        total_tokens: r.get(14)?,
+                        turns: r.get(15)?,
+                        tool_calls: r.get(16)?,
+                        reported: r.get::<_, i64>(17)? != 0,
+                    },
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect())
     }
 }
 
