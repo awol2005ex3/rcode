@@ -127,6 +127,7 @@ function capVersionActions(kind, cap, name, path) {
         <span class="cap-managed">工作区数据库 · v${cap.active_version || 1}</span>
         <button class="btn ghost small" data-ws-version-id="${kind}" data-id="${esc(cap.id)}">版本</button>
         <button class="btn ghost small" data-ws-toggle="${kind}" data-id="${esc(cap.id)}">${cap.enabled ? '禁用' : '启用'}</button>
+        <button class="btn ghost small danger" data-ws-delete="${kind}" data-id="${esc(cap.id)}">删除</button>
       </div>`;
   }
   return `
@@ -221,6 +222,11 @@ async function deleteWorkspaceCap(kind, id) {
   if (!confirm(`确定删除工作区${kind === 'mcp' ? ' MCP ' : '技能'}「${item.name}」？`)) return;
   try {
     await api(`/api/capabilities/workspace/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    // Drop cached connection/probe state so the re-rendered card (now back to
+    // "转入版本管理" if the source is still in .agents) doesn't show a stale line.
+    S.buildServers.delete(item.name);
+    S.mcpTools.delete(item.name);
+    S.mcpExpanded.delete(item.name);
     await loadCapabilities();
   } catch (err) {
     appendNote(`删除工作区能力失败：${err.message}`, 'error');
@@ -292,6 +298,9 @@ function renderCapabilities() {
   if (impSkills) impSkills.onclick = () => importWorkspaceCaps('skills');
   pane.querySelectorAll('[data-ws-toggle]').forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); toggleWorkspaceCap(el.dataset.wsToggle, el.dataset.id); };
+  });
+  pane.querySelectorAll('[data-ws-delete]').forEach((el) => {
+    el.onclick = (e) => { e.stopPropagation(); deleteWorkspaceCap(el.dataset.wsDelete, el.dataset.id); };
   });
   pane.querySelectorAll('[data-ws-add]').forEach((el) => {
     el.onclick = (e) => {
