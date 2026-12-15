@@ -322,7 +322,11 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .btn.allow { background: var(--green-soft); border-color: rgba(72,213,151,.35); color: var(--green); }
 
 /* ── transcript ──────────────────────────────────────────── */
-.transcript { flex: 1; overflow-y: auto; padding: 26px 30px 34px; scroll-behavior: smooth; }
+/* No `scroll-behavior: smooth` here: streaming pins the bottom every frame, and
+   a smooth pin in flight swallows the user's wheel-up until the next frame
+   re-issues it, which reads as "the page won't scroll". Explicit smooth jumps
+   (e.g. scrollIntoView) still opt in per call. */
+.transcript { flex: 1; overflow-y: auto; padding: 26px 30px 34px; }
 /* Conversation column: fluid with the middle pane, capped only so ultra-wide
    monitors don't produce unreadably long lines. */
 .transcript-inner { width: 100%; max-width: 1400px; margin: 0 auto; }

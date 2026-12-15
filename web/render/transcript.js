@@ -5,14 +5,45 @@
    by replay and live events, so every branch must be idempotent and
    null-safe (elements may not exist yet or may have been replaced). */
 
+// Auto-follow only while the user is parked at the bottom. A streaming
+// reasoning block grows a node per delta; without this guard every delta
+// re-pinned the viewport to the bottom, so scrolling up to read an earlier turn
+// was impossible. `stuck` only clears on an upward scroll (wheel, PgUp, or a
+// scrollbar drag) and is restored as soon as the view is back at the bottom,
+// so content growth alone never cancels the follow.
 let scrollScheduled = false;
-function scrollToBottom() {
+let stuck = true;
+let lastTop = 0;
+
+function nearBottom(t, slack = 60) {
+  return t.scrollHeight - t.scrollTop - t.clientHeight <= slack;
+}
+
+function bindScrollStick() {
+  const t = $('#transcript');
+  if (!t || t.scrollStuckBound) return;
+  t.scrollStuckBound = true;
+  lastTop = t.scrollTop;
+  t.addEventListener('scroll', () => {
+    const top = t.scrollTop;
+    if (nearBottom(t)) stuck = true;
+    else if (top < lastTop - 1) stuck = false;
+    lastTop = top;
+  }, { passive: true });
+}
+
+function scrollToBottom(force) {
+  bindScrollStick();
+  if (!force && !stuck) return;
+  stuck = true;
   if (scrollScheduled) return;
   scrollScheduled = true;
   requestAnimationFrame(() => {
-    const t = $('#transcript');
-    t.scrollTop = t.scrollHeight;
     scrollScheduled = false;
+    const t = $('#transcript');
+    if (!t) return;
+    t.scrollTop = t.scrollHeight;
+    lastTop = t.scrollTop;
   });
 }
 
@@ -99,6 +130,7 @@ function endThinking() {
 function resetTranscript() {
   $('#transcript').innerHTML = EMPTY_HTML;
   S.subagents.clear();
+  stuck = true; // a fresh transcript starts pinned to the bottom
   bindSuggestions();
 }
 
@@ -191,6 +223,9 @@ function applyEvent(event) {
           ? `<span class="img-attached" title="${imgs} 张图片附件">🖼 ${imgs}</span>`
           : '';
         const node = appendHtml(`<div class="bubble"><span class="who">你</span>${thumb}${esc(p.text || '')}</div>`, 'msg msg-user');
+        // A new question always jumps to the bottom, even if the user had
+        // scrolled up to read history before typing.
+        scrollToBottom(true);
         const entry = tracePush('user', { text: p.text || '' });
         entry.dom = `trace-${entry.order}`;
         node.id = entry.dom;

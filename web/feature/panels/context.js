@@ -139,16 +139,26 @@ function renderMemory(data) {
   const total = ws.length + gl.length;
   const badge = $('#badge-memory');
   if (badge) badge.textContent = total;
+  const toolbar = `
+    <div class="ctx-toolbar">
+      <div class="pane-title">记忆</div>
+      <button id="btn-reload-memory" class="btn ghost small">⟳ 刷新</button>
+    </div>`;
   if (!total) {
-    pane.innerHTML = '<div class="pane-empty">还没有记忆<br>任务完成后 agent 会把可复用的经验/坑存到这里；过期的不会显示</div>';
+    pane.innerHTML = toolbar
+      + '<div class="pane-empty">还没有记忆<br>任务完成后 agent 会把可复用的经验/坑存到这里；过期的不会显示</div>';
+    const btn = $('#btn-reload-memory');
+    if (btn) btn.onclick = loadMemory;
     return;
   }
   const section = (title, list, scope) => `
     <div class="pane-title">${title} · ${list.length}</div>
     ${list.length ? list.map((m) => memoryCard(m, scope)).join('') : '<div class="pane-empty small">（空）</div>'}`;
-  pane.innerHTML =
-    section('本工作区记忆', ws, 'workspace') +
-    section('全局记忆', gl, 'global');
+  pane.innerHTML = toolbar
+    + section('本工作区记忆', ws, 'workspace')
+    + section('全局记忆', gl, 'global');
+  const reloadBtn = $('#btn-reload-memory');
+  if (reloadBtn) reloadBtn.onclick = loadMemory;
   // Delete binding (delegated).
   pane.querySelectorAll('.mem-del').forEach((btn) => {
     btn.onclick = async () => {
