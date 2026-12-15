@@ -130,9 +130,10 @@ function renderGit() {
 
   const logHtml = !S.gitLog.length
     ? ''
-    : `<div class="pane-title">最近提交</div>
+    : `<div class="pane-title">最近提交 <span class="git-log-hint">· 点击展开文件明细</span></div>
        <div class="git-log">${S.gitLog.map((c) => `
-         <div class="git-log-row">
+         <div class="git-log-row" data-sha="${esc(c.sha)}" title="点击查看该提交改动的文件">
+           <span class="git-log-caret">▸</span>
            <span class="git-log-sha">${esc(c.sha.slice(0, 7))}</span>
            <span class="git-log-subject">${esc(c.subject)}</span>
            ${c.refs ? `<span class="git-log-refs">${esc(c.refs)}</span>` : ''}
@@ -221,6 +222,66 @@ function renderGit() {
       }
     };
   });
+
+  // Click a commit row → fetch this commit's changed-file list and show inline.
+  pane.querySelectorAll('.git-log-row').forEach((row) => {
+    row.onclick = async () => {
+      const sha = row.dataset.sha;
+      // Toggle: clicking the expanded commit collapses it again.
+      if (row.classList.contains('open')) {
+        row.classList.remove('open');
+        const existing = row.nextElementSibling;
+        if (existing && existing.classList.contains('git-commit-detail')) existing.remove();
+        return;
+      }
+      // Only one commit detail open at a time.
+      pane.querySelectorAll('.git-log-row.open').forEach((o) => {
+        o.classList.remove('open');
+        const next = o.nextElementSibling;
+        if (next && next.classList.contains('git-commit-detail')) next.remove();
+      });
+      row.classList.add('open');
+      const panel = document.createElement('div');
+      panel.className = 'git-commit-detail';
+      panel.innerHTML = '<div class="pane-empty">加载提交明细…</div>';
+      row.after(panel);
+      try {
+        const d = await api(`/api/git/show?sha=${encodeURIComponent(sha)}`);
+        panel.innerHTML = renderCommitDetail(d);
+        panel._loaded = true;
+      } catch (err) {
+        panel.innerHTML = `<div class="pane-empty">读取提交明细失败：${esc(err.message)}</div>`;
+      }
+    };
+  });
+}
+
+// Render the changed-file list for one commit. Uses the short stat summary +
+// a per-file row with status glyph, path and +added/-deleted line counts.
+function renderCommitDetail(data) {
+  const files = data.files || [];
+  const stats = data.stats || {};
+  if (!files.length) {
+    return '<div class="pane-empty">该提交没有文件变更（例如空提交或合并提交）</div>';
+  }
+  const head = `<div class="git-diff-head">${stats.files || files.length} 个文件变更 · +${stats.added || 0} / −${stats.deleted || 0}</div>`;
+  return head + files.map((f) => {
+    const status = (f.status || '?').charAt(0);
+    const cls = status === 'A' ? 'added' : status === 'D' ? 'deleted' : 'modified';
+    const icon = GIT_STATUS_ICON[status] || '?';
+    let counts = '';
+    if (f.binary) {
+      counts = '<span class="git-file-count binary">二进制</span>';
+    } else {
+      counts = `<span class="git-file-count add">+${f.added || 0}</span>`
+             + `<span class="git-file-count del">−${f.deleted || 0}</span>`;
+    }
+    return `<div class="git-commit-file" title="${esc(f.path)}">
+      <span class="git-change-icon ${cls}">${icon}</span>
+      <span class="git-commit-file-path">${esc(f.path)}</span>
+      ${counts}
+    </div>`;
+  }).join('');
 }
 
 // ── git mutating actions ────────────────────────────────────────────────────

@@ -1042,14 +1042,40 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 }
 
 .git-log { margin-bottom: 12px; }
+.git-log-hint { font-size: 10px; font-weight: normal; color: var(--dim); text-transform: none; letter-spacing: 0; }
 .git-log-row {
   display: flex; align-items: baseline; gap: 8px;
-  padding: 3px 6px; font-size: 12px; border-radius: 6px;
+  padding: 3px 6px; font-size: 12px; border-radius: 6px; cursor: pointer;
 }
 .git-log-row:hover { background: var(--panel-2); }
+.git-log-row.open { background: var(--panel-2); }
+.git-log-caret { flex: 0 0 auto; font-size: 9px; color: var(--dim); transition: transform .12s; }
+.git-log-row.open .git-log-caret { transform: rotate(90deg); color: var(--accent); }
 .git-log-sha { flex: 0 0 auto; font: 11px var(--mono); color: var(--accent); }
 .git-log-subject { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-log-refs { flex: 0 0 auto; font: 10px var(--mono); color: var(--dim); }
+
+/* expandable commit detail: file list changed in a single commit */
+.git-commit-detail {
+  margin: -2px 0 6px; padding: 4px 0 6px;
+  border-top: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--panel-2);
+  max-height: 360px; overflow: auto;
+}
+.git-commit-file {
+  display: flex; align-items: center; gap: 8px;
+  padding: 2px 10px; font: 11px/1.6 var(--mono);
+}
+.git-commit-file:hover { background: var(--panel-3); }
+.git-commit-file-path {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--text);
+}
+.git-file-count { flex: 0 0 auto; font-size: 10px; font-variant-numeric: tabular-nums; }
+.git-file-count.add { color: var(--green); }
+.git-file-count.del { color: var(--red); }
+.git-file-count.binary { color: var(--dim); font-style: italic; }
 
 /* commit card + toolbar */
 .git-commit-card {

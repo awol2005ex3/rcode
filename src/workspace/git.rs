@@ -458,6 +458,79 @@ pub async fn log(cwd: &Path, count: usize) -> Result<Value> {
 }
 
 // ---------------------------------------------------------------------------
+// commit detail (files changed in a single commit)
+// ---------------------------------------------------------------------------
+
+/// File-level detail for one commit, shown when a row in the log is expanded.
+/// Uses `git show --numstat` so each changed path carries added/deleted line
+/// counts plus a status letter (A/M/D/R/C/T/U/X). Purely read-only.
+///
+/// `sha` comes from the client; validate it as a full/abbreviated hex object
+/// id before passing it to git. Even though args are passed as an array (no
+/// shell), a well-formed sha guarantees it can never be read as a git option.
+pub async fn show(cwd: &Path, sha: &str) -> Result<Value> {
+    if !is_repo(cwd).await {
+        bail!("当前工作区不是 git 仓库");
+    }
+    let sha = sha.trim();
+    if sha.is_empty() || sha.len() > 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("无效的提交 sha");
+    }
+
+    // `--root` makes the initial commit show up too; `--no-renames` keeps
+    // numstat paths aligned with the name-status list (rename becomes D + A).
+    let numstat = git(cwd, &["show", "--numstat", "--format=", "--no-renames", sha]).await?;
+    let name_status = git(cwd, &["show", "--name-status", "--format=", "--no-renames", sha]).await?;
+
+    // numstat lines: "added\tdeleted\tpath" (binary -> "-\t-\tpath").
+    // name-status lines: "STATUS\tpath" (rename -> "R100\told\tnew", but we
+    // passed --no-renames so every line has exactly two fields).
+    let mut added_by_path = std::collections::HashMap::new();
+    let mut deleted_by_path = std::collections::HashMap::new();
+    for line in numstat.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let added = parts.next().unwrap_or("");
+        let deleted = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+        if path.is_empty() { continue; }
+        added_by_path.insert(path.to_string(), added.parse::<u64>().unwrap_or(0));
+        deleted_by_path.insert(path.to_string(), deleted.parse::<u64>().unwrap_or(0));
+    }
+
+    let mut files: Vec<Value> = Vec::new();
+    let mut total_added = 0u64;
+    let mut total_deleted = 0u64;
+    for line in name_status.lines() {
+        let mut parts = line.splitn(2, '\t');
+        let status = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        if path.is_empty() { continue; }
+        let added = added_by_path.get(&path).copied().unwrap_or(0);
+        let deleted = deleted_by_path.get(&path).copied().unwrap_or(0);
+        total_added += added;
+        total_deleted += deleted;
+        let binary = !added_by_path.contains_key(&path);
+        files.push(json!({
+            "status": status,
+            "path": path,
+            "added": added,
+            "deleted": deleted,
+            "binary": binary,
+        }));
+    }
+
+    Ok(json!({
+        "sha": sha,
+        "files": files,
+        "stats": {
+            "files": files.len(),
+            "added": total_added,
+            "deleted": total_deleted,
+        },
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // mutating operations (everyday, low-risk; see module doc for boundaries)
 // ---------------------------------------------------------------------------
 

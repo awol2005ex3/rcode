@@ -336,6 +336,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/git/status", get(git_status))
         .route("/api/git/diff", get(git_diff))
         .route("/api/git/log", get(git_log))
+        .route("/api/git/show", get(git_show))
         .route("/api/git/branches", get(git_branches))
         .route("/api/git/head-message", get(git_head_message))
         .route("/api/git/amend-check", get(git_amend_check))
@@ -3728,6 +3729,11 @@ pub struct GitLogQuery {
     pub count: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct GitShowQuery {
+    pub sha: String,
+}
+
 // --- mutating git endpoints: request bodies ---
 
 #[derive(Debug, Deserialize)]
@@ -3858,6 +3864,15 @@ async fn git_log(
 ) -> Result<Json<Value>, ApiError> {
     let workspace = state.workspace_for(&user.0).await?;
     Ok(Json(crate::git::log(&workspace, query.count.unwrap_or(20)).await?))
+}
+
+/// File-level detail for one commit (expandable log rows in the git panel).
+async fn git_show(
+    State(state): State<SharedState>, user: CurrentUser,
+    Query(query): Query<GitShowQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
+    Ok(Json(crate::git::show(&workspace, &query.sha).await?))
 }
 
 // --- git mutations (Web UI confirms before calling) ---
