@@ -71,7 +71,31 @@ function renderSettingsList() {
 
 function rowActions(kind, idx, isCurrent, hideDelete) {
   const del = hideDelete ? '' : `<button class="sc-del" data-act="del" data-kind="${kind}" data-idx="${idx}" title="删除">✕</button>`;
-  return `<button class="sc-edit" data-act="edit" data-kind="${kind}" data-idx="${idx}">编辑</button>${del}`;
+  // Models get a 克隆 shortcut: same endpoint/key, one new model ID to type.
+  const clone = kind === 'model'
+    ? `<button class="sc-edit sc-clone" data-act="clone" data-kind="model" data-idx="${idx}" title="复制该模型的 Provider / Base URL / Key，只改模型 ID">克隆</button>`
+    : '';
+  return `${clone}<button class="sc-edit" data-act="edit" data-kind="${kind}" data-idx="${idx}">编辑</button>${del}`;
+}
+
+/// Duplicate a model profile. The key itself never reaches the browser, so the
+/// new row carries `api_key_from` (source id) instead: saveSettings() turns it
+/// into the "@<id>" sentinel that the server resolves to the stored key.
+function cloneModel(idx) {
+  const models = S.settings?.models || [];
+  const src = models[idx];
+  if (!src) return;
+  const id = `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  models.push({
+    id, name: `${src.name || '模型'} 副本`, provider: src.provider || 'openai',
+    model_id: src.model_id || '', base_url: src.base_url || '',
+    api_key: '', api_key_from: src.api_key_from || src.id,
+    api_key_set: src.api_key_set, api_key_masked: src.api_key_masked,
+    enabled: true, supports_vision: !!src.supports_vision,
+    reasoning: !!src.reasoning, sort_order: models.length, created_at: 0,
+  });
+  renderSettingsList();
+  openSettingsEditor('model', models.length - 1);
 }
 
 /// Bind row click / double-click / action buttons for one settings table.
@@ -82,6 +106,8 @@ function bindSettingsRows(rootSel, kind) {
     row.ondblclick = () => openSettingsEditor(kind, Number(row.dataset.idx));
     const editBtn = row.querySelector('[data-act=edit]');
     if (editBtn) editBtn.onclick = (e) => { e.stopPropagation(); openSettingsEditor(kind, Number(row.dataset.idx)); };
+    const cloneBtn = row.querySelector('[data-act=clone]');
+    if (cloneBtn) cloneBtn.onclick = (e) => { e.stopPropagation(); cloneModel(Number(cloneBtn.dataset.idx)); };
   });
   root.querySelectorAll('.sc-current').forEach((btn) => {
     btn.onclick = (e) => {

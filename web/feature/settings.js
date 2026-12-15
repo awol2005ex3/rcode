@@ -170,7 +170,10 @@ async function saveSettings() {
   const patch = {
     models: (S.settings.models || []).map((m) => ({
       id: m.id, name: m.name, provider: m.provider, model_id: m.model_id || '',
-      base_url: m.base_url || '', api_key: m.api_key || '',
+      // A cloned row has no key to send; "@<source id>" asks the server to copy
+      // the stored key from the profile it was cloned from.
+      base_url: m.base_url || '',
+      api_key: m.api_key || (m.api_key_from ? `@${m.api_key_from}` : ''),
       enabled: m.enabled !== false, supports_vision: !!m.supports_vision,
       reasoning: !!m.reasoning,
       sort_order: m.sort_order || 0, created_at: m.created_at || 0,

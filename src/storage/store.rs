@@ -1525,7 +1525,9 @@ impl GlobalDb {
     }
 
     /// Whole-settings replacement in one transaction. An empty `api_key` keeps
-    /// the stored key (the browser never receives plaintext), `"-"` clears it.
+    /// the stored key (the browser never receives plaintext), `"-"` clears it,
+    /// and `"@<id>"` copies the key of another model — that is how the settings
+    /// panel clones a profile without ever handling the secret.
     pub fn replace_settings(
         &self,
         models: Vec<ModelConfig>,
@@ -1563,6 +1565,8 @@ impl GlobalDb {
                 m.api_key = old_keys.get(&m.id).cloned().unwrap_or_default();
             } else if m.api_key == "-" {
                 m.api_key.clear();
+            } else if let Some(src) = m.api_key.strip_prefix('@').map(str::to_string) {
+                m.api_key = old_keys.get(&src).cloned().unwrap_or_default();
             }
             if m.created_at == 0 {
                 m.created_at = now_ms();
