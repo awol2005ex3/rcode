@@ -148,7 +148,7 @@ async function openSettings() {
     $('#cfg-compaction-threshold').value = S.settings.compaction_threshold_ratio ?? 0.8;
     $('#cfg-compaction-retain').value = S.settings.compaction_retain_ratio ?? 0.16;
     $('#cfg-memory').checked = S.settings.memory_enabled !== false;
-    $('#cfg-subagent').checked = S.settings.subagent_enabled !== false;
+    $('#cfg-subagent').checked = !!S.settings.subagent_enabled;
     $('#cfg-subagent-depth').value = S.settings.subagent_max_depth ?? 1;
     $('#cfg-subagent-timeout').value = S.settings.subagent_timeout_secs ?? 600;
     $('#cfg-subagent-concurrency').value = S.settings.subagent_max_concurrency ?? 4;

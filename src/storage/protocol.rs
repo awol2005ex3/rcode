@@ -150,7 +150,8 @@ pub struct AppConfig {
     /// (so the user can switch between different embedding backends) and the
     /// active one. Designed to be reused by future RAG features, not just memory.
     pub embedding: EmbeddingConfig,
-    /// Master switch for the sub-agent (delegation) tool.
+    /// Master switch for the sub-agent (delegation) tool. Off by default; the
+    /// user turns it on in settings.
     pub subagent_enabled: bool,
     /// Maximum delegation depth: `1` = the agent may spawn children, children
     /// may not delegate further.
@@ -242,7 +243,7 @@ impl Default for AppConfig {
             https_proxy: String::new(),
             memory_enabled: true,
             embedding: EmbeddingConfig::default(),
-            subagent_enabled: true,
+            subagent_enabled: false,
             subagent_max_depth: DEFAULT_SUBAGENT_MAX_DEPTH,
             subagent_timeout_secs: DEFAULT_SUBAGENT_TIMEOUT_SECS,
             subagent_max_concurrency: DEFAULT_SUBAGENT_MAX_CONCURRENCY,

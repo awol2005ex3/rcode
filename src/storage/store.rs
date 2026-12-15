@@ -91,10 +91,10 @@ fn memory_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
     }
 }
 
-/// Read the sub-agent master switch. Absent key defaults to enabled.
+/// Read the sub-agent master switch. Absent key defaults to disabled.
 fn subagent_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
     match kv.get("subagent_enabled") {
-        None => true,
+        None => false,
         Some(v) => v == "true" || v == "1",
     }
 }
@@ -1005,9 +1005,9 @@ impl GlobalDb {
             "INSERT OR IGNORE INTO config (key,value) VALUES ('memory_enabled','true')",
             [],
         )?;
-        // Sub-agent delegation: on by default, one level deep.
+        // Sub-agent delegation: off by default, one level deep once enabled.
         conn.execute(
-            "INSERT OR IGNORE INTO config (key,value) VALUES ('subagent_enabled','true')",
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('subagent_enabled','false')",
             [],
         )?;
         conn.execute(
