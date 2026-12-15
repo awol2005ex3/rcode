@@ -75,7 +75,7 @@
 | `agent/capabilities.rs` | 装配提示词片段 + 额外工具、静态发现报告、事件 payload | IO 细节 |
 | `agent/faux.rs` | 离线演示脚本 | 真实 provider 逻辑 |
 | `bench/mod.rs` + `dataset.rs` / `runner.rs` / `judge.rs` / `snapshot.rs` / `export.rs` | 基准评测：xlsx 数据集导入、按用例建会话执行与判分、能力版本快照与 pin（恢复点按内容指纹定位）、xlsx 报告导出。运行串行执行、单例 15 分钟超时、工具自动批准；每条运行快照模型/角色/能力版本入 `bench_run` | 往事件流里发自定义事件、并行跑多个运行（版本 pin 是工作区级状态） |
-| `context_stats/context_stats.rs` | 上下文统计：从 `messages` 汇总 provider 上报的 `Usage` + 无 usage 消息估算（UTF-8 字节/3，与压缩触发同一启发式），从 `events` 读 `compaction` 事件 → 统计面板 payload；只读，不缓存 | 写库、UI |
+| `context_stats/context_stats.rs` | 上下文统计：从 `messages` 汇总 provider 上报的 `Usage` + 无 usage 消息估算（UTF-8 字节/3，与压缩触发同一启发式），从 `events` 读 `compaction` / `tool_end` 事件（压缩历史、耗时、工具成功失败与失败原因 Top 5）→ 统计面板 payload；只读，不缓存 | 写库、UI |
 | `workspace/workspace.rs` | 路径安全、树、预览、diff 计算、下载/新建/删除、分片上传（临时文件 + 原子改名） | 会话状态 |
 | `workspace/git.rs` | Git 面板后端（固定参数数组调 `git`，不走 shell） | 会话状态 |
 | `export/export.rs` | 会话导出：`AgentMessage` 流 → Markdown 转录、文件名与 Content-Disposition | 事件流、HTTP |

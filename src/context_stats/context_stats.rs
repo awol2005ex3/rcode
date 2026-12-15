@@ -103,6 +103,81 @@ fn count_tool_calls(message: &AgentMessage) -> u64 {
     }
 }
 
+/// Flatten a `tool_end` result payload (serialized `AgentToolResult`) into the
+/// plain text the model saw — image blocks carry no text and are skipped.
+fn tool_result_text(result: Option<&Value>) -> String {
+    let Some(result) = result else {
+        return String::new();
+    };
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Did this tool call fail? `is_error` covers tool errors and non-zero shell
+/// exits; the two soft refusals below return `Ok` text so the model can adapt
+/// (approval denied, path outside the workspace) — they still read as failures
+/// to a human looking at the panel.
+fn tool_failed(is_error: bool, text: &str) -> bool {
+    is_error || text.contains("未执行：") || text.contains("路径被拒绝")
+}
+
+/// Bucket a failed call into a short reason the panel can rank. Tool text is
+/// free-form, so this is a keyword heuristic; the raw first line rides along
+/// as the sample so nothing is lost when the bucket is wrong.
+fn classify_tool_failure(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    if lower.contains("未执行：") {
+        "审批未通过 / 已中断"
+    } else if lower.contains("路径被拒绝") {
+        "路径越界被拒绝"
+    } else if has(&["permission denied", "access is denied", "eacces", "os error 5", "sandbox", "沙箱"]) {
+        "权限或沙箱限制"
+    } else if has(&["timed out", "timeout", "超时"]) {
+        "执行超时"
+    } else if has(&["exited with code", "exit code", "exit status"]) {
+        "命令非零退出"
+    } else if has(&["no such file", "not found", "cannot find", "不存在", "找不到", "未找到"]) {
+        "文件或路径不存在"
+    } else if has(&[
+        "expectedoccurrences",
+        "no match",
+        "not matched",
+        "ambiguous",
+        "不唯一",
+        "未匹配",
+        "参数",
+        "invalid",
+    ]) {
+        "参数 / 文本匹配失败"
+    } else if has(&["aborted", "cancelled", "canceled", "中断", "已取消"]) {
+        "已取消 / 已中断"
+    } else {
+        "其他错误"
+    }
+}
+
+/// First non-empty line of a failure message, collapsed and clipped — short
+/// enough for a tooltip, and stable when the panel re-renders.
+fn failure_sample(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(120).collect()
+}
+
 fn is_checkpoint(message: &AgentMessage) -> bool {
     match message {
         AgentMessage::User(user) => match &user.content {
@@ -146,6 +221,13 @@ pub fn compute(
     // the persisted event log so a replayed session reconstructs them.
     let mut tool_exec_ms: u64 = 0;
     let mut tool_exec_count: u64 = 0;
+    // Success / failure split per tool + ranked failure reasons, from `tool_end`.
+    let mut tool_failed_count: u64 = 0;
+    let mut tool_ok_by_name: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut tool_fail_by_name: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    // label → (count, first sample message)
+    let mut failure_reasons: std::collections::HashMap<&'static str, (u64, String)> =
+        std::collections::HashMap::new();
     let mut model_wait_ms: u64 = 0;
     let mut model_think_ms: u64 = 0;
     // (turn_start ts, first token-delta ts, last thinking-delta ts, turn end ts)
@@ -195,6 +277,30 @@ pub fn compute(
                     .unwrap_or(0);
                 tool_exec_ms += ms;
                 tool_exec_count += 1;
+                let name = event
+                    .payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(unknown)")
+                    .to_string();
+                let text = tool_result_text(event.payload.get("result"));
+                let is_error = event
+                    .payload
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if tool_failed(is_error, &text) {
+                    tool_failed_count += 1;
+                    *tool_fail_by_name.entry(name).or_insert(0) += 1;
+                    let label = classify_tool_failure(&text);
+                    let entry = failure_reasons.entry(label).or_insert((0, String::new()));
+                    entry.0 += 1;
+                    if entry.1.is_empty() {
+                        entry.1 = failure_sample(&text);
+                    }
+                } else {
+                    *tool_ok_by_name.entry(name).or_insert(0) += 1;
+                }
             }
             "turn_start" => {
                 turn_start_ms = Some(event.ts);
@@ -308,6 +414,45 @@ pub fn compute(
         bv.cmp(&av)
     });
 
+    // Per-tool success / failure rows, busiest first; the panel shows a few.
+    let mut tool_names: std::collections::HashSet<&String> = std::collections::HashSet::new();
+    tool_names.extend(tool_ok_by_name.keys());
+    tool_names.extend(tool_fail_by_name.keys());
+    let mut by_tool: Vec<Value> = tool_names
+        .into_iter()
+        .map(|name| {
+            let ok = tool_ok_by_name.get(name).copied().unwrap_or(0);
+            let failed = tool_fail_by_name.get(name).copied().unwrap_or(0);
+            json!({ "name": name, "ok": ok, "failed": failed, "total": ok + failed })
+        })
+        .collect();
+    by_tool.sort_by(|a, b| {
+        let av = a.get("total").and_then(Value::as_u64).unwrap_or(0);
+        let bv = b.get("total").and_then(Value::as_u64).unwrap_or(0);
+        bv.cmp(&av)
+    });
+    by_tool.truncate(8);
+    // Ranked failure reasons (top 5), count desc then label for a stable order.
+    let mut top_failures: Vec<Value> = failure_reasons
+        .into_iter()
+        .map(|(reason, (count, sample))| json!({ "reason": reason, "count": count, "sample": sample }))
+        .collect();
+    top_failures.sort_by(|a, b| {
+        let av = a.get("count").and_then(Value::as_u64).unwrap_or(0);
+        let bv = b.get("count").and_then(Value::as_u64).unwrap_or(0);
+        bv.cmp(&av).then_with(|| {
+            let ar = a.get("reason").and_then(Value::as_str).unwrap_or("");
+            let br = b.get("reason").and_then(Value::as_str).unwrap_or("");
+            ar.cmp(br)
+        })
+    });
+    top_failures.truncate(5);
+    let tool_success_pct = if tool_exec_count > 0 {
+        (tool_exec_count - tool_failed_count) as f64 / tool_exec_count as f64 * 100.0
+    } else {
+        0.0
+    };
+
     // Compaction history was collected in the single event walk above.
     stats.compactions = compactions.len() as u64;
     stats.last_compaction = compactions.last().cloned();
@@ -394,6 +539,16 @@ pub fn compute(
         },
         "throughput_tok_per_s": (tok_per_s * 10.0).round() / 10.0,
         "cache_hit_pct": (cache_hit_pct * 10.0).round() / 10.0,
+        // Tool execution outcomes: how many calls succeeded, which tools failed,
+        // and the top 5 reason buckets (see `classify_tool_failure`).
+        "tool_exec": {
+            "total": tool_exec_count,
+            "ok": tool_exec_count.saturating_sub(tool_failed_count),
+            "failed": tool_failed_count,
+            "success_pct": (tool_success_pct * 10.0).round() / 10.0,
+            "by_tool": by_tool,
+            "top_failures": top_failures,
+        },
         // Tool-result token ranking (descending).
         "tool_rank": tool_rank,
         "compactions": compactions,

@@ -424,7 +424,45 @@ function renderContext(stats) {
       ` : '<div class="ctx-foot">本会话还没有可统计的耗时（尚未对话）。</div>'}
     </div>`;
 
-  // ── 4c. context browser (drill-down by source) ────────────────────────
+  // ── 4c. tool execution outcomes: success rate, per-tool split, top failures
+  const te = stats.tool_exec || {};
+  const teTotal = te.total ?? 0;
+  const teOk = te.ok ?? Math.max(0, teTotal - (te.failed ?? 0));
+  const teFailed = te.failed ?? 0;
+  const tePct = te.success_pct ?? 0;
+  const teByTool = (te.by_tool || []).slice(0, 8);
+  const teReasons = te.top_failures || [];
+  const toolExecHtml = `
+    <div class="ctx-card">
+      <div class="ctx-card-head">
+        <strong>工具执行</strong>
+        <span class="ctx-badge ${teFailed ? 'off' : 'ok'}">成功率 ${tePct.toFixed(1)}%</span>
+      </div>
+      ${teTotal ? `
+        <div class="ctx-grid ctx-grid-3">
+          <div class="ctx-metric"><div class="ctx-metric-val">${fmtNum(teTotal)}</div><div class="ctx-metric-lab">总调用</div></div>
+          <div class="ctx-metric"><div class="ctx-metric-val" style="color:var(--green)">${fmtNum(teOk)}</div><div class="ctx-metric-lab">成功</div></div>
+          <div class="ctx-metric"><div class="ctx-metric-val" style="color:var(--red)">${fmtNum(teFailed)}</div><div class="ctx-metric-lab">失败</div></div>
+        </div>
+        ${teByTool.map((r) => `
+          <div class="ctx-row">
+            <span>${esc(r.name)} · ${fmtNum(r.total)} 次</span>
+            <code><span style="color:var(--green)">${fmtNum(r.ok)}</span> / <span style="color:var(--red)">${fmtNum(r.failed)}</span></code>
+          </div>`).join('')}
+        <div class="ctx-foot">按工具拆分（成功 / 失败），取调用次数最多的 ${teByTool.length} 个。</div>
+        ${teFailed
+    ? `<div class="ctx-foot">失败原因 Top ${teReasons.length}</div>
+           ${teReasons.map((r) => `
+             <div class="ctx-row">
+               <span title="${esc(r.sample || '')}">${esc(r.reason)}</span>
+               <code style="color:var(--red)">${fmtNum(r.count)} 次</code>
+             </div>`).join('')}
+           <div class="ctx-foot">悬停可看一条原始失败信息；原因按工具返回文案归类，不是精确判定。</div>`
+    : '<div class="ctx-foot">没有失败的工具调用。</div>'}
+      ` : '<div class="ctx-foot">本会话还没有工具调用。</div>'}
+    </div>`;
+
+  // ── 4d. context browser (drill-down by source) ────────────────────────
   const browserCats = contextBrowserData(stats);
   const browserHtml = `
     <div class="ctx-card">
@@ -475,6 +513,7 @@ function renderContext(stats) {
     ${compHtml}
     ${trendHtml}
     ${timingHtml}
+    ${toolExecHtml}
     ${browserHtml}
     ${usageHtml}
     ${toolHtml}
