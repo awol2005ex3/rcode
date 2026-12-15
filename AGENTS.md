@@ -75,7 +75,7 @@
 | `agent/capabilities.rs` | 装配提示词片段 + 额外工具、静态发现报告、事件 payload | IO 细节 |
 | `agent/faux.rs` | 离线演示脚本 | 真实 provider 逻辑 |
 | `bench/mod.rs` + `dataset.rs` / `runner.rs` / `judge.rs` / `snapshot.rs` / `export.rs` | 基准评测：xlsx 数据集导入、按用例建会话执行与判分、能力版本快照与 pin（恢复点按内容指纹定位）、xlsx 报告导出。运行串行执行、单例 15 分钟超时、工具自动批准；每条运行快照模型/角色/能力版本入 `bench_run` | 往事件流里发自定义事件、并行跑多个运行（版本 pin 是工作区级状态） |
-| `context_stats/context_stats.rs` | 上下文统计：从 `messages` 汇总 provider 上报的 `Usage` + 无 usage 消息估算（UTF-8 字节/3，与压缩触发同一启发式），从 `events` 读 `compaction` / `tool_end` 事件（压缩历史、耗时、工具成功失败与失败原因 Top 5）→ 统计面板 payload；只读，不缓存 | 写库、UI |
+| `context_stats/context_stats.rs` | 上下文统计：从 `messages` 汇总 provider 上报的 `Usage` + 无 usage 消息估算（UTF-8 字节/3，与压缩触发同一启发式），从 `events` 读 `compaction` / `tool_end` 事件（压缩历史、耗时、工具成功失败与失败原因 Top 5）→ 统计面板 payload；只读，不缓存。`tool_end` 按工具拆分 ok / failed / success_pct，失败原因按文案归类（审批未通过、路径越界、权限沙箱、超时、非零退出、文件不存在、参数/文本匹配、已取消、其他），不新增表 | 写库、UI |
 | `workspace/workspace.rs` | 路径安全、树、预览、diff 计算、下载/新建/删除、分片上传（临时文件 + 原子改名） | 会话状态 |
 | `workspace/git.rs` | Git 面板后端（固定参数数组调 `git`，不走 shell） | 会话状态 |
 | `export/export.rs` | 会话导出：`AgentMessage` 流 → Markdown 转录、文件名与 Content-Disposition | 事件流、HTTP |
@@ -136,7 +136,7 @@
 
 | 库 | 表 | 关键列 |
 | --- | --- | --- |
-| 全局 `~/.rcode/config.sqlite` | `models` | `id, name, provider, model_id, base_url, api_key, enabled, supports_vision, reasoning, sort_order, created_at` |
+| 全局 `~/.rcode/config.sqlite` | `models` | `id, name, provider, model_id, base_url, api_key, api_key_from, enabled, supports_vision, reasoning, sort_order, created_at`（`api_key_from` 指向源模型 id，由前端克隆模型后填写，服务端按需解析源模型 key，前端不回显 key） |
 | | `workspaces` | `id, name, path, created_at, last_used_at` |
 | | `roles` | `id, name, prompt, description, builtin, sort_order, created_at` |
 | | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `active_role_id` / `user_default_model_id` / `user_default_role_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` / `max_tokens` / `proxy_url` / `https_proxy` / `compaction_enabled` / `compaction_threshold_ratio` / `compaction_retain_ratio` / `memory_enabled` / `embedding_config`(JSON) / `site_title` / `site_icon`；登录 `auth_enabled` / `auth_admin_user` / `auth_admin_salt` / `auth_admin_hash` / `auth_secret` / `auth_user_mode`(`cas`\|`ldap`\|`oauth2`) / `auth_session_ttl_secs` / `cas_*` / `ldap_*` / `oauth2_*`） |
