@@ -5,7 +5,7 @@
 //!   * partial-result forwarding into the event stream.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,21 @@ pub struct ToolRuntime {
     pub approvals: SharedApprovals,
     pub workspace: PathBuf,
     pub auto_approve: Arc<AtomicBool>,
+    /// Tiered compaction (L0 / CCR): when set, a tool result at or above
+    /// `min_tokens` is stored and replaced by a pointer as soon as it lands.
+    pub unload: Option<UnloadHook>,
+}
+
+/// Where and when oversized tool results are unloaded (`agent/unload.rs`).
+#[derive(Clone)]
+pub struct UnloadHook {
+    pub store: Arc<crate::store::WorkspaceDb>,
+    pub session_id: String,
+    pub min_tokens: u64,
+    pub inline_tokens: u64,
+    /// Next transcript index the result will occupy (only used to mint the
+    /// pointer ref; kept unique per tool call).
+    pub position: Arc<AtomicU64>,
 }
 
 fn needs_approval(name: &str) -> bool {
@@ -1526,10 +1541,14 @@ impl AgentTool for GuardedTool {
             );
         });
 
-        let result = self
+        let mut result = self
             .inner
             .execute(tool_call_id, params.clone(), signal, forward)
             .await;
+        if let (Ok(value), Some(hook)) = (result.as_mut(), self.runtime.unload.as_ref()) {
+            let tool_name = self.inner.schema().name.clone();
+            unload_tool_result(hook, tool_call_id, &tool_name, &params, value);
+        }
 
         // ---- emit diff for successful file mutations ----
         if result.is_ok() {
@@ -1549,6 +1568,74 @@ impl AgentTool for GuardedTool {
 
         result
     }
+}
+
+/// L0 / CCR: store a large tool result and hand the model a pointer instead.
+/// Best effort — a storage failure leaves the result untouched (the compaction
+/// layers still mask it later), because losing output is worse than a big one.
+fn unload_tool_result(
+    hook: &UnloadHook,
+    tool_call_id: &str,
+    tool_name: &str,
+    params: &Value,
+    result: &mut AgentToolResult,
+) {
+    use rpi_agent::types::TextContentOrImage;
+    let text: String = result
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            TextContentOrImage::Text(t) => Some(t.text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() || crate::agent::unload::is_unloaded_text(&text) {
+        return;
+    }
+    let tool_name = tool_name.to_string();
+    let tokens = (text.len() as u64 / 3).max(1);
+    if tokens < hook.min_tokens {
+        return;
+    }
+    let position = hook.position.fetch_add(1, Ordering::SeqCst) as usize;
+    let blob_ref = crate::agent::unload::ref_for(position);
+    let mut record = crate::store::MessageBlobRecord {
+        blob_ref: blob_ref.clone(),
+        session_id: hook.session_id.clone(),
+        tool_call_id: tool_call_id.to_string(),
+        tool_name: tool_name.clone(),
+        kind: crate::agent::unload::kind_of(&tool_name).to_string(),
+        tokens,
+        body: Some(text.clone()),
+        file_path: None,
+        position,
+        created_at: crate::protocol::now_ms(),
+    };
+    if tokens >= crate::agent::unload::BLOB_FILE_THRESHOLD_TOKENS {
+        match crate::agent::unload::export_blob(&hook.store, &hook.session_id, &record) {
+            Ok(exported) => record = exported,
+            Err(err) => {
+                tracing::warn!("unload export failed, keeping inline: {err}");
+            }
+        }
+    }
+    if hook.store.save_blob(&record).is_err() {
+        return;
+    }
+    let pointer = crate::agent::unload::pointer_text(
+        &blob_ref,
+        &tool_name,
+        tokens,
+        &crate::agent::unload::args_summary(&tool_name, params),
+        &text,
+    );
+    result.content = vec![TextContentOrImage::Text(rpi_ai::types::TextContent {
+        kind: rpi_ai::types::TextContentType,
+        text: pointer,
+        text_signature: None,
+    })];
+    let _ = hook.inline_tokens;
 }
 
 #[cfg(test)]

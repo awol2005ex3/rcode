@@ -44,7 +44,8 @@ mod context_stats_dir;
 // `crate::<module>::` paths keep working unchanged after the directory
 // split. This is a pure aliasing layer — no behaviour lives here.
 pub use agent::{
-    capabilities, edit_diff_util, edit_tool, faux, interaction, mcp, session, skills, tools,
+    capabilities, compaction, edit_diff_util, edit_tool, faux, interaction, mcp, nudge,
+    session, skills, tools, unload,
 };
 pub use bench::{dataset, export as bench_export, judge, runner};
 pub use export_dir::export;

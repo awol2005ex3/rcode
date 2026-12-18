@@ -132,6 +132,29 @@ pub struct AppConfig {
     pub compaction_threshold_ratio: f64,
     /// Fraction of the context window retained verbatim as the recent tail.
     pub compaction_retain_ratio: f64,
+    /// "mask_summary" (default, dsh-style four layers) or "tiered"
+    /// (arrival-time unloading + growth-cadence folding + T1/T2/T3 blocks).
+    pub compaction_mode: String,
+    /// Tiered mode: tool results at or above this many tokens are stored and
+    /// replaced by a pointer at arrival time (L0 / CCR).
+    pub ccr_enabled: bool,
+    pub ccr_min_tool_tokens: u64,
+    /// Tiered mode: `context_retrieve` inlines originals below this size.
+    pub ccr_inline_tokens: u64,
+    /// Tiered mode: fold when usage is at least this fraction of the window...
+    pub compact_nudge_min_usage: f64,
+    /// ...and the transcript grew by at least this many tokens since the last
+    /// fold offer (the growth cadence; bounded to [minGrowthFloor, 50K]).
+    pub compact_nudge_growth_tokens: u64,
+    /// Tiered mode: at or above this usage the cadence is bypassed.
+    pub compact_emergency_usage: f64,
+    /// Tiered mode: messages / tokens kept verbatim at the tail of every fold.
+    pub compact_preserve_recent_messages: usize,
+    pub compact_preserve_recent_tokens: u64,
+    /// Tiered mode: survival rounds before a block is promoted to "old".
+    pub compact_promotion_threshold: u32,
+    /// Tiered mode: minimum "old" blocks of the lower tier before distilling.
+    pub compact_min_old_gen_blocks: u32,
     /// Whether the active model accepts image inputs; when false attached images
     /// are dropped with a warning before the model is called.
     pub supports_vision: bool,
@@ -238,6 +261,17 @@ impl Default for AppConfig {
             compaction_enabled: true,
             compaction_threshold_ratio: DEFAULT_COMPACTION_THRESHOLD_RATIO,
             compaction_retain_ratio: DEFAULT_COMPACTION_RETAIN_RATIO,
+            compaction_mode: DEFAULT_COMPACTION_MODE.into(),
+            ccr_enabled: DEFAULT_CCR_ENABLED,
+            ccr_min_tool_tokens: DEFAULT_CCR_MIN_TOOL_TOKENS,
+            ccr_inline_tokens: DEFAULT_CCR_INLINE_TOKENS,
+            compact_nudge_min_usage: DEFAULT_COMPACT_NUDGE_MIN_USAGE,
+            compact_nudge_growth_tokens: DEFAULT_COMPACT_NUDGE_GROWTH_TOKENS,
+            compact_emergency_usage: DEFAULT_COMPACT_EMERGENCY_USAGE,
+            compact_preserve_recent_messages: DEFAULT_COMPACT_PRESERVE_RECENT_MESSAGES,
+            compact_preserve_recent_tokens: DEFAULT_COMPACT_PRESERVE_RECENT_TOKENS,
+            compact_promotion_threshold: DEFAULT_COMPACT_PROMOTION_THRESHOLD,
+            compact_min_old_gen_blocks: DEFAULT_COMPACT_MIN_OLD_GEN_BLOCKS,
             supports_vision: false,
             reasoning: false,
             https_proxy: String::new(),
@@ -273,6 +307,31 @@ pub const MAX_SUBAGENT_MAX_CONCURRENCY: usize = 16;
 /// keep the most recent 16% verbatim.
 pub const DEFAULT_COMPACTION_THRESHOLD_RATIO: f64 = 0.8;
 pub const DEFAULT_COMPACTION_RETAIN_RATIO: f64 = 0.16;
+/// Tiered compaction defaults, mirroring acp-kernel where it applies:
+/// fold when usage ≥45 % and the transcript grew ≥50K tokens (the growth floor
+/// is bounded to [20K, 50K] and does not scale with the window); bypass the
+/// cadence at the 75 % pressure band.
+pub const DEFAULT_COMPACTION_MODE: &str = "mask_summary";
+pub const DEFAULT_CCR_ENABLED: bool = true;
+pub const DEFAULT_CCR_MIN_TOOL_TOKENS: u64 = 4_000;
+pub const DEFAULT_CCR_INLINE_TOKENS: u64 = 4_000;
+pub const DEFAULT_COMPACT_NUDGE_MIN_USAGE: f64 = 0.45;
+pub const DEFAULT_COMPACT_NUDGE_GROWTH_TOKENS: u64 = 50_000;
+pub const DEFAULT_COMPACT_EMERGENCY_USAGE: f64 = 0.75;
+pub const DEFAULT_COMPACT_PRESERVE_RECENT_MESSAGES: usize = 3;
+pub const DEFAULT_COMPACT_PRESERVE_RECENT_TOKENS: u64 = 5_000;
+pub const DEFAULT_COMPACT_PROMOTION_THRESHOLD: u32 = 5;
+pub const DEFAULT_COMPACT_MIN_OLD_GEN_BLOCKS: u32 = 2;
+pub const COMPACTION_MODES: [&str; 2] = ["mask_summary", "tiered"];
+
+/// `Some(mode)` when the string names a known mode, otherwise `None`.
+pub fn normalize_compaction_mode(value: &str) -> Option<String> {
+    let value = value.trim();
+    COMPACTION_MODES
+        .iter()
+        .find(|mode| **mode == value)
+        .map(|mode| (*mode).to_string())
+}
 
 /// Keep user-supplied timeouts inside a usable range; `0` means "use default".
 pub fn clamp_timeout_secs(value: u64, fallback: u64) -> u64 {
@@ -670,6 +729,17 @@ pub struct ConfigPatch {
     pub compaction_enabled: Option<bool>,
     pub compaction_threshold_ratio: Option<f64>,
     pub compaction_retain_ratio: Option<f64>,
+    pub compaction_mode: Option<String>,
+    pub ccr_enabled: Option<bool>,
+    pub ccr_min_tool_tokens: Option<u64>,
+    pub ccr_inline_tokens: Option<u64>,
+    pub compact_nudge_min_usage: Option<f64>,
+    pub compact_nudge_growth_tokens: Option<u64>,
+    pub compact_emergency_usage: Option<f64>,
+    pub compact_preserve_recent_messages: Option<usize>,
+    pub compact_preserve_recent_tokens: Option<u64>,
+    pub compact_promotion_threshold: Option<u32>,
+    pub compact_min_old_gen_blocks: Option<u32>,
     #[serde(default)]
     pub site_title: Option<String>,
     #[serde(default)]
@@ -1085,6 +1155,17 @@ pub struct SettingsView {
     pub compaction_enabled: bool,
     pub compaction_threshold_ratio: f64,
     pub compaction_retain_ratio: f64,
+    pub compaction_mode: String,
+    pub ccr_enabled: bool,
+    pub ccr_min_tool_tokens: u64,
+    pub ccr_inline_tokens: u64,
+    pub compact_nudge_min_usage: f64,
+    pub compact_nudge_growth_tokens: u64,
+    pub compact_emergency_usage: f64,
+    pub compact_preserve_recent_messages: usize,
+    pub compact_preserve_recent_tokens: u64,
+    pub compact_promotion_threshold: u32,
+    pub compact_min_old_gen_blocks: u32,
     /// Brand title shown in the topbar + browser tab ("rcode" by default).
     pub site_title: String,
     /// Brand favicon: an uploaded image as a data URL, or a short glyph if none
@@ -1135,6 +1216,17 @@ pub struct SettingsPatch {
     pub compaction_enabled: Option<bool>,
     pub compaction_threshold_ratio: Option<f64>,
     pub compaction_retain_ratio: Option<f64>,
+    pub compaction_mode: Option<String>,
+    pub ccr_enabled: Option<bool>,
+    pub ccr_min_tool_tokens: Option<u64>,
+    pub ccr_inline_tokens: Option<u64>,
+    pub compact_nudge_min_usage: Option<f64>,
+    pub compact_nudge_growth_tokens: Option<u64>,
+    pub compact_emergency_usage: Option<f64>,
+    pub compact_preserve_recent_messages: Option<usize>,
+    pub compact_preserve_recent_tokens: Option<u64>,
+    pub compact_promotion_threshold: Option<u32>,
+    pub compact_min_old_gen_blocks: Option<u32>,
     #[serde(default)]
     pub site_title: Option<String>,
     #[serde(default)]

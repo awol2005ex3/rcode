@@ -2,6 +2,7 @@
 //! skills, edit tooling, and interaction (todo / ask-user) tools.
 
 pub mod capabilities;
+pub mod compaction;
 pub mod edit_diff_util;
 pub mod edit_tool;
 pub mod faux;
@@ -10,7 +11,9 @@ pub mod lookup_tools;
 pub mod mcp;
 pub mod memory;
 pub mod memory_embedding;
+pub mod nudge;
 pub mod session;
 pub mod skills;
 pub mod subagent;
+pub mod unload;
 pub mod tools;

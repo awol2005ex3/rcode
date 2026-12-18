@@ -51,6 +51,23 @@ function settingsField(kind, idx, field, label, value, opts = {}) {
 // serialises it back via collectEmbeddingConfig(). Each model row edits the
 // array directly, so the UI has no separate temp state to reconcile.
 
+// Only the fields of the selected compaction mode stay visible, so the
+// threshold pair and the growth-cadence pair never look like competing knobs.
+function renderCompactionMode(mode) {
+  const tiered = mode === 'tiered';
+  const thresholdRow = $('#cfg-compaction-threshold-row');
+  const tieredRow = $('#cfg-compaction-tiered-row');
+  const tieredRow2 = $('#cfg-compaction-tiered-row2');
+  if (thresholdRow) thresholdRow.style.display = tiered ? 'none' : '';
+  if (tieredRow) tieredRow.style.display = tiered ? '' : 'none';
+  if (tieredRow2) tieredRow2.style.display = tiered ? '' : 'none';
+  const select = $('#cfg-compaction-mode');
+  if (select && !select.dataset.compactionWired) {
+    select.dataset.compactionWired = '1';
+    select.onchange = () => renderCompactionMode(select.value);
+  }
+}
+
 function renderEmbeddingConfig() {
   const emb = S.settings.embedding
     || { enabled: false, active_model: '', models: [] };
@@ -147,6 +164,13 @@ async function openSettings() {
     $('#cfg-compaction').checked = S.settings.compaction_enabled !== false;
     $('#cfg-compaction-threshold').value = S.settings.compaction_threshold_ratio ?? 0.8;
     $('#cfg-compaction-retain').value = S.settings.compaction_retain_ratio ?? 0.16;
+    const compactionMode = S.settings.compaction_mode || 'mask_summary';
+    $('#cfg-compaction-mode').value = compactionMode;
+    $('#cfg-compaction-nudge-min').value = S.settings.compact_nudge_min_usage ?? 0.45;
+    $('#cfg-compaction-growth').value = S.settings.compact_nudge_growth_tokens ?? 50000;
+    $('#cfg-compaction-emergency').value = S.settings.compact_emergency_usage ?? 0.75;
+    $('#cfg-ccr-min-tokens').value = S.settings.ccr_min_tool_tokens ?? 4000;
+    renderCompactionMode(compactionMode);
     $('#cfg-memory').checked = S.settings.memory_enabled !== false;
     $('#cfg-subagent').checked = !!S.settings.subagent_enabled;
     $('#cfg-subagent-depth').value = S.settings.subagent_max_depth ?? 1;
@@ -202,6 +226,11 @@ async function saveSettings() {
     compaction_enabled: $('#cfg-compaction').checked,
     compaction_threshold_ratio: Number($('#cfg-compaction-threshold').value) || 0.8,
     compaction_retain_ratio: Number($('#cfg-compaction-retain').value) || 0.16,
+    compaction_mode: $('#cfg-compaction-mode').value || 'mask_summary',
+    compact_nudge_min_usage: Number($('#cfg-compaction-nudge-min').value) || 0.45,
+    compact_nudge_growth_tokens: Number($('#cfg-compaction-growth').value) || 50000,
+    compact_emergency_usage: Number($('#cfg-compaction-emergency').value) || 0.75,
+    ccr_min_tool_tokens: Number($('#cfg-ccr-min-tokens').value) || 4000,
     memory_enabled: $('#cfg-memory').checked,
     subagent_enabled: $('#cfg-subagent').checked,
     subagent_max_depth: Number($('#cfg-subagent-depth').value) || 0,

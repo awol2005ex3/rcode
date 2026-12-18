@@ -292,11 +292,25 @@ impl SubagentHost {
         // 审批事件转发到父会话：用户在父会话里就能批准子 agent 的敏感操作。
         let forwarder = spawn_approval_forwarder(child_bus.clone(), self.parent_bus.clone());
 
+        let unload = if self.cfg.ccr_enabled
+            && crate::agent::nudge::mode_is_tiered(&self.cfg)
+        {
+            Some(crate::tools::UnloadHook {
+                store: self.store.clone(),
+                session_id: meta.id.clone(),
+                min_tokens: self.cfg.ccr_min_tool_tokens,
+                inline_tokens: self.cfg.ccr_inline_tokens,
+                position: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            })
+        } else {
+            None
+        };
         let runtime = ToolRuntime {
             bus: child_bus.clone(),
             approvals: self.approvals.clone(),
             workspace: self.workspace.clone(),
             auto_approve: self.auto_approve.clone(),
+            unload,
         };
         let mut tools = build_tools(&runtime);
         if let Some(allow) = def.tools.as_ref() {

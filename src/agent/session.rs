@@ -17,7 +17,7 @@ use rpi_ai::model::{MaxTokensField, OpenaiCompletionsCompat, OpenaiThinkingForma
 use rpi_ai::types::{ImageContentType, StopReason};
 use rpi_ai::{
     Api, AssistantMessageEvent, Content, Context as AiContext, ImageContent,
-    InputModality, Message as AiMessage, Model, Provider, SimpleStreamOptions, StreamingProtocolCompat,
+    InputModality, Model, Provider, SimpleStreamOptions, StreamingProtocolCompat,
     ThinkingLevel, UserContent, UserMessage,
 };
 use serde_json::{Value, json};
@@ -32,6 +32,10 @@ use crate::faux::demo_steps;
 use crate::protocol::{
     AppConfig, BASELINE_SYSTEM_PROMPT, PromptImage, SessionMeta, clamp_max_tokens, now_ms,
 };
+use crate::agent::compaction::{
+    self as compaction, CompactionReport, strategy_label as compaction_strategy_label,
+    handoff_hint,
+};
 use crate::store::{GlobalDb, WorkspaceDb};
 use crate::tools::{ToolRuntime, build_tools, shell_kind};
 
@@ -41,6 +45,14 @@ pub type SharedFlag = Arc<AtomicBool>;
 /// Hard-coded capacity of the openai-compatible model (`build_agent`). Shared
 /// with the compaction trigger, which measures against the same window.
 pub const MODEL_CONTEXT_WINDOW: u64 = 128_000;
+
+/// Capacity the compaction triggers measure against. The model profile has no
+/// per-model window yet, so every profile uses the hard-coded capacity above;
+/// this indirection exists so a per-model value can land here without touching
+/// the compaction layers.
+pub(crate) fn resolve_model_context_window(_cfg: &AppConfig) -> u64 {
+    MODEL_CONTEXT_WINDOW
+}
 
 /// RAII guard for an in-flight prompt run. Clears `running` and the stored task
 /// handle when dropped, no matter how the run ends (normal return, early bail,
@@ -109,6 +121,12 @@ pub struct Session {
     /// the model call is skipped and only the local compaction layers run, so a
     /// broken summarizer cannot cost one doomed call per prompt.
     compaction_failures: AtomicU64,
+    /// Tiered mode: transcript size at the last fold (the nudge cadence
+    /// baseline). `0` = no fold yet (first sight).
+    compact_baseline_tokens: AtomicU64,
+    /// Tiered mode: an offer was made and not answered yet — no repeat until
+    /// the transcript grows again.
+    compact_offer_pending: AtomicBool,
 }
 
 impl Session {
@@ -143,6 +161,8 @@ impl Session {
             managed_mcp: AsyncRwLock::new(Vec::new()),
             managed_skills: AsyncRwLock::new(Vec::new()),
             compaction_failures: AtomicU64::new(0),
+            compact_baseline_tokens: AtomicU64::new(0),
+            compact_offer_pending: AtomicBool::new(false),
         })
     }
 
@@ -310,7 +330,39 @@ impl Session {
         // panicking task would leave `running` stuck true and the UI would
         // replay the session as still running after every refresh.
         let _guard = RunGuard(self.clone());
+        // Tiered mode: rebuild the view and run the nudge cadence before the
+        // Agent is built (the previous turn's tool results have landed by now).
+        if let Err(err) = self.prepare_tiered(&self.effective_cfg().await).await {
+            tracing::warn!("tiered compaction prepare failed: {err:#}");
+        }
         self.do_run(text, images).await
+    }
+
+    /// Tiered mode: rebuild the model view and run the nudge cadence BEFORE the
+    /// Agent is built. Unloading of oversized tool results happens here too (the
+    /// previous turn's results have landed by now). Cheap and idempotent, so it
+    /// runs on every prompt; nothing happens below the usage floor.
+    async fn prepare_tiered(&self, cfg: &AppConfig) -> Result<()> {
+        if !crate::agent::nudge::mode_is_tiered(cfg) || !cfg.compaction_enabled {
+            return Ok(());
+        }
+        self.sync_tiered(cfg, false).await.map(|_| ())
+    }
+
+    /// Tiered mode: render the view and decide whether to fold. Returns the
+    /// report when a fold ran.
+    pub(crate) async fn sync_tiered(
+        &self,
+        cfg: &AppConfig,
+        lower_threshold: bool,
+    ) -> Result<Option<CompactionReport>> {
+        if !cfg.compaction_enabled {
+            return Ok(None);
+        }
+        // Drop the cached Agent first: it would otherwise keep serving the raw
+        // transcript and overwrite the rendered view on its next save.
+        self.invalidate().await;
+        crate::agent::compaction::tiered_sync(self, cfg, lower_threshold).await
     }
 
     /// Store the spawned prompt task's own handle so `cancel()` can force-abort
@@ -609,7 +661,7 @@ impl Session {
                                         })
                                         .unwrap_or(false);
                                     current_tokens =
-                                        messages.iter().map(estimate_message_tokens).sum();
+                                        messages.iter().map(Session::estimate_message_tokens).sum();
                                 }
                                 // The continuation only pays off when there is
                                 // history worth folding: if the transcript is
@@ -904,7 +956,7 @@ impl Session {
         Ok(())
     }
 
-    async fn get_agent(&self) -> Result<Arc<Agent>> {
+    pub(crate) async fn get_agent(&self) -> Result<Arc<Agent>> {
         if let Some(agent) = self.agent.lock().await.as_ref() {
             return Ok(agent.clone());
         }
@@ -929,7 +981,7 @@ impl Session {
     /// session's real bus and its persisted transcript; the post-run memory
     /// summary passes a silent bus and a compact context so its events never
     /// persist or reach the visible session stream.
-    async fn build_agent_on(
+    pub(crate) async fn build_agent_on(
         &self,
         bus: SharedBus,
         messages: Vec<AgentMessage>,
@@ -947,11 +999,28 @@ impl Session {
             build_openai_provider(&cfg)?
         };
 
+        // L0 / CCR: unload oversized tool results at arrival (tiered mode only;
+        // the silent memory-summary bus keeps its results inline).
+        let unload = if cfg.ccr_enabled
+            && crate::agent::nudge::mode_is_tiered(&cfg)
+            && !bus.is_silent()
+        {
+            Some(crate::tools::UnloadHook {
+                store: self.store.clone(),
+                session_id: self.meta.id.clone(),
+                min_tokens: cfg.ccr_min_tool_tokens,
+                inline_tokens: cfg.ccr_inline_tokens,
+                position: Arc::new(AtomicU64::new(0)),
+            })
+        } else {
+            None
+        };
         let runtime = ToolRuntime {
             bus: bus.clone(),
             approvals: self.approvals.clone(),
             workspace,
             auto_approve: self.auto_approve.clone(),
+            unload,
         };
         // `.agents` is re-scanned on every Agent build. MCP handshakes are
         // time-boxed so a dead server can never stall the first prompt.
@@ -974,6 +1043,15 @@ impl Session {
             bus.clone(),
             self.questions.clone(),
         )));
+        // L0 / CCR: let the model resolve `[unloaded …]` pointers back to the
+        // original tool output (tiered mode only; the rows only exist there).
+        if cfg.ccr_enabled && crate::agent::nudge::mode_is_tiered(&cfg) && !bus.is_silent() {
+            tools.push(Arc::new(crate::agent::unload::RetrieveTool::new(
+                &self.store,
+                self.meta.id.clone(),
+                cfg.ccr_inline_tokens,
+            )));
+        }
         // Memory tools: let the agent persist/recall reusable experiences and
         // pitfalls. Always present (the master switch is checked at recall time
         // in `do_run`); they are data-only, so no approval gate is needed.
@@ -1064,12 +1142,12 @@ impl Session {
         Ok(Arc::new(agent))
     }
 
-    /// Estimate context pressure against the model window and, past the
-    /// configured threshold, shrink the transcript. Layers, in order:
-    ///   A. observation masking (local) — bulky tool payloads become previews;
-    ///   0. summary checkpoint (one model call) — only when it actually pays;
-    ///   C. hard truncation (local) — anchor + recent tail, middle dropped;
-    ///   E. handoff (local) — transcript replaced by a record in `workspace.sqlite`.
+    /// Estimate context pressure against the model window and shrink the
+    /// transcript when needed. Two implementations share this entry point:
+    ///   * `mask_summary` (default) — the dsh-style four layers described on
+    ///     `compaction::maybe_compact`;
+    ///   * `tiered` — arrival-time unloading + model-driven folding + T1/T2/T3
+    ///     blocks (see `agent/compaction.rs`).
     /// Returns `Ok(None)` when nothing needed compacting; the compacted
     /// transcript is persisted so the next `build_agent()` picks it up.
     async fn maybe_compact(
@@ -1077,217 +1155,65 @@ impl Session {
         cfg: &AppConfig,
         lower_threshold: bool,
     ) -> Result<Option<CompactionReport>> {
-        let messages = self.store.read_messages(&self.meta.id)?;
-        let before_tokens: u64 = messages.iter().map(estimate_message_tokens).sum();
-        // Two entry points share this fn:
-        // - pre-prompt (lower_threshold=false): the transcript must actually be
-        //   pressing the context window before it is worth a summarizer call.
-        // - length-continuation (lower_threshold=true): max_tokens truncation
-        //   says nothing about context pressure, so the normal 80 % gate almost
-        //   never opens. The continuation's goal is to shrink history so the
-        //   retry fits; compress whenever there is anything worth folding (the
-        //   transcript exceeds the retained tail).
-        let ratio = if lower_threshold {
-            cfg.compaction_retain_ratio
-        } else {
-            cfg.compaction_threshold_ratio
-        };
-        let threshold = (MODEL_CONTEXT_WINDOW as f64 * ratio) as u64;
-        if before_tokens <= threshold {
-            return Ok(None);
-        }
-        // Escalating to a handoff is only justified by real window pressure,
-        // never by the lowered continuation gate.
-        let window_threshold = (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_threshold_ratio) as u64;
-        let retain_tokens = (MODEL_CONTEXT_WINDOW as f64 * cfg.compaction_retain_ratio) as u64;
-        self.bus.emit(
-            "status",
-            json!({
-                "state": "running",
-                "text": format!(
-                    "上下文接近模型窗口上限（约 {before_tokens} / {} tokens），正在压缩历史…",
-                    MODEL_CONTEXT_WINDOW
-                )
-            }),
-        );
-
-        // Layer A: mask first. It is free, cannot fail, and shrinks both the
-        // region the summarizer has to read and the tail it would keep.
-        let (mut working, masked_count) = mask_observations(&messages);
-        let mut strategy = CompactionStrategy::Mask;
-        let mut compacted = masked_count;
-        let mut handoff_id: Option<String> = None;
-
-        // Layer 0: the summary checkpoint, only when there is a foldable region
-        // and the summarizer has not just failed twice in a row.
-        let mut summary_used = false;
-        let failures = self.compaction_failures.load(Ordering::SeqCst);
-        if let Some(keep_from) = select_keep_from(&working, retain_tokens) {
-            if failures < MAX_CONSECUTIVE_COMPACTION_FAILURES {
-                match build_openai_provider(cfg) {
-                    Ok((provider, model)) => {
-                        match summarize_region(
-                            provider,
-                            model,
-                            &working[..keep_from],
-                            cfg,
-                            || self.cancel_requested.load(Ordering::SeqCst),
-                        )
-                        .await
-                        {
-                            Ok(summary) => {
-                                let mut candidate =
-                                    Vec::with_capacity(working.len() - keep_from + 1);
-                                candidate.push(AgentMessage::User(UserMessage::new(
-                                    UserContent::Text(frame_summary(&summary)),
-                                    now_ms(),
-                                )));
-                                candidate.extend_from_slice(&working[keep_from..]);
-                                let candidate_tokens: u64 =
-                                    candidate.iter().map(estimate_message_tokens).sum();
-                                let working_tokens: u64 =
-                                    working.iter().map(estimate_message_tokens).sum();
-                                if (candidate_tokens as f64)
-                                    <= working_tokens as f64 * (1.0 - MIN_SUMMARY_GAIN)
-                                {
-                                    working = candidate;
-                                    strategy = CompactionStrategy::Summary;
-                                    compacted = keep_from;
-                                    summary_used = true;
-                                    self.compaction_failures.store(0, Ordering::SeqCst);
-                                } else {
-                                    tracing::warn!(
-                                        "compaction summary did not pay off ({working_tokens} → {candidate_tokens} tokens); using local fallback"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                if !self.cancel_requested.load(Ordering::SeqCst) {
-                                    self.compaction_failures.fetch_add(1, Ordering::SeqCst);
-                                }
-                                tracing::warn!(
-                                    "compaction summarizer failed, using local fallback: {err:#}"
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.compaction_failures.fetch_add(1, Ordering::SeqCst);
-                        tracing::warn!("compaction provider unavailable: {err:#}");
-                    }
-                }
-            }
-        }
-
-        // Layer C: hard truncation whenever the summary path did not run or did
-        // not pay off.
-        if !summary_used {
-            if let Some(truncated) = hard_truncate(&working) {
-                compacted = compacted.max(working.len() - truncated.len());
-                working = truncated;
-                strategy = CompactionStrategy::Truncate;
-            }
-        }
-
-        let mut after_tokens: u64 = working.iter().map(estimate_message_tokens).sum();
-
-        // Layer E: nothing local helped (or a single message alone blows the
-        // window). Externalise the session into `workspace.sqlite` and restart
-        // from the handoff record.
-        if after_tokens >= before_tokens || after_tokens > window_threshold {
-            let reason = if after_tokens >= before_tokens {
-                "local compaction could not shrink the transcript"
-            } else {
-                "transcript still above the window threshold after local compaction"
-            };
-            let content = build_handoff_content(&messages, before_tokens, reason);
-            let files = collect_touched_files(&messages);
-            let record = self
-                .store
-                .save_handoff(&self.meta.id, reason, &content, &files, before_tokens)?;
-            working = vec![AgentMessage::User(UserMessage::new(
-                UserContent::Text(format!(
-                    "{HANDOFF_PREAMBLE}\n\n<session-handoff id=\"{}\">\n{content}\n</session-handoff>",
-                    record.id
-                )),
-                now_ms(),
-            ))];
-            after_tokens = working.iter().map(estimate_message_tokens).sum();
-            compacted = messages.len();
-            strategy = CompactionStrategy::Handoff;
-            handoff_id = Some(record.id);
-        }
-
-        // Drop the cached Agent first: its `invalidate()` save would overwrite
-        // the compacted rows with the full transcript. After the drop, the
-        // explicit save wins and the next build reads the checkpoint.
-        self.invalidate().await;
-        self.store.save_messages(&self.meta.id, &working)?;
-        Ok(Some(CompactionReport {
-            compacted,
-            before_tokens,
-            after_tokens,
-            strategy: strategy.as_str(),
-            handoff_id,
-        }))
+        crate::agent::compaction::maybe_compact(self, cfg, lower_threshold).await
     }
-}
 
-/// Which layer produced the compacted transcript.
-#[derive(Clone, Copy)]
-enum CompactionStrategy {
-    /// Observation masking only (local).
-    Mask,
-    /// Model-written summary checkpoint over the folded region.
-    Summary,
-    /// Hard truncation: anchor + recent tail (local).
-    Truncate,
-    /// Transcript replaced by a `workspace.sqlite` handoff record (local).
-    Handoff,
-}
+    // ---- accessors used by `agent/compaction.rs` (tiered mode) ----
 
-impl CompactionStrategy {
-    fn as_str(self) -> &'static str {
-        match self {
-            CompactionStrategy::Mask => "mask",
-            CompactionStrategy::Summary => "summary",
-            CompactionStrategy::Truncate => "truncate",
-            CompactionStrategy::Handoff => "handoff",
+    /// Token estimate of one message (UTF-8 bytes / 3; images flat-priced).
+    pub(crate) fn estimate_message_tokens(message: &AgentMessage) -> u64 {
+        compaction::estimate_message_tokens(message)
+    }
+
+    pub(crate) fn store(&self) -> &Arc<WorkspaceDb> {
+        &self.store
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.meta.id
+    }
+
+    pub(crate) fn compact_baseline(&self) -> Option<u64> {
+        match self.compact_baseline_tokens.load(Ordering::SeqCst) {
+            0 => None,
+            tokens => Some(tokens),
         }
     }
-}
 
-/// Short Chinese label for a strategy tag, for the status line.
-fn compaction_strategy_label(strategy: &str) -> &'static str {
-    match strategy {
-        "mask" => "工具输出掩码",
-        "summary" => "摘要合并",
-        "truncate" => "硬截断",
-        "handoff" => "交接记录",
-        _ => "压缩",
+    pub(crate) fn set_compact_baseline(&self, tokens: u64) {
+        self.compact_baseline_tokens.store(tokens.max(1), Ordering::SeqCst);
+        self.compact_offer_pending.store(false, Ordering::SeqCst);
     }
-}
 
-/// Extra status text when the transcript was replaced by a handoff record.
-fn handoff_hint(handoff_id: Option<&str>) -> String {
-    match handoff_id {
-        Some(id) => format!(
-            "；历史已无法继续压缩，已写入交接记录 {id}（workspace.sqlite 的 handoff 表），建议开启新会话继续"
-        ),
-        None => String::new(),
+    pub(crate) fn compact_offer_pending(&self) -> bool {
+        self.compact_offer_pending.load(Ordering::SeqCst)
     }
-}
 
-/// Result of a successful compaction, for the status line.
-struct CompactionReport {
-    /// Number of leading messages folded into the summary.
-    compacted: usize,
-    before_tokens: u64,
-    after_tokens: u64,
-    /// Which layer produced the result: mask / summary / truncate / handoff.
-    strategy: &'static str,
-    /// Set when the transcript was replaced by a handoff record.
-    handoff_id: Option<String>,
+    pub(crate) fn mark_compact_offer_pending(&self) {
+        self.compact_offer_pending.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn note_compaction_failure(&self) {
+        self.compaction_failures.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn note_compaction_success(&self) {
+        self.compaction_failures.store(0, Ordering::SeqCst);
+    }
+
+    /// Whether the summarizer has failed so often that the model call should be
+    /// skipped this round (only the local layers run). A broken endpoint or a
+    /// model that rejects the compaction prompt must not cost one doomed call
+    /// per prompt.
+    pub(crate) fn compaction_model_exhausted(&self) -> bool {
+        self.compaction_failures.load(Ordering::SeqCst)
+            >= crate::agent::compaction::MAX_CONSECUTIVE_COMPACTION_FAILURES
+    }
+
+    pub(crate) fn compaction_cancelled(&self) -> bool {
+        self.cancel_requested.load(Ordering::SeqCst)
+    }
+
 }
 
 /// Build the non-faux provider used both by `build_agent` and by the
@@ -1892,610 +1818,5 @@ pub(crate) fn map_agent_event(
                 }),
             );
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Context compaction (dsh compaction-basic port)
-//
-// Trigger: estimated transcript tokens exceed `context_window * threshold`.
-// Selection: keep a recent verbatim tail worth `context_window * retain`
-// tokens; the boundary never splits an assistant tool-call / tool-result pair.
-// Replacement: the compacted span is condensed by one auxiliary model call
-// into a structured checkpoint, framed as a single user message that replaces
-// the whole span in the persisted transcript.
-// ---------------------------------------------------------------------------
-
-/// Tags wrapping the structured summary inside the replacement user message.
-const SUMMARY_OPEN_TAG: &str = "<compacted-summary>";
-const SUMMARY_CLOSE_TAG: &str = "</compacted-summary>";
-
-/// Delivered as the FINAL user message after the replayed region rather than a
-/// system prompt, mirroring dsh: the compaction call shares its prefix with the
-/// conversation so provider caches stay warm.
-const COMPACTION_INSTRUCTION: &str = r##"You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
-
-Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.
-
-## Primary Request and Intent
-- [the user's original and evolving goals; quote verbatim where the exact wording matters]
-
-## Key Technical Concepts
-- [technologies, frameworks, patterns, and conventions in play]
-
-## Files and Code
-- [exact path: why it matters, key changes or snippets]
-
-## Errors and Fixes
-- [error: how it was resolved, plus any related user feedback]
-
-## Pending Jobs
-- [explicitly requested work not yet completed]
-
-## Current Work
-- [precisely what was in progress at this checkpoint]
-
-## Next Step
-- [the single next action, directly in line with the most recent request, or "(none)"]
-
-## Critical Context
-- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]
-
-Rules:
-- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.
-- Capture user feedback and explicit instructions faithfully, especially corrections.
-- Do NOT mention this summarization request or that the context was compacted.
-- Output only the checkpoint text: do not call any tool or take any other action.
-- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure."##;
-
-/// Framing that makes the replacement user message read as established context.
-const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.";
-
-/// Rough token estimate: UTF-8 bytes / 3. Over-counts ASCII (≈4 bytes per
-/// token) which is the safe direction — compacting a little early is fine,
-/// compacting too late means an overflowing request. Images are flat-priced
-/// because base64 length says nothing about vision tokens.
-fn estimate_message_tokens(message: &AgentMessage) -> u64 {
-    let text_len = match message {
-        AgentMessage::User(user) => match &user.content {
-            UserContent::Text(text) => text.len(),
-            UserContent::Blocks(blocks) => Content::text_only(blocks, "\n").len(),
-        },
-        AgentMessage::Assistant(a) => a
-            .content
-            .iter()
-            .map(|c| match c {
-                Content::Text(t) => t.text.len(),
-                Content::Thinking(t) => t.thinking.len(),
-                Content::ToolCall(call) => call.arguments.to_string().len(),
-                Content::Image(_) => 4_096,
-            })
-            .sum(),
-        AgentMessage::ToolResult(result) => Content::text_only(&result.content, "\n").len(),
-        AgentMessage::Custom(custom) => Content::text_only(&custom.content, "\n").len(),
-    };
-    (text_len as u64 / 3).max(1)
-}
-
-/// Index of the first message kept verbatim (`messages[keep_from..]`), or None
-/// when there is nothing worth compacting. Walks back from the tail until the
-/// retained window holds at least `retain_tokens`, then moves the boundary
-/// forward past tool results so a compacted assistant tool call is never
-/// separated from its result.
-fn select_keep_from(messages: &[AgentMessage], retain_tokens: u64) -> Option<usize> {
-    if messages.is_empty() {
-        return None;
-    }
-    let mut accumulated = 0u64;
-    let mut keep_from = messages.len();
-    for (idx, message) in messages.iter().enumerate().rev() {
-        accumulated += estimate_message_tokens(message);
-        keep_from = idx;
-        if accumulated >= retain_tokens {
-            break;
-        }
-    }
-    // A boundary resting on a tool result means its tool call would sit in the
-    // compacted region and the request would be rejected; pull the pair into
-    // the tail instead. Backing off to 0 means nothing can be compacted.
-    while keep_from > 0 && matches!(messages[keep_from], AgentMessage::ToolResult(_)) {
-        keep_from -= 1;
-    }
-    if keep_from == 0 {
-        return None;
-    }
-    Some(keep_from)
-}
-
-/// `AgentMessage` → provider-facing `Message`; custom app messages drop out,
-/// same as the agent loop's default converter.
-fn to_ai_message(message: &AgentMessage) -> Option<AiMessage> {
-    match message {
-        AgentMessage::User(user) => Some(AiMessage::User(user.clone())),
-        AgentMessage::Assistant(a) => Some(AiMessage::Assistant(a.clone())),
-        AgentMessage::ToolResult(t) => Some(AiMessage::ToolResult(t.clone())),
-        AgentMessage::Custom(_) => None,
-    }
-}
-
-/// Run one auxiliary summarization call over the compacted region. The region's
-/// messages are replayed verbatim with the compaction instruction appended as
-/// the final user message. Fails on a model error or the overall deadline;
-/// callers are expected to degrade to "no compaction this round".
-async fn summarize_region(
-    provider: Arc<dyn Provider>,
-    model: Model,
-    region: &[AgentMessage],
-    cfg: &AppConfig,
-    cancelled: impl Fn() -> bool,
-) -> Result<String> {
-    let mut converted: Vec<AiMessage> = region.iter().filter_map(to_ai_message).collect();
-    // The region's last assistant may carry tool calls whose results never
-    // arrived (an interrupted turn tail). A dangling tool call without its
-    // result is rejected by providers, so strip the call blocks and keep the
-    // prose; if nothing is left, drop the message.
-    if let Some(AiMessage::Assistant(last)) = converted.last_mut() {
-        if last.content.iter().any(|c| matches!(c, Content::ToolCall(_))) {
-            last.content
-                .retain(|c| !matches!(c, Content::ToolCall(_)));
-            if last.content.is_empty() {
-                converted.pop();
-            }
-        }
-    }
-    converted.push(AiMessage::User(UserMessage::new(
-        UserContent::Text(COMPACTION_INSTRUCTION.to_string()),
-        now_ms(),
-    )));
-    let ctx = AiContext::new(converted);
-    let mut opts = SimpleStreamOptions::default();
-    opts.api_key = if cfg.api_key.is_empty() {
-        None
-    } else {
-        Some(cfg.api_key.clone())
-    };
-    opts.timeout = Some(Duration::from_secs(180));
-    opts.stream_idle_timeout = Some(Duration::from_secs(cfg.stream_idle_timeout_secs.max(30)));
-    // A failed compaction must not drag on: no retries, one bounded attempt.
-    opts.max_retries = Some(0);
-    opts.max_tokens = Some(4096);
-
-    let mut source = provider.stream_simple(&model, &ctx, &opts).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
-    let mut summary = String::new();
-    loop {
-        let event = tokio::time::timeout_at(deadline, source.next())
-            .await
-            .map_err(|_| anyhow!("摘要请求超时（180s）"))?;
-        let Some(event) = event else {
-            break;
-        };
-        if cancelled() {
-            anyhow::bail!("压缩已取消");
-        }
-        match event {
-            AssistantMessageEvent::TextDelta { delta, .. } => summary.push_str(&delta),
-            AssistantMessageEvent::Error { error, .. } => {
-                let detail = error
-                    .error_message
-                    .unwrap_or_else(|| "模型返回错误".into());
-                anyhow::bail!(
-                    "摘要模型返回错误：{}",
-                    detail.chars().take(160).collect::<String>()
-                );
-            }
-            AssistantMessageEvent::Done { .. } => break,
-            _ => {}
-        }
-    }
-    let summary = summary.trim().to_string();
-    if summary.is_empty() {
-        anyhow::bail!("摘要为空");
-    }
-    Ok(summary)
-}
-
-/// Wrap the raw summary in the durable checkpoint framing.
-fn frame_summary(summary: &str) -> String {
-    format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}")
-}
-
-// ---------------------------------------------------------------------------
-// Compaction fallbacks (observation masking → hard truncation → handoff)
-//
-// Summarization is the nice path, but it is a model call: it can fail, time
-// out, or simply not pay for itself when the foldable region is small. The
-// three layers below are local and deterministic, so a compaction round always
-// ends with a smaller transcript instead of "nothing happened this round".
-// ---------------------------------------------------------------------------
-
-/// Blocks longer than this (in chars) are candidates for masking.
-const MASK_TEXT_THRESHOLD_CHARS: usize = 1_500;
-/// Preview kept at the head / tail of a masked block.
-const MASK_HEAD_CHARS: usize = 400;
-const MASK_TAIL_CHARS: usize = 200;
-
-/// Messages kept verbatim by the hard truncation, before tool-pair backoff.
-const HARD_KEEP_RECENT_MESSAGES: usize = 6;
-/// Cap for the "original request" anchor re-inserted by the hard truncation.
-const HARD_ANCHOR_CHARS: usize = 2_000;
-/// A summary must shrink the transcript by at least this fraction, otherwise it
-/// is treated as not worth its cost and the local fallback takes over.
-const MIN_SUMMARY_GAIN: f64 = 0.15;
-/// After this many consecutive summarizer failures the model call is skipped
-/// entirely and only the local layers run.
-const MAX_CONSECUTIVE_COMPACTION_FAILURES: u64 = 2;
-
-/// Head/tail preview of `text` with an explicit "N chars masked" marker in the
-/// middle. Char-based so multi-byte content never splits a code point.
-fn clip_middle(text: &str, head: usize, tail: usize, label: &str) -> String {
-    let total = text.chars().count();
-    if total <= head + tail {
-        return text.to_string();
-    }
-    let head_s: String = text.chars().take(head).collect();
-    let tail_s: String = text.chars().skip(total - tail).collect();
-    format!(
-        "{head_s}\n… [{label}: {} chars masked] …\n{tail_s}",
-        total - head - tail
-    )
-}
-
-/// Mask every oversized block in place. Returns whether anything changed.
-fn mask_blocks(blocks: &mut Vec<Content>, label: &str) -> bool {
-    let mut changed = false;
-    for block in blocks.iter_mut() {
-        match block {
-            Content::Text(t) => {
-                if t.text.chars().count() > MASK_TEXT_THRESHOLD_CHARS {
-                    t.text = clip_middle(&t.text, MASK_HEAD_CHARS, MASK_TAIL_CHARS, label);
-                    changed = true;
-                }
-            }
-            Content::Thinking(t) => {
-                if t.thinking.chars().count() > MASK_TEXT_THRESHOLD_CHARS {
-                    t.thinking = clip_middle(&t.thinking, MASK_HEAD_CHARS, MASK_TAIL_CHARS, label);
-                    changed = true;
-                }
-            }
-            Content::ToolCall(call) => {
-                let rendered = call.arguments.to_string();
-                if rendered.chars().count() > MASK_TEXT_THRESHOLD_CHARS {
-                    let preview: String = rendered.chars().take(MASK_HEAD_CHARS).collect();
-                    call.arguments = json!({
-                        "_masked": format!(
-                            "{preview} … [tool arguments: {} chars masked]",
-                            rendered.chars().count() - MASK_HEAD_CHARS
-                        )
-                    });
-                    changed = true;
-                }
-            }
-            Content::Image(_) => {}
-        }
-    }
-    changed
-}
-
-/// Layer A — observation masking. Bulky tool results, tool arguments and
-/// reasoning blocks are replaced by a head/tail preview plus a size marker.
-/// Purely local: no model call, cannot fail, and tool-call/result pairing is
-/// untouched because ids and message order are preserved.
-fn mask_observations(messages: &[AgentMessage]) -> (Vec<AgentMessage>, usize) {
-    let mut changed = 0usize;
-    let out: Vec<AgentMessage> = messages
-        .iter()
-        .map(|message| {
-            let mut message = message.clone();
-            let hit = match &mut message {
-                AgentMessage::ToolResult(result) => {
-                    let label = format!("tool output {}", result.tool_name);
-                    mask_blocks(&mut result.content, &label)
-                }
-                AgentMessage::Assistant(assistant) => {
-                    mask_blocks(&mut assistant.content, "assistant block")
-                }
-                AgentMessage::User(_) | AgentMessage::Custom(_) => false,
-            };
-            if hit {
-                changed += 1;
-            }
-            message
-        })
-        .collect();
-    (out, changed)
-}
-
-/// Flattened text of a user message.
-fn user_text(user: &UserMessage) -> String {
-    match &user.content {
-        UserContent::Text(text) => text.clone(),
-        UserContent::Blocks(blocks) => Content::text_only(blocks, "\n"),
-    }
-}
-
-/// File paths referenced by tool calls in `messages` (deduplicated, capped).
-fn collect_touched_files(messages: &[AgentMessage]) -> Vec<String> {
-    const PATH_KEYS: [&str; 5] = ["path", "file_path", "filePath", "file", "target_file"];
-    let mut files: Vec<String> = Vec::new();
-    for message in messages {
-        let AgentMessage::Assistant(assistant) = message else {
-            continue;
-        };
-        for block in &assistant.content {
-            let Content::ToolCall(call) = block else {
-                continue;
-            };
-            let Some(args) = call.arguments.as_object() else {
-                continue;
-            };
-            for key in PATH_KEYS {
-                if let Some(value) = args.get(key).and_then(|v| v.as_str()) {
-                    let value = value.trim();
-                    if !value.is_empty() && !files.iter().any(|f| f == value) && files.len() < 40 {
-                        files.push(value.to_string());
-                    }
-                }
-            }
-        }
-    }
-    files
-}
-
-/// Local stand-in for the summary: a one-message note describing what the hard
-/// truncation dropped (counts, tools used, files touched).
-fn dropped_region_note(dropped: &[AgentMessage]) -> String {
-    let mut tool_names: Vec<String> = Vec::new();
-    let mut assistant_count = 0usize;
-    for message in dropped {
-        if let AgentMessage::Assistant(assistant) = message {
-            assistant_count += 1;
-            for block in &assistant.content {
-                if let Content::ToolCall(call) = block {
-                    if !tool_names.iter().any(|n| n == &call.name) && tool_names.len() < 20 {
-                        tool_names.push(call.name.clone());
-                    }
-                }
-            }
-        }
-    }
-    let files = collect_touched_files(dropped);
-    let mut note = format!(
-        "[history truncated] {} earlier messages ({} assistant turns) were dropped to free context. \
-         Their tool outputs are no longer available; re-read any file you still need.",
-        dropped.len(),
-        assistant_count
-    );
-    if !tool_names.is_empty() {
-        note.push_str(&format!("\nTools used earlier: {}.", tool_names.join(", ")));
-    }
-    if !files.is_empty() {
-        note.push_str(&format!("\nFiles touched earlier: {}.", files.join(", ")));
-    }
-    note
-}
-
-/// Layer C — hard truncation. Keeps the original-request anchor, a note about
-/// the dropped span and the most recent messages verbatim; the boundary never
-/// splits an assistant tool call from its result. Returns `None` when there is
-/// nothing droppable (the tail already covers the transcript).
-fn hard_truncate(messages: &[AgentMessage]) -> Option<Vec<AgentMessage>> {
-    if messages.len() <= HARD_KEEP_RECENT_MESSAGES + 1 {
-        return None;
-    }
-    let mut keep_from = messages.len() - HARD_KEEP_RECENT_MESSAGES;
-    while keep_from > 0 && matches!(messages[keep_from], AgentMessage::ToolResult(_)) {
-        keep_from -= 1;
-    }
-    if keep_from == 0 {
-        return None;
-    }
-    let dropped = &messages[..keep_from];
-    let mut out: Vec<AgentMessage> = Vec::with_capacity(messages.len() - keep_from + 2);
-    // Anchor: the first user message is the original task, the one thing the
-    // model must never lose.
-    if let Some(first_user) = dropped.iter().find_map(|m| match m {
-        AgentMessage::User(user) => Some(user),
-        _ => None,
-    }) {
-        let anchor: String = user_text(first_user).chars().take(HARD_ANCHOR_CHARS).collect();
-        out.push(AgentMessage::User(UserMessage::new(
-            UserContent::Text(format!("[original request]\n{anchor}")),
-            now_ms(),
-        )));
-    }
-    out.push(AgentMessage::User(UserMessage::new(
-        UserContent::Text(dropped_region_note(dropped)),
-        now_ms(),
-    )));
-    out.extend_from_slice(&messages[keep_from..]);
-    Some(out)
-}
-
-/// Layer E — build the handoff document stored in `workspace.sqlite`.
-fn build_handoff_content(messages: &[AgentMessage], before_tokens: u64, reason: &str) -> String {
-    let first_user = messages
-        .iter()
-        .find_map(|m| match m {
-            AgentMessage::User(user) => Some(user_text(user)),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let last_user = messages
-        .iter()
-        .rev()
-        .find_map(|m| match m {
-            AgentMessage::User(user) => Some(user_text(user)),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let files = collect_touched_files(messages);
-    let recent_assistant: Vec<String> = messages
-        .iter()
-        .rev()
-        .filter_map(|m| match m {
-            AgentMessage::Assistant(a) => Some(
-                a.content
-                    .iter()
-                    .filter_map(|c| match c {
-                        Content::Text(t) if !t.text.trim().is_empty() => Some(t.text.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            _ => None,
-        })
-        .filter(|text| !text.trim().is_empty())
-        .take(3)
-        .map(|text| text.chars().take(600).collect::<String>())
-        .collect();
-
-    let clip = |text: &str, max: usize| -> String { text.chars().take(max).collect() };
-    let mut doc = String::new();
-    doc.push_str("# Session handoff\n\n");
-    doc.push_str(&format!("- Reason: {reason}\n"));
-    doc.push_str(&format!("- Transcript size before handoff: ~{before_tokens} tokens\n"));
-    doc.push_str(&format!("- Messages in the abandoned transcript: {}\n\n", messages.len()));
-    doc.push_str("## Original request\n\n");
-    doc.push_str(&clip(&first_user, 2_000));
-    doc.push_str("\n\n## Most recent user message\n\n");
-    doc.push_str(&clip(&last_user, 2_000));
-    doc.push_str("\n\n## Files touched\n\n");
-    if files.is_empty() {
-        doc.push_str("(none detected)\n");
-    } else {
-        for file in &files {
-            doc.push_str(&format!("- {file}\n"));
-        }
-    }
-    doc.push_str("\n## Latest assistant notes (newest first)\n\n");
-    if recent_assistant.is_empty() {
-        doc.push_str("(none)\n");
-    } else {
-        for note in &recent_assistant {
-            doc.push_str(&format!("- {}\n", note.replace('\n', " ")));
-        }
-    }
-    doc.push_str("\n## How to resume\n\n");
-    doc.push_str(
-        "Re-read the files listed above to rebuild working context, then continue from the most \
-         recent user message. The earlier transcript is not available in this session.\n",
-    );
-    doc
-}
-
-/// Framing for the single message that replaces an abandoned transcript.
-const HANDOFF_PREAMBLE: &str = "This session's transcript could not be shrunk further and has been replaced by a durable handoff record stored in the workspace database. Treat it as established background, re-read any file you still need, and continue the task directly without acknowledging the handoff.";
-
-
-#[cfg(test)]
-mod compaction_fallback_tests {
-    use super::*;
-    use rpi_ai::types::{ToolResultMessage, ToolResultRole};
-
-    fn user(text: &str) -> AgentMessage {
-        AgentMessage::User(UserMessage::new(UserContent::Text(text.to_string()), 0))
-    }
-
-    fn tool_result(id: &str, name: &str, text: &str) -> AgentMessage {
-        AgentMessage::ToolResult(Box::new(ToolResultMessage {
-            role: ToolResultRole,
-            tool_call_id: id.to_string(),
-            tool_name: name.to_string(),
-            content: vec![Content::text(text)],
-            details: None,
-            usage: None,
-            added_tool_names: Vec::new(),
-            is_error: false,
-            timestamp: 0,
-        }))
-    }
-
-    #[test]
-    fn clip_middle_keeps_head_tail_and_reports_size() {
-        let text = "a".repeat(5_000);
-        let clipped = clip_middle(&text, 400, 200, "tool output read");
-        assert!(clipped.starts_with(&"a".repeat(400)));
-        assert!(clipped.ends_with(&"a".repeat(200)));
-        assert!(clipped.contains("4400 chars masked"));
-        // Short text is returned untouched.
-        assert_eq!(clip_middle("short", 400, 200, "x"), "short");
-    }
-
-    #[test]
-    fn mask_observations_shrinks_only_oversized_blocks() {
-        let big = tool_result("c1", "read_file", &"x".repeat(20_000));
-        let small = tool_result("c2", "read_file", "tiny");
-        let (masked, changed) = mask_observations(&[big, small]);
-        assert_eq!(changed, 1);
-        let before: u64 = [tool_result("c1", "read_file", &"x".repeat(20_000))]
-            .iter()
-            .map(estimate_message_tokens)
-            .sum();
-        let after: u64 = masked.iter().map(estimate_message_tokens).sum();
-        assert!(after < before / 4, "masking must cut the payload: {before} → {after}");
-        // Pairing metadata survives masking.
-        let AgentMessage::ToolResult(r) = &masked[0] else {
-            panic!("expected tool result");
-        };
-        assert_eq!(r.tool_call_id, "c1");
-        assert_eq!(r.tool_name, "read_file");
-    }
-
-    #[test]
-    fn hard_truncate_keeps_anchor_and_recent_tail() {
-        let mut messages = vec![user("original task")];
-        for i in 0..20 {
-            messages.push(user(&format!("filler {i}")));
-        }
-        messages.push(user("latest question"));
-        let out = hard_truncate(&messages).expect("something droppable");
-        assert!(out.len() < messages.len());
-        let first = user_text(match &out[0] {
-            AgentMessage::User(u) => u,
-            _ => panic!("anchor must be a user message"),
-        });
-        assert!(first.contains("original task"));
-        let last = user_text(match &out[out.len() - 1] {
-            AgentMessage::User(u) => u,
-            _ => panic!("tail must end with the latest user message"),
-        });
-        assert_eq!(last, "latest question");
-    }
-
-    #[test]
-    fn hard_truncate_never_starts_the_tail_on_a_tool_result() {
-        // The naive boundary (len - HARD_KEEP_RECENT_MESSAGES) lands on a tool
-        // result; the pair must be pulled into the tail instead.
-        let mut messages = vec![user("original task")];
-        for i in 0..5 {
-            messages.push(user(&format!("filler {i}")));
-        }
-        messages.push(tool_result("c9", "shell", "output"));
-        for i in 0..5 {
-            messages.push(user(&format!("tail {i}")));
-        }
-        assert!(matches!(
-            messages[messages.len() - HARD_KEEP_RECENT_MESSAGES],
-            AgentMessage::ToolResult(_)
-        ));
-        let out = hard_truncate(&messages).expect("something droppable");
-        // out = [original-request anchor, dropped-region note] + tail
-        assert!(
-            !matches!(out[2], AgentMessage::ToolResult(_)),
-            "tail must not begin with an orphaned tool result"
-        );
-        assert!(
-            out.iter()
-                .any(|m| matches!(m, AgentMessage::ToolResult(_))),
-            "the tool result must be retained together with its call"
-        );
-    }
-
-    #[test]
-    fn hard_truncate_returns_none_when_nothing_is_droppable() {
-        let messages: Vec<AgentMessage> = (0..3).map(|i| user(&format!("m{i}"))).collect();
-        assert!(hard_truncate(&messages).is_none());
     }
 }

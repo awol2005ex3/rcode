@@ -82,6 +82,89 @@ fn compaction_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
     }
 }
 
+
+/// Tiered-compaction settings, read from the global `config` KV table. Absent
+/// keys keep the defaults, so older DBs upgrade without a migration.
+fn tiered_compaction_from_kv(kv: &HashMap<String, String>) -> TieredCompactionKv {
+    use crate::protocol::*;
+    let f = |key: &str, fallback: f64| {
+        kv.get(key)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(fallback)
+    };
+    let u = |key: &str, fallback: u64| {
+        kv.get(key)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(fallback)
+    };
+    let b = |key: &str, fallback: bool| match kv.get(key) {
+        None => fallback,
+        Some(v) => v == "true" || v == "1",
+    };
+    TieredCompactionKv {
+        compaction_mode: kv
+            .get("compaction_mode")
+            .and_then(|v| normalize_compaction_mode(v))
+            .unwrap_or_else(|| DEFAULT_COMPACTION_MODE.to_string()),
+        ccr_enabled: b("ccr_enabled", DEFAULT_CCR_ENABLED),
+        ccr_min_tool_tokens: u("ccr_min_tool_tokens", DEFAULT_CCR_MIN_TOOL_TOKENS),
+        ccr_inline_tokens: u("ccr_inline_tokens", DEFAULT_CCR_INLINE_TOKENS),
+        compact_nudge_min_usage: f("compact_nudge_min_usage", DEFAULT_COMPACT_NUDGE_MIN_USAGE),
+        compact_nudge_growth_tokens: u(
+            "compact_nudge_growth_tokens",
+            DEFAULT_COMPACT_NUDGE_GROWTH_TOKENS,
+        ),
+        compact_emergency_usage: f("compact_emergency_usage", DEFAULT_COMPACT_EMERGENCY_USAGE),
+        compact_preserve_recent_messages: u(
+            "compact_preserve_recent_messages",
+            DEFAULT_COMPACT_PRESERVE_RECENT_MESSAGES as u64,
+        ) as usize,
+        compact_preserve_recent_tokens: u(
+            "compact_preserve_recent_tokens",
+            DEFAULT_COMPACT_PRESERVE_RECENT_TOKENS,
+        ),
+        compact_promotion_threshold: u(
+            "compact_promotion_threshold",
+            DEFAULT_COMPACT_PROMOTION_THRESHOLD as u64,
+        ) as u32,
+        compact_min_old_gen_blocks: u(
+            "compact_min_old_gen_blocks",
+            DEFAULT_COMPACT_MIN_OLD_GEN_BLOCKS as u64,
+        ) as u32,
+    }
+}
+
+struct TieredCompactionKv {
+    compaction_mode: String,
+    ccr_enabled: bool,
+    ccr_min_tool_tokens: u64,
+    ccr_inline_tokens: u64,
+    compact_nudge_min_usage: f64,
+    compact_nudge_growth_tokens: u64,
+    compact_emergency_usage: f64,
+    compact_preserve_recent_messages: usize,
+    compact_preserve_recent_tokens: u64,
+    compact_promotion_threshold: u32,
+    compact_min_old_gen_blocks: u32,
+}
+
+impl TieredCompactionKv {
+    fn apply(self, out: &mut AppConfig) {
+        out.compaction_mode = self.compaction_mode;
+        out.ccr_enabled = self.ccr_enabled;
+        out.ccr_min_tool_tokens = self.ccr_min_tool_tokens;
+        out.ccr_inline_tokens = self.ccr_inline_tokens;
+        out.compact_nudge_min_usage = self.compact_nudge_min_usage;
+        out.compact_nudge_growth_tokens = self.compact_nudge_growth_tokens;
+        out.compact_emergency_usage = self.compact_emergency_usage;
+        out.compact_preserve_recent_messages = self.compact_preserve_recent_messages;
+        out.compact_preserve_recent_tokens = self.compact_preserve_recent_tokens;
+        out.compact_promotion_threshold = self.compact_promotion_threshold;
+        out.compact_min_old_gen_blocks = self.compact_min_old_gen_blocks;
+    }
+}
+
 /// Read the master memory switch from the global `config` KV table. Absent key
 /// defaults to enabled so existing installs upgrade silently.
 fn memory_enabled_from_kv(kv: &HashMap<String, String>) -> bool {
@@ -1409,6 +1492,7 @@ impl GlobalDb {
             "compaction_retain_ratio",
             DEFAULT_COMPACTION_RETAIN_RATIO,
         );
+        tiered_compaction_from_kv(&kv).apply(&mut out);
         out.memory_enabled = memory_enabled_from_kv(&kv);
         out.embedding = embedding_config_from_kv(&kv);
         out.subagent_enabled = subagent_enabled_from_kv(&kv);
@@ -1453,6 +1537,7 @@ impl GlobalDb {
         let kv = self.config_map()?;
         let (active_model_id, active_workspace_id) = self.active_ids()?;
         let (user_model_id, user_role_id) = self.user_default_ids()?;
+        let tiered = tiered_compaction_from_kv(&kv);
         Ok(crate::protocol::SettingsView {
             models: self.models()?.iter().map(ModelView::from_config).collect(),
             workspaces: self.workspaces()?,
@@ -1493,6 +1578,17 @@ impl GlobalDb {
                 "compaction_retain_ratio",
                 DEFAULT_COMPACTION_RETAIN_RATIO,
             ),
+            compaction_mode: tiered.compaction_mode,
+            ccr_enabled: tiered.ccr_enabled,
+            ccr_min_tool_tokens: tiered.ccr_min_tool_tokens,
+            ccr_inline_tokens: tiered.ccr_inline_tokens,
+            compact_nudge_min_usage: tiered.compact_nudge_min_usage,
+            compact_nudge_growth_tokens: tiered.compact_nudge_growth_tokens,
+            compact_emergency_usage: tiered.compact_emergency_usage,
+            compact_preserve_recent_messages: tiered.compact_preserve_recent_messages,
+            compact_preserve_recent_tokens: tiered.compact_preserve_recent_tokens,
+            compact_promotion_threshold: tiered.compact_promotion_threshold,
+            compact_min_old_gen_blocks: tiered.compact_min_old_gen_blocks,
             site_title: kv
                 .get("site_title")
                 .filter(|v| !v.trim().is_empty())
@@ -2367,6 +2463,57 @@ CREATE TABLE IF NOT EXISTS handoff (
   consumed_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_handoff_created ON handoff(created_at);
+-- Unloaded tool results (L0 / CCR). A tool result at or above the unload
+-- threshold is stored here once at arrival; the transcript keeps only a
+-- pointer (ref, size, command/head preview) that `context_retrieve` resolves
+-- back to this row. `file_path` is set instead of `body` for very large
+-- payloads, so the DB never balloons. `position` keeps the original order so a
+-- ref maps back to the same transcript index across every view rebuild.
+CREATE TABLE IF NOT EXISTS message_blob (
+  blob_ref     TEXT PRIMARY KEY,
+  session_id   TEXT NOT NULL,
+  tool_call_id TEXT NOT NULL,
+  tool_name    TEXT NOT NULL,
+  kind         TEXT NOT NULL DEFAULT '',
+  tokens       INTEGER NOT NULL DEFAULT 0,
+  body         TEXT,
+  file_path    TEXT,
+  position     INTEGER NOT NULL DEFAULT 0,
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_blob_session ON message_blob(session_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_blob_call ON message_blob(tool_call_id);
+-- Fold blocks (tiered compaction). A block's `summary` replaces the covered
+-- span of the raw transcript in the model view; `start_idx..end_idx` is the
+-- covered range (end exclusive), `covers` a JSON array of covered block ids for
+-- distilled blocks. Blocks are promoted young → old after
+-- `survived >= promotion_threshold` view rebuilds; old blocks are merged into a
+-- higher tier, never garbage-collected by age.
+CREATE TABLE IF NOT EXISTS compaction_block (
+  block_id      TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL,
+  tier          INTEGER NOT NULL DEFAULT 1,
+  summary       TEXT NOT NULL,
+  start_idx     INTEGER NOT NULL DEFAULT 0,
+  end_idx       INTEGER NOT NULL DEFAULT 0,
+  covers        TEXT NOT NULL DEFAULT '[]',
+  before_tokens INTEGER NOT NULL DEFAULT 0,
+  after_tokens  INTEGER NOT NULL DEFAULT 0,
+  generation    TEXT NOT NULL DEFAULT 'young',
+  survived      INTEGER NOT NULL DEFAULT 0,
+  active        INTEGER NOT NULL DEFAULT 1,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_block_session ON compaction_block(session_id, active);
+-- Cross-turn message refs (mNNNNN). Minted once per transcript index so a ref
+-- cited in a summary keeps pointing at the same message after the view is
+-- rebuilt; never reused, even after the message is folded away.
+CREATE TABLE IF NOT EXISTS compaction_ref (
+  session_id TEXT NOT NULL,
+  idx        INTEGER NOT NULL,
+  ref        TEXT NOT NULL,
+  PRIMARY KEY (session_id, idx)
+);
 -- Benchmark evaluation module. Datasets hold cases (prompt + expectation +
 -- judge mode); runs snapshot the model/role/capability configuration used and
 -- one result row is written per executed case.
@@ -2434,6 +2581,45 @@ CREATE INDEX IF NOT EXISTS idx_bench_result_id ON bench_result(id);
 "#;
 
 /// One row of the workspace `handoff` table: the externally stored state a
+/// One unloaded tool result (L0 / CCR). `body` holds the original text unless
+/// the payload was large enough to be exported to `file_path`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MessageBlobRecord {
+    pub blob_ref: String,
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    /// Coarse content kind ("file read" / "shell output" / "search output").
+    pub kind: String,
+    pub tokens: u64,
+    pub body: Option<String>,
+    pub file_path: Option<String>,
+    /// Transcript index the pointer occupies (stable across view rebuilds).
+    pub position: usize,
+    pub created_at: i64,
+}
+
+/// One fold block (tiered compaction). `start..end` is the covered range of
+/// the raw transcript (end exclusive); `covers` lists covered block ids when
+/// the block was produced by distillation.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CompactionBlockRecord {
+    pub block_id: String,
+    pub session_id: String,
+    pub tier: u8,
+    pub summary: String,
+    pub start: usize,
+    pub end: usize,
+    pub covers: Vec<String>,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    /// "young" until `survived >= compact_promotion_threshold`, then "old".
+    pub generation: String,
+    pub survived: u32,
+    pub active: bool,
+    pub created_at: i64,
+}
+
 /// session leaves behind when in-context compaction can no longer fit.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HandoffRecord {
@@ -2589,6 +2775,8 @@ fn bench_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BenchRun> {
 #[derive(Clone)]
 pub struct WorkspaceDb {
     conn: Arc<Mutex<Connection>>,
+    /// The `.rcode` directory (holds the DB, event logs and exported blobs).
+    root: PathBuf,
 }
 
 impl WorkspaceDb {
@@ -2605,7 +2793,13 @@ impl WorkspaceDb {
         ensure_bench_run_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            root,
         })
+    }
+
+    /// The workspace's `.rcode` directory: DB, event logs, exported blobs.
+    pub fn data_root(&self) -> PathBuf {
+        self.root.clone()
     }
 
     /// A detached handle with no backing database. Used only by silent
@@ -2613,9 +2807,13 @@ impl WorkspaceDb {
     pub fn inert() -> Self {
         // A private in-memory SQLite connection satisfies the type without any
         // filesystem or schema side effects. All reads/writes on it go nowhere.
+        // The schema is created so read helpers return empty results instead
+        // of "no such table" (still no filesystem side effects).
         let conn = Connection::open_in_memory().expect("open inert sqlite");
+        let _ = conn.execute_batch(SCHEMA_WORKSPACE);
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            root: std::env::temp_dir().join("rcode-inert"),
         }
     }
 
@@ -3021,6 +3219,9 @@ impl WorkspaceDb {
         tx.execute("DELETE FROM session WHERE id=?1", params![id])?;
         tx.execute("DELETE FROM events WHERE session_id=?1", params![id])?;
         tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM message_blob WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM compaction_block WHERE session_id=?1", params![id])?;
+                tx.execute("DELETE FROM compaction_ref WHERE session_id=?1", params![id])?;
         tx.commit()?;
         Ok(())
     }
@@ -3090,6 +3291,28 @@ impl WorkspaceDb {
                 )?;
             }
         }
+        // Unloaded tool results and fold blocks belong to the copied prefix:
+        // without them the child would show pointers it cannot resolve and
+        // summaries whose source messages are gone.
+        tx.execute(
+            "INSERT OR REPLACE INTO message_blob
+             (blob_ref,session_id,tool_call_id,tool_name,kind,tokens,body,file_path,position,created_at)
+             SELECT blob_ref,?2,tool_call_id,tool_name,kind,tokens,body,file_path,position,created_at
+             FROM message_blob WHERE session_id=?1",
+            params![src_id, new_meta.id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO compaction_block
+             (block_id,session_id,tier,summary,start_idx,end_idx,covers,before_tokens,after_tokens,generation,survived,active,created_at)
+             SELECT block_id,?2,tier,summary,start_idx,end_idx,covers,before_tokens,after_tokens,generation,survived,active,created_at
+             FROM compaction_block WHERE session_id=?1",
+            params![src_id, new_meta.id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO compaction_ref (session_id,idx,ref)
+             SELECT ?2,idx,ref FROM compaction_ref WHERE session_id=?1",
+            params![src_id, new_meta.id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -3163,6 +3386,232 @@ impl WorkspaceDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    // ---- unloaded tool results (L0 / CCR) ----
+
+    /// Store one tool result's original content. `position` is the transcript
+    /// index the pointer occupies, so a ref keeps mapping to the same index
+    /// across view rebuilds.
+    pub fn save_blob(&self, blob: &MessageBlobRecord) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT OR REPLACE INTO message_blob
+             (blob_ref,session_id,tool_call_id,tool_name,kind,tokens,body,file_path,position,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                blob.blob_ref,
+                blob.session_id,
+                blob.tool_call_id,
+                blob.tool_name,
+                blob.kind,
+                blob.tokens as i64,
+                blob.body,
+                blob.file_path,
+                blob.position as i64,
+                blob.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn map_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageBlobRecord> {
+        Ok(MessageBlobRecord {
+            blob_ref: r.get(0)?,
+            session_id: r.get(1)?,
+            tool_call_id: r.get(2)?,
+            tool_name: r.get(3)?,
+            kind: r.get(4)?,
+            tokens: r.get::<_, i64>(5)? as u64,
+            body: r.get(6)?,
+            file_path: r.get(7)?,
+            position: r.get::<_, i64>(8)? as usize,
+            created_at: r.get(9)?,
+        })
+    }
+
+    pub fn blob_by_ref(&self, session_id: &str, blob_ref: &str) -> Result<Option<MessageBlobRecord>> {
+        let conn = lock(&self.conn);
+        let row = conn
+            .query_row(
+                &format!(
+                    "SELECT blob_ref,session_id,tool_call_id,tool_name,kind,tokens,body,file_path,position,created_at FROM message_blob WHERE session_id=?1 AND blob_ref=?2"
+                ),
+                params![session_id, blob_ref],
+                |r| Self::map_blob(r),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn blob_by_call(&self, tool_call_id: &str) -> Result<Option<MessageBlobRecord>> {
+        let conn = lock(&self.conn);
+        let row = conn
+            .query_row(
+                "SELECT blob_ref,session_id,tool_call_id,tool_name,kind,tokens,body,file_path,position,created_at FROM message_blob WHERE tool_call_id=?1",
+                params![tool_call_id],
+                |r| Self::map_blob(r),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Every stored blob of a session, in transcript order.
+    pub fn list_blobs(&self, session_id: &str) -> Result<Vec<MessageBlobRecord>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT blob_ref,session_id,tool_call_id,tool_name,kind,tokens,body,file_path,position,created_at FROM message_blob WHERE session_id=?1 ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| Self::map_blob(r))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// `(count, total tokens)` of unloaded results for the context panel.
+    pub fn blob_stats(&self, session_id: &str) -> Result<(u64, u64)> {
+        let conn = lock(&self.conn);
+        let (count, tokens) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(tokens),0) FROM message_blob WHERE session_id=?1",
+            params![session_id],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        )?;
+        Ok((count, tokens))
+    }
+
+    // ---- fold blocks (tiered compaction) ----
+
+    pub fn upsert_block(&self, block: &CompactionBlockRecord) -> Result<()> {
+        let covers = serde_json::to_string(&block.covers)?;
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT OR REPLACE INTO compaction_block
+             (block_id,session_id,tier,summary,start_idx,end_idx,covers,before_tokens,
+              after_tokens,generation,survived,active,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                block.block_id,
+                block.session_id,
+                block.tier as i64,
+                block.summary,
+                block.start as i64,
+                block.end as i64,
+                covers,
+                block.before_tokens as i64,
+                block.after_tokens as i64,
+                block.generation,
+                block.survived as i64,
+                if block.active { 1 } else { 0 },
+                block.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Active blocks of a session, in transcript order.
+    pub fn active_blocks(&self, session_id: &str) -> Result<Vec<CompactionBlockRecord>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT block_id,session_id,tier,summary,start_idx,end_idx,covers,before_tokens,
+                    after_tokens,generation,survived,active,created_at
+             FROM compaction_block WHERE session_id=?1 AND active=1 ORDER BY start_idx ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            let covers: String = r.get(6)?;
+            Ok(CompactionBlockRecord {
+                block_id: r.get(0)?,
+                session_id: r.get(1)?,
+                tier: r.get::<_, i64>(2)? as u8,
+                summary: r.get(3)?,
+                start: r.get::<_, i64>(4)? as usize,
+                end: r.get::<_, i64>(5)? as usize,
+                covers: serde_json::from_str(&covers).unwrap_or_default(),
+                before_tokens: r.get::<_, i64>(7)? as u64,
+                after_tokens: r.get::<_, i64>(8)? as u64,
+                generation: r.get(9)?,
+                survived: r.get::<_, i64>(10)? as u32,
+                active: r.get::<_, i64>(11)? != 0,
+                created_at: r.get(12)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Count of active blocks per tier (for the panel and the distill gate).
+    pub fn block_tier_counts(&self, session_id: &str) -> Result<[u64; 4]> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT tier, COUNT(*) FROM compaction_block WHERE session_id=?1 AND active=1
+             GROUP BY tier",
+        )?;
+        let mut counts = [0u64; 4];
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows.flatten() {
+            let (tier, count) = row;
+            if (1..=3).contains(&tier) {
+                counts[tier as usize] = count as u64;
+            }
+        }
+        Ok(counts)
+    }
+
+    pub fn set_block_active(&self, block_id: &str, active: bool) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "UPDATE compaction_block SET active=?2 WHERE block_id=?1",
+            params![block_id, if active { 1 } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    /// Increment survival counts; promote to "old" once `threshold` is reached.
+    /// No age-based deactivation: old blocks are merged, never dropped.
+    pub fn advance_blocks(&self, session_id: &str, threshold: u32) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "UPDATE compaction_block
+             SET survived = survived + 1,
+                 generation = CASE WHEN survived + 1 >= ?2 THEN 'old' ELSE generation END
+             WHERE session_id=?1 AND active=1",
+            params![session_id, threshold as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Next block id (`bN`), counting retired blocks too so an id is never
+    /// reused.
+    pub fn next_block_id(&self, session_id: &str) -> Result<String> {
+        let conn = lock(&self.conn);
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM compaction_block WHERE session_id=?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(format!("b{}", n + 1))
+    }
+
+
+    // ---- cross-turn message refs ----
+
+    pub fn save_ref(&self, session_id: &str, index: usize, reference: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT OR IGNORE INTO compaction_ref (session_id,idx,ref) VALUES (?1,?2,?3)",
+            params![session_id, index as i64, reference],
+        )?;
+        Ok(())
+    }
+
+    /// `(index, ref)` pairs of a session, in transcript order.
+    pub fn list_refs(&self, session_id: &str) -> Result<Vec<(usize, String)>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT idx, ref FROM compaction_ref WHERE session_id=?1 ORDER BY idx ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 
     // ---- session handoffs (compaction last-resort state externalisation) ----
@@ -3813,6 +4262,7 @@ mod handoff_tests {
         conn.execute_batch(SCHEMA_WORKSPACE).unwrap();
         WorkspaceDb {
             conn: Arc::new(Mutex::new(conn)),
+            root: std::env::temp_dir().join("rcode-test-workspace"),
         }
     }
 
@@ -3844,5 +4294,62 @@ mod handoff_tests {
         assert!(!db.mark_handoff_consumed(&rec.id).unwrap());
         assert!(db.latest_handoff().unwrap().unwrap().consumed_at.is_some());
         assert!(!db.mark_handoff_consumed("ho-missing").unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tiered_compaction_config_tests {
+    use super::*;
+
+    /// A fresh in-memory global config DB. `GlobalDb::open` always targets the
+    /// real user config dir (it ignores its argument), so a test must never
+    /// call it — that would read and rewrite the developer's own settings.
+    fn db() -> GlobalDb {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_GLOBAL).unwrap();
+        let db = GlobalDb {
+            conn: Arc::new(Mutex::new(conn)),
+            path: std::env::temp_dir().join("rcode-test-config.sqlite"),
+        };
+        db.seed(&std::env::temp_dir().join("rcode-test-ws")).unwrap();
+        db
+    }
+
+    #[test]
+    fn tiered_defaults_apply_when_keys_are_absent() {
+        let db = db();
+        let cfg = db.effective_config().unwrap();
+        assert_eq!(cfg.compaction_mode, "mask_summary");
+
+
+        assert!(cfg.ccr_enabled);
+        assert_eq!(cfg.ccr_min_tool_tokens, 4_000);
+
+        assert_eq!(cfg.compact_nudge_min_usage, 0.45);
+        assert_eq!(cfg.compact_nudge_growth_tokens, 50_000);
+        assert_eq!(cfg.compact_emergency_usage, 0.75);
+        assert_eq!(cfg.compact_preserve_recent_messages, 3);
+        assert_eq!(cfg.compact_promotion_threshold, 5);
+        assert_eq!(cfg.compact_min_old_gen_blocks, 2);
+    }
+
+    #[test]
+    fn tiered_keys_round_trip_and_unknown_modes_fall_back() {
+        let db = db();
+        db.set_config("compaction_mode", "tiered").unwrap();
+        db.set_config("ccr_enabled", "false").unwrap();
+        db.set_config("ccr_min_tool_tokens", "12000").unwrap();
+        db.set_config("compact_nudge_growth_tokens", "30000").unwrap();
+        db.set_config("compact_promotion_threshold", "7").unwrap();
+        let kv = db.config_map().unwrap();
+        let cfg = db.effective_config().unwrap();
+        assert_eq!(cfg.compaction_mode, "tiered");
+        assert!(!cfg.ccr_enabled);
+        assert_eq!(cfg.ccr_min_tool_tokens, 12_000);
+        assert_eq!(cfg.compact_nudge_growth_tokens, 30_000);
+        assert_eq!(cfg.compact_promotion_threshold, 7);
+        // A stale / hand-edited value must not switch the engine silently.
+        db.set_config("compaction_mode", "typo").unwrap();
+        assert_eq!(db.effective_config().unwrap().compaction_mode, "mask_summary");
     }
 }

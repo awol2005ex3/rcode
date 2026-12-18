@@ -337,6 +337,18 @@ function renderContext(stats) {
   const remain = Math.max(0, window - estTokens);
   const compactOn = !!stats.compaction_enabled;
   const cacheHit = stats.cache_hit_pct ?? 0;
+  // Tiered mode keeps the raw transcript and renders fold blocks over it:
+  // show what unloading and folding hold back so the window figure is readable.
+  const tiered = stats.tiered || {};
+  const blocks = tiered.blocks || {};
+  const tieredHtml = tiered.mode === 'tiered'
+    ? `<div class="ctx-card">
+        <div class="ctx-card-head"><strong>分层折叠</strong><span class="ctx-badge dim">tiered</span></div>
+        <div class="ctx-row"><span>原始 transcript</span><code>${fmtNum(tiered.raw_transcript_tokens ?? 0)} tokens</code></div>
+        <div class="ctx-row"><span>已卸载工具结果</span><code>${tiered.unloaded_results ?? 0} 个 · ${fmtNum(tiered.unloaded_tokens ?? 0)} tokens（可 context_retrieve 取回）</code></div>
+        <div class="ctx-row"><span>折叠块</span><code>T1 ${blocks.tier1 ?? 0} · T2 ${blocks.tier2 ?? 0} · T3 ${blocks.tier3 ?? 0}</code></div>
+      </div>`
+    : '';
 
   const pressureHtml = `
     <div class="ctx-card">
@@ -510,6 +522,7 @@ function renderContext(stats) {
       <button id="btn-reload-context" class="btn ghost small">⟳ 刷新</button>
     </div>
     ${pressureHtml}
+    ${tieredHtml}
     ${compHtml}
     ${trendHtml}
     ${timingHtml}

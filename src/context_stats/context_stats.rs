@@ -196,7 +196,18 @@ pub fn compute(
     cfg: &AppConfig,
 ) -> Result<Value, anyhow::Error> {
     let session_id = bus.session_id();
-    let messages = store.read_messages(&session_id)?;
+    let raw = store.read_messages(&session_id)?;
+    let tiered = crate::agent::nudge::mode_is_tiered(cfg);
+    // Tiered mode: the persisted rows are the RAW transcript and the fold blocks
+    // are a view over it — measure what the model actually receives.
+    let messages = if tiered {
+        crate::agent::compaction::build_view(store, &session_id, &raw).unwrap_or_else(|_| raw.clone())
+    } else {
+        raw.clone()
+    };
+    let raw_tokens: u64 = raw.iter().map(crate::agent::compaction::estimate_message_tokens).sum();
+    let (blob_count, blob_tokens) = store.blob_stats(&session_id).unwrap_or((0, 0));
+    let block_counts = store.block_tier_counts(&session_id).unwrap_or([0; 4]);
 
     let mut stats = ContextStats::default();
     // Per-usage-bearing-turn series for the trend chart, in chronological order.
@@ -551,6 +562,19 @@ pub fn compute(
         },
         // Tool-result token ranking (descending).
         "tool_rank": tool_rank,
+        // Tiered compaction: what unloading / fold blocks hold back, and how
+        // much the raw transcript would cost without them.
+        "tiered": {
+            "mode": if tiered { "tiered" } else { "mask_summary" },
+            "raw_transcript_tokens": raw_tokens,
+            "unloaded_results": blob_count,
+            "unloaded_tokens": blob_tokens,
+            "blocks": {
+                "tier1": block_counts[1],
+                "tier2": block_counts[2],
+                "tier3": block_counts[3],
+            },
+        },
         "compactions": compactions,
         "compaction_count": stats.compactions,
         "last_compaction": stats.last_compaction,

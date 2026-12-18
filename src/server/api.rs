@@ -1341,6 +1341,14 @@ async fn put_config(
     user: CurrentUser,
     Json(patch): Json<ConfigPatch>,
 ) -> Result<Json<ConfigView>, ApiError> {
+    let tiered = patch.tiered_patch();
+    if let Some(err) = apply_tiered_patch(&tiered, |key, value| {
+        state.global.set_config(key, &value).map_err(|e| format!("{e:#}"))
+    })
+    .err()
+    {
+        return Err(ApiError::bad(anyhow!(err)));
+    }
     if let Some(id) = patch.active_role_id {
         state.global.set_active_role(&id)?;
     }
@@ -1442,6 +1450,16 @@ async fn put_settings(
     State(state): State<SharedState>,
     Json(mut patch): Json<SettingsPatch>,
 ) -> Result<Json<SettingsView>, ApiError> {
+    let tiered = patch.tiered_patch();
+    let mut tiered_kv: Vec<(String, String)> = Vec::new();
+    if let Some(err) = apply_tiered_patch(&tiered, |key, value| {
+        tiered_kv.push((key.to_string(), value));
+        Ok(())
+    })
+    .err()
+    {
+        return Err(ApiError::bad(anyhow!(err)));
+    }
     let (current_model, current_workspace) = state.global.active_ids()?;
     let current_role = state.global.active_role_id()?;
     let (current_user_model, current_user_role) = state.global.user_default_ids()?;
@@ -1449,6 +1467,7 @@ async fn put_settings(
     // authoritative and the single-prompt field is ignored.
     let legacy_prompt = patch.system_prompt.take().filter(|_| patch.roles.is_none());
     let mut kv = HashMap::new();
+    kv.extend(tiered_kv);
     kv.insert(
         "active_model_id".to_string(),
         patch
@@ -4482,4 +4501,164 @@ async fn bench_result_manual(
     let (_, db) = state.workspace_db_for(&user.0).await?;
     let ok = db.bench_result_set_manual(&id, req.passed, req.note.as_deref().unwrap_or(""))?;
     Ok(Json(json!({ "ok": ok })))
+}
+
+/// The tiered-compaction slice shared by `ConfigPatch` and `SettingsPatch`
+/// (they are separate request shapes but write the same KV keys).
+#[derive(Debug, Default, Clone)]
+struct TieredPatch {
+    compaction_mode: Option<String>,
+    ccr_enabled: Option<bool>,
+    ccr_min_tool_tokens: Option<u64>,
+    ccr_inline_tokens: Option<u64>,
+    compact_nudge_min_usage: Option<f64>,
+    compact_nudge_growth_tokens: Option<u64>,
+    compact_emergency_usage: Option<f64>,
+    compact_preserve_recent_messages: Option<usize>,
+    compact_preserve_recent_tokens: Option<u64>,
+    compact_promotion_threshold: Option<u32>,
+    compact_min_old_gen_blocks: Option<u32>,
+}
+
+impl ConfigPatch {
+    fn tiered_patch(&self) -> TieredPatch {
+        TieredPatch {
+            compaction_mode: self.compaction_mode.clone(),
+            ccr_enabled: self.ccr_enabled,
+            ccr_min_tool_tokens: self.ccr_min_tool_tokens,
+            ccr_inline_tokens: self.ccr_inline_tokens,
+            compact_nudge_min_usage: self.compact_nudge_min_usage,
+            compact_nudge_growth_tokens: self.compact_nudge_growth_tokens,
+            compact_emergency_usage: self.compact_emergency_usage,
+            compact_preserve_recent_messages: self.compact_preserve_recent_messages,
+            compact_preserve_recent_tokens: self.compact_preserve_recent_tokens,
+            compact_promotion_threshold: self.compact_promotion_threshold,
+            compact_min_old_gen_blocks: self.compact_min_old_gen_blocks,
+        }
+    }
+}
+
+impl SettingsPatch {
+    fn tiered_patch(&self) -> TieredPatch {
+        TieredPatch {
+            compaction_mode: self.compaction_mode.clone(),
+            ccr_enabled: self.ccr_enabled,
+            ccr_min_tool_tokens: self.ccr_min_tool_tokens,
+            ccr_inline_tokens: self.ccr_inline_tokens,
+            compact_nudge_min_usage: self.compact_nudge_min_usage,
+            compact_nudge_growth_tokens: self.compact_nudge_growth_tokens,
+            compact_emergency_usage: self.compact_emergency_usage,
+            compact_preserve_recent_messages: self.compact_preserve_recent_messages,
+            compact_preserve_recent_tokens: self.compact_preserve_recent_tokens,
+            compact_promotion_threshold: self.compact_promotion_threshold,
+            compact_min_old_gen_blocks: self.compact_min_old_gen_blocks,
+        }
+    }
+}
+
+/// Validate and clamp the tiered-compaction fields of a settings patch and hand
+/// every accepted `(key, value)` to `write`. Unknown modes are rejected (the
+/// user must see why nothing switched); numbers are clamped into ranges where
+/// a bad value would silently disable folding (e.g. a growth cadence of 0) or
+/// put the pressure band below the fold floor.
+fn apply_tiered_patch(
+    patch: &TieredPatch,
+    mut write: impl FnMut(&str, String) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    use crate::protocol::normalize_compaction_mode;
+    let ratio = |value: f64| value.clamp(0.05, 0.98);
+    if let Some(mode) = patch.compaction_mode.as_deref() {
+        let mode = normalize_compaction_mode(mode)
+            .ok_or_else(|| format!("未知的压缩模式：{mode}（可选 mask_summary / tiered）"))?;
+        write("compaction_mode", mode)?;
+    }
+    if let Some(value) = patch.ccr_enabled {
+        write("ccr_enabled", value.to_string())?;
+    }
+    if let Some(value) = patch.ccr_min_tool_tokens {
+        write("ccr_min_tool_tokens", value.clamp(500, 200_000).to_string())?;
+    }
+    if let Some(value) = patch.ccr_inline_tokens {
+        write("ccr_inline_tokens", value.clamp(500, 200_000).to_string())?;
+    }
+    if let Some(value) = patch.compact_nudge_min_usage {
+        write("compact_nudge_min_usage", ratio(value).to_string())?;
+    }
+    if let Some(value) = patch.compact_nudge_growth_tokens {
+        write("compact_nudge_growth_tokens", value.clamp(5_000, 500_000).to_string())?;
+    }
+    if let Some(value) = patch.compact_emergency_usage {
+        write("compact_emergency_usage", ratio(value).to_string())?;
+    }
+    if let Some(value) = patch.compact_preserve_recent_messages {
+        write("compact_preserve_recent_messages", value.clamp(1, 20).to_string())?;
+    }
+    if let Some(value) = patch.compact_preserve_recent_tokens {
+        write("compact_preserve_recent_tokens", value.clamp(500, 100_000).to_string())?;
+    }
+    if let Some(value) = patch.compact_promotion_threshold {
+        write("compact_promotion_threshold", value.clamp(1, 50).to_string())?;
+    }
+    if let Some(value) = patch.compact_min_old_gen_blocks {
+        write("compact_min_old_gen_blocks", value.clamp(1, 20).to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tiered_patch_tests {
+    use super::*;
+
+    fn collect(patch: &TieredPatch) -> (std::collections::HashMap<String, String>, Option<String>) {
+        let mut out = std::collections::HashMap::new();
+        let err = apply_tiered_patch(patch, |key, value| {
+            out.insert(key.to_string(), value);
+            Ok(())
+        })
+        .err();
+        (out, err)
+    }
+
+    fn patch() -> TieredPatch {
+        TieredPatch::default()
+    }
+
+    #[test]
+    fn accepts_known_modes_and_rejects_typos() {
+        let mut p = patch();
+        p.compaction_mode = Some("tiered".into());
+        let (out, err) = collect(&p);
+        assert!(err.is_none());
+        assert_eq!(out.get("compaction_mode").map(String::as_str), Some("tiered"));
+
+        let mut p = patch();
+        p.compaction_mode = Some("tierd".into());
+        let (out, err) = collect(&p);
+        assert!(err.is_some());
+        assert!(out.is_empty(), "a rejected patch must not write anything");
+    }
+
+    #[test]
+    fn numbers_are_clamped_into_safe_ranges() {
+        let mut p = patch();
+        p.compact_nudge_min_usage = Some(0.0);
+        p.compact_emergency_usage = Some(3.0);
+        p.compact_nudge_growth_tokens = Some(1);
+        p.ccr_min_tool_tokens = Some(0);
+        p.compact_preserve_recent_messages = Some(0);
+        let (out, err) = collect(&p);
+        assert!(err.is_none());
+        assert_eq!(out["compact_nudge_min_usage"], "0.05");
+        assert_eq!(out["compact_emergency_usage"], "0.98");
+        assert_eq!(out["compact_nudge_growth_tokens"], "5000");
+        assert_eq!(out["ccr_min_tool_tokens"], "500");
+        assert_eq!(out["compact_preserve_recent_messages"], "1");
+    }
+
+    #[test]
+    fn an_empty_patch_writes_nothing() {
+        let (out, err) = collect(&patch());
+        assert!(err.is_none());
+        assert!(out.is_empty());
+    }
 }

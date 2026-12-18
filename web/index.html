@@ -434,12 +434,41 @@
             </label>
             <div class="field-row">
               <label class="field">
+                <span>压缩模式<em>mask_summary：到阈值后一次摘要；tiered：大输出到达即卸载、按增长节拍分段折叠并可回溯</em></span>
+                <select id="cfg-compaction-mode">
+                  <option value="mask_summary">阈值摘要（mask_summary）</option>
+                  <option value="tiered">分层折叠（tiered）</option>
+                </select>
+              </label>
+            </div>
+            <div class="field-row" id="cfg-compaction-threshold-row">
+              <label class="field">
                 <span>压缩触发阈值<em>上下文估算 tokens 达到模型窗口的该比例时触发（0.8 = 80%），1 = 关闭</em></span>
                 <input id="cfg-compaction-threshold" type="number" min="0.1" max="1" step="0.05" />
               </label>
               <label class="field">
                 <span>保留比例<em>压缩时原样保留最近这段比例的上下文，保证当前任务连续性</em></span>
                 <input id="cfg-compaction-retain" type="number" min="0.1" max="1" step="0.05" />
+              </label>
+            </div>
+            <div class="field-row" id="cfg-compaction-tiered-row">
+              <label class="field">
+                <span>折叠起点<em>用量达到窗口的该比例后，增长满节拍才折叠（0.45 = 45%）</em></span>
+                <input id="cfg-compaction-nudge-min" type="number" min="0.1" max="0.9" step="0.05" />
+              </label>
+              <label class="field">
+                <span>增长节拍（tokens）<em>自上次折叠以来新增达到该量才再折叠；实际按 20K–50K 夹取</em></span>
+                <input id="cfg-compaction-growth" type="number" min="5000" max="500000" step="5000" />
+              </label>
+            </div>
+            <div class="field-row" id="cfg-compaction-tiered-row2">
+              <label class="field">
+                <span>压力带宽<em>用量达到该比例时忽略节拍直接折叠（0.75 = 75%）</em></span>
+                <input id="cfg-compaction-emergency" type="number" min="0.5" max="0.98" step="0.05" />
+              </label>
+              <label class="field">
+                <span>大输出卸载阈值（tokens）<em>工具结果达到该量时原文入库，只给模型留指针，可随时取回</em></span>
+                <input id="cfg-ccr-min-tokens" type="number" min="500" max="200000" step="500" />
               </label>
             </div>
             <label class="switch-row">
