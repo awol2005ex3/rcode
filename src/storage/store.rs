@@ -1944,7 +1944,7 @@ impl GlobalDb {
             (merged, existing.map(|(_, v)| v).unwrap_or(0))
         };
         let mut conn = lock(&self.conn);
-        let mut tx = conn.transaction()?;
+        let  tx = conn.transaction()?;
         let next_version = if active_version == 0 {
             1
         } else {
@@ -2097,7 +2097,7 @@ impl GlobalDb {
                 .unwrap_or(0)
         };
         let mut conn = lock(&self.conn);
-        let mut tx = conn.transaction()?;
+        let  tx = conn.transaction()?;
         let next_version = if existing_version == 0 {
             1
         } else {
@@ -2136,7 +2136,7 @@ impl GlobalDb {
 
     pub fn skill_delete(&self, id: &str) -> Result<()> {
         let mut conn = lock(&self.conn);
-        let mut tx = conn.transaction()?;
+        let  tx = conn.transaction()?;
         tx.execute("DELETE FROM skills WHERE id=?1", params![id])?;
         tx.execute("DELETE FROM skill_versions WHERE skill_id=?1", params![id])?;
         tx.execute("DELETE FROM skill_version_body WHERE skill_id=?1", params![id])?;
