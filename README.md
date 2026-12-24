@@ -21,7 +21,8 @@
 | 任务清单 | 模型用内置 `todo_write` 维护三态（pending / in_progress / completed）任务清单，消息流里实时渲染进度卡片，右侧「任务」标签同步显示同一份清单（含进度徽标）；整表替换、每轮用户消息重置，回放时按事件还原到最新状态 |
 | 向用户提问 | 模型用内置 `ask_user_question` 在半途提出结构化问题（单选 / 多选 / 自由文本），Web 上以选项卡片作答，答案作为 tool result 回灌给模型继续；中断 / 超时 / 回放均有兜底 |
 | 工作区文件管理 | 「文件」标签与文件树行内操作：上传（大文件自动 2 MiB 分片，先落临时文件、完成后原子改名入位）、下载（≤512 KiB，文件名 RFC 5987 编码）、新建文件夹（含缺失父目录）、删除（目录递归，前端二次确认）；全部经 `safe_join` 路径安全检查 |
-| 上下文统计 | 右侧「统计」标签展示当前会话的上下文窗口占用（真实 provider 用量 + 估算）、消息构成环图、逐请求用量趋势柱状图、工具结果 token 排行与压缩历史；数据按需从 `messages` + `events` 计算，无额外存储 |
+| 上下文统计 | 右侧「统计」标签展示当前会话的上下文窗口占用（真实 provider 用量 + 估算）、消息构成环图、逐请求用量趋势柱状图、工具结果 token 排行与压缩历史；`tiered` 模式另有原始 transcript / 已卸载结果 / T1·T2·T3 折叠块卡片；数据按需计算，无额外存储 |
+| 上下文压缩（双模式） | 默认 `mask_summary`：到阈值后按「观察掩码 → 摘要检查点 → 硬截断 → handoff」四层兜底；可选 `tiered`（分层折叠）：大工具输出**到达即卸载**成指针（`context_retrieve` 可取回）、按用量增长节拍把早期段落折成 T1 摘要块并逐级蒸馏 T2/T3、折叠区间用 `mNNNNN` ref 保持可回溯，首条用户消息钉住、视图永不结束在摘要上 |
 | 真实模型 / 离线演示 | `faux` 脚本化 provider 无需密钥即可跑通全流程；`openai` 兼容协议可接任意 OpenAI 兼容服务 |
 | 多模型 / 多工作区 | 模型和工作区都可在设置里配置多条并随时切换；会话按工作区分组展示 |
 | 技能（Skills） | 发现 `<工作区>/.agents/skills` 与 `<用户目录>/.agents/skills` 下的 `SKILL.md`；系统提示词只放名称与描述清单，模型用只读 `load_skill` 工具按需取回正文 |
@@ -31,7 +32,7 @@
 | 会话导出 | 顶栏「导出」按钮把当前会话下载为 Markdown 文件：用户消息引用块、最终回复正文，中间的助手说明与工具调用/结果折叠进 `<details>`；数据来自 `messages` 表（Agent 的真实上下文），运行中会话导出已提交的部分 |
 | 文件拖拽引用 | 把操作系统里的文件拖进输入框（或从文件树拖文件行）会插入 `@路径` 引用：工作区内的文件用工作区相对路径，工作区外的用本地绝对路径 |
 | 登录与权限（可选） | 开关式登录：关闭时与旧版完全一致（所有人即管理员）；开启后**必须设置 admin 账号密码**。普通用户走 CAS 单点登录，管理员用**单独的密码入口**（登录页 `?admin=1` 只显示密码表单，不跳 CAS）。管理员才可看设置界面；普通用户工作区锁定在 `<临时目录>/<用户名>/workspace`。**每个用户（含 admin）只能看到自己创建的会话**，按 `session_owner` 过滤 |
-| Git 面板 | 「变更」标签内直接做日常 git 操作：暂存 / 提交（含 AI 起草提交信息）/ push / pull（`--ff-only`）/ fetch / 切分支 / stash，丢弃文件改动需二次确认；**多 remote 仓库 push 时弹层多选要推送的 remote**（逐个推送、单个失败不影响其他，无上游则逐 remote `--set-upstream`）；不提供 force push、不改写已推送历史、不写 git config |
+| Git 面板 | 「变更」标签内直接做日常 git 操作：暂存 / 提交（含 AI 起草提交信息）/ push / pull（`--ff-only`）/ fetch / 切分支 / stash，丢弃文件改动需二次确认；**最近提交可点击展开**该提交的文件级明细（状态字母、每个文件的增删行数、二进制标记，只读 `/api/git/show`）；**多 remote 仓库 push 时弹层多选要推送的 remote**（逐个推送、单个失败不影响其他，无上游则逐 remote `--set-upstream`）；不提供 force push、不改写已推送历史、不写 git config |
 | 记忆系统 | 内置 `memory_save` / `memory_search` / `memory_delete` 三个工具，模型主动沉淀可复用经验与坑；分 **global**（`~/.rcode/config.sqlite`）与 **workspace**（工作区库）两个作用域，带过期时间与命中计数；检索优先走向量语义（可配 OpenAI 兼容 `/embeddings` 后端，按模型 id + 维度隔离），不可用时自动退化为关键词打分；每轮提问前自动召回相关记忆注入上下文，运行结束后后台再跑一次静默总结尝试落库；`memory_saved` / `memory_recalled` / `memory_deleted` 事件在时间线可见 |
 | 会话分支（fork） | 在某一轮回答下方点「从此分支」从该轮结尾派生新会话：复制截至该 `agent_end` 的 `messages`（并按最近一次 `compaction` 事件截断），事件流重新开始，源会话不受影响；锚点必须是已完成轮次，运行中的半截转录不会被复制 |
 | 基准评测 | 右侧「评测」标签：上传 `.xlsx` 数据集（首个工作表，表头需含「提示词」，可选「名称 / 期望 / 判分 / 备注」，中英文表头均可，未知列忽略；可下载空白模板）。运行时为**每个用例新建独立会话**（干净上下文），自动批准工具调用，跑完后按判分方式自动打分：`contains`（包含）/ `regex`（正则）/ `exact`（精确）/ `manual`（人工，界面上一键判过/不过并留备注）。单用例硬超时 15 分钟。可一次勾选多个模型（每个模型一条独立运行），也可选一项带版本历史的技能 / MCP，勾选多个版本 → 每个版本各跑一次（version pin 基于能力版本库，跑前应用、跑完按内容指纹恢复）。运行快照模型 / 角色 / 能力配置，结果页展示逐用例答案、tokens、耗时、轮次与工具调用数；勾选多条运行可页内对比（通过率 / tokens / 耗时 / 能力版本差异表），单次运行与多运行对比都可导出带样式的 `.xlsx` 报告；数据集本身也可导出 xlsx，编辑后可重新上传 |
@@ -77,7 +78,7 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、`supports_vision`（多模态）、`reasoning`（推理模型：开启后 `reasoning_content` 走「思考过程」卡片，不混进回答）、排序；克隆出的副本记录 `api_key_from`（源模型 id），服务端按需解密源模型的 key，密钥本身不在前端表单里回显 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`max_tokens`（单次输出预算，默认 8192，256–200000）、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_threshold_ratio`、`compaction_retain_ratio`、`memory_enabled`（记忆工具与自动召回，默认开）、`embedding_config`（记忆语义检索的 JSON：总开关 / 当前模型 / 模型列表）、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`（`cas` / `ldap` / `oauth2` 三选一）、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`；OAuth2 相关 `oauth2_client_id`、`oauth2_client_secret`、`oauth2_authorize_url`、`oauth2_token_url`、`oauth2_userinfo_url`、`oauth2_userinfo_username_field`（默认 `preferred_username`）、`oauth2_scope`、`oauth2_tls_reject`、`oauth2_timeout_secs` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`max_tokens`（单次输出预算，默认 8192，256–200000）、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_mode`（`mask_summary` / `tiered`，默认前者）、`compaction_threshold_ratio`、`compaction_retain_ratio`、`ccr_enabled`、`ccr_min_tool_tokens`（默认 4000）、`ccr_inline_tokens`（默认 4000）、`compact_nudge_min_usage`（默认 0.45）、`compact_nudge_growth_tokens`（默认 50000，实际按 20K–50K 夹取）、`compact_emergency_usage`（默认 0.75）、`compact_preserve_recent_messages`（默认 3）、`compact_preserve_recent_tokens`（默认 5000）、`compact_promotion_threshold`（默认 5）、`compact_min_old_gen_blocks`（默认 2）、`memory_enabled`（记忆工具与自动召回，默认开）、`embedding_config`（记忆语义检索的 JSON：总开关 / 当前模型 / 模型列表）、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`（`cas` / `ldap` / `oauth2` 三选一）、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`；OAuth2 相关 `oauth2_client_id`、`oauth2_client_secret`、`oauth2_authorize_url`、`oauth2_token_url`、`oauth2_userinfo_url`、`oauth2_userinfo_username_field`（默认 `preferred_username`）、`oauth2_scope`、`oauth2_tls_reject`、`oauth2_timeout_secs` |
 | 同上 | `session_owner` | 会话归属：`session_id` → `owner`（用户名），用于「只看自己的会话」；会话删除时可能残留孤儿行，不生效 |
 | 同上 | `memory` | 全局作用域记忆（另有工作区库里的同名表）：`id, scope, kind, title, content, keywords, session_id, created_at, expires_at, hits, embedding, embedding_model, embedding_dim` |
 | 同上 | `mcp` / `mcp_versions` / `mcp_version_config` / `skills` / `skill_versions` / `skill_version_body` / `user_capability` | 管理员托管的 MCP / 技能登记（带版本）与按用户授权（`username, kind, cap_id, allowed`） |
@@ -86,6 +87,7 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 | 同上 | `messages` | 一行一条 `AgentMessage`，按 `idx` 排序，用于恢复上下文 |
 | 同上 | `memory` | 工作区作用域记忆，列与全局 `memory` 表相同 |
 | 同上 | `handoff` | 压缩兜底写下的交接记录：`id, session_id, reason, content`（Markdown 交接文档）, `files`（JSON 数组）, `before_tokens, created_at, consumed_at`；新建表，老库打开时自动补 |
+| 同上 | `message_blob` / `compaction_block` / `compaction_ref` | `tiered` 模式的三张表：卸载的工具原文（`blob_ref, session_id, tool_call_id, tool_name, kind, tokens, body, file_path, position, created_at`；≥64K tokens 只存文件路径）、折叠块（`block_id, tier, summary, start_idx, end_idx, covers, before/after_tokens, generation, survived, active`）与跨轮消息 ref（`session_id, idx, ref`）；建表 `IF NOT EXISTS`，删会话时随事务一并删除 |
 | 同上 | `bench_dataset` / `bench_case` | 评测数据集与用例：`bench_dataset`（`id, name, source_file, created_at`）；`bench_case`（`dataset_id, seq, name, prompt, expected, judge` ∈ contains/regex/exact/manual, `note`） |
 | 同上 | `bench_run` / `bench_result` | 评测运行与逐用例结果：`bench_run`（`status` ∈ running/done/error, `config_json`（模型/角色快照）, `capabilities_json`（技能/MCP 版本快照）, `variant_json`（版本 pin 与恢复点，老库自动补列）, `total/done/passed/failed`, `error`）；`bench_result`（主键 `(run_id, case_id)`，`session_id, answer, judge, passed`（NULL=待人工）, `detail, manual_note, duration_ms` + provider 用量 `input/output/cache_read/total_tokens, turns, tool_calls, usage_reported`，老库自动补列） |
 | 同上 | `mcp` / `mcp_versions` / `mcp_version_config` / `skills` / `skill_versions` / `skill_version_body` | 工作区级能力库（带版本），见「工作区 MCP / 技能」一节 |
@@ -155,7 +157,11 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 ### 上下文自动压缩（compaction）
 
-长会话的历史会不断逼近模型窗口上限。每次提问前（`Session::maybe_compact`，摘要路径设计参照 dsh 的 `compaction-basic`）用启发式估算全部历史消息的 tokens（UTF-8 字节 / 3，图片按固定 4k 计），超过触发阈值就压缩。压缩是**分层兜底**的：模型摘要只是其中一层，每一层都能独立把历史变小，失败不会让本轮「什么都没发生」。
+长会话的历史会不断逼近模型窗口上限。每次提问前（`Session::maybe_compact` → `src/agent/compaction.rs`）用启发式估算全部历史消息的 tokens（UTF-8 字节 / 3，图片按固定 4k 计），按 `compaction_mode` 走两套实现：默认 **`mask_summary`**（dsh 的 `compaction-basic` 风格四层兜底），可选 **`tiered`**（移植自 billion-context / acp-kernel 的分层折叠）。两种模式都是**分层兜底**的：模型摘要只是其中一层，每一层都能独立把历史变小，失败不会让本轮「什么都没发生」。
+
+#### mask_summary（默认）
+
+每次提问前超过触发阈值就压缩。
 
 **触发**：估算 tokens > `compaction_threshold_ratio` × 模型窗口（128k，默认 0.8）。`finish_reason=length` 截断续跑时改用 `compaction_retain_ratio`（默认 0.16）这个更低的门槛——截断说明不了上下文压力，只要历史超过保留尾部就值得压。
 
@@ -166,11 +172,23 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 3. **硬截断（本地，必定成功）**：保留「原始任务」锚点（第一条 user 消息）+ 一条说明丢弃区间的 note（丢弃条数、用过的工具、动过的文件路径）+ 最近 6 条消息原文；边界落在 `ToolResult` 上时回退，不拆 tool_call/tool_result。
 4. **交接记录（本地，最后一层）**：本地层跑完仍然没变小、或仍高于窗口阈值（0.8）时触发。把原始任务、最近一条用户消息、动过的文件、最近几条助手要点写成 Markdown 交接文档，**存进工作区库 `handoff` 表**（不是散落文件），transcript 换成单条引用该记录 id 的 user 消息，状态栏提示建议开启新会话。`WorkspaceDb` 提供 `save_handoff` / `latest_handoff` / `list_handoffs` / `mark_handoff_consumed`；**目前只写入与可读，还没有自动注入新会话首轮上下文**。
 
-压缩结果写回 `messages` 表，事件流回放不受影响（`events` 表是完整历史），下一次 `build_agent()` 起就用压缩后的上下文。每次压缩成功同时发一条人类可读的 `status` 和一条结构化 `compaction` 事件（`compacted` / `before_tokens` / `after_tokens` / `strategy` / `handoff_id`），`strategy` 取 `mask` / `summary` / `truncate` / `handoff`，统计面板直接读结构化字段、不解析文案。
+#### tiered（分层折叠）
 
-截断续跑：若本轮以 `finish_reason=length`（输出达到 `max_tokens` 上限、回答被截断）结束，且压缩开关开启、非 `faux` 模式、用户未中断，则**在截断点再触发一次压缩**，并用一条「继续完成未完成部分」的 user 消息重建 Agent，让模型接着做完，而不是直接停在「运行结束」。续跑的本次输出预算临时翻倍（仅作用于该次运行，不改设置），且**最多自动续跑一次**，避免模型反复超预算时死循环。压缩未达阈值时仍会续跑，但沿用当前上下文；`compaction_enabled` 关闭或 `faux` 模式保持原来的直接结束行为。续跑会推结构化 `compaction` 事件（若真的压缩了）与 `status` 提示，`agent_end` 的结束说明也会改成「正在压缩上下文并继续本次任务」。
+整体流水线是 **L0 到达即卸载 → L1 掩码 → L3 分段折叠 → L4 蒸馏 → L5 兜底**，触发不再依赖单一 80% 闸门，而是用量增长节拍：
 
-设置页「其他配置」三项（存 `config` 表）：`compaction_enabled`（默认开）、`compaction_threshold_ratio`（默认 0.8）、`compaction_retain_ratio`（默认 0.16）。`faux` 演示模式不参与压缩。
+- **L0 到达即卸载（CCR）**：工具结果估算 ≥ `ccr_min_tool_tokens`（默认 4000）时，在**结果到达时**把原文写入工作区库 `message_blob` 表（≥64K tokens 的导出到 `<工作区>/.rcode/blobs/<会话>/<ref>.txt`，库里只存路径），transcript 里只留 `[unloaded <工具名> · ~12.4K tok · ref r00042]` + `kind` / 命令或路径 / 头部预览。同一 `tool_call_id` 只替换一次、之后永不变写，前缀缓存因此稳定。模型用内置只读工具 `context_retrieve(ref, offset?, limit?)` 取回原文：≤ `ccr_inline_tokens`（默认 4000）直接内联，中等大小按行分页，导出到文件的返回路径让 `read_file` 分页读取。
+- **L1 掩码**：本地收口多个中等输出的累积增长（`mask_observations` 原样保留，被卸载的指针不再二次改写）。
+- **触发（增长节拍）**：用量 ≥ `compact_nudge_min_usage`（默认 0.45）且自上次折叠以来增长 ≥ `compact_nudge_growth_tokens`（默认 50K，实际夹取到 **20K–50K**，不随窗口缩放）才折叠；用量 ≥ `compact_emergency_usage`（默认 0.75）忽略节拍直接按最大可折区间折；会话恢复/导入时「首见即满」——首次看到一堆可折内容就直接折，不等增长节拍；没折成的提议不重复提示，直到历史再增长。`prepare_tiered` 在**构建 Agent 之前**重建视图并跑这套判定，每轮都跑，低于用量地板时什么都不做。
+- **L3 分段折叠（T1）**：保留尾部（`compact_preserve_recent_tokens` 默认 5000 + `compact_preserve_recent_messages` 默认 3 条，边界不拆 tool_call/result、不越过首条用户消息），把更早区间按单段 ≤64K tokens（`TIER1_MAX_FOLD_TOKENS`）分段摘要后合并成一张 T1 块（`compaction_block`）。可折内容不足 `MIN_FOLD_TOKENS`（5K）时不折。折叠是**原始 transcript 之上的视图**：持久化的 `messages` 始终是原始 transcript（卸载指针 + 掩码），`mNNNNN` = 原始下标 + 1，折叠不会给后面的消息重新编号。
+- **L4 蒸馏（T2/T3）**：每次成功折叠后块计数 `survived` +1，达到 `compact_promotion_threshold`（默认 5）后 young → old；相邻且同为 old 的 T1 块达到 `compact_min_old_gen_blocks`（默认 2）时蒸馏成一个 T2 块（只留决策与理由、结果、教训、硬约束，开放目标逐条转存并带原 ref），old T2 同理升 T3（极简事实索引）。只合并不按龄 GC，避免丢信息；蒸馏先于新的 T1 折叠执行。
+- **L5 兜底**：硬截断与 handoff 原样保留——`after >= before` 或视图仍高于窗口阈值时仍写 `handoff` 表并提示开启新会话。摘要模型连续失败 2 次后熔断，本轮只跑本地层。
+- **视图渲染**：`build_view` 组装模型看到的消息时，首条用户消息**无条件逐字保留**（provider 要求对话以 user 开头，也是原始任务锚点）；T1/T2/T3 摘要按覆盖区间替换原文，并在覆盖段**末尾**插入，保证视图永远不结束在摘要上；每条可见消息加 `<r ref="m00042" role="…">` 头——只加在文本块上，工具调用参数与工具结果保持字节不变。
+
+两种模式的压缩结果都落在工作区库且不影响事件流回放（`events` 表是完整历史）：`mask_summary` 把压缩后的 transcript 写回 `messages`，`tiered` 只写**原始 transcript**（卸载指针 + 掩码）并把折叠摘要存进 `compaction_block`，模型视图每次由 `build_view` 现算。下一次 `build_agent()` 起就用新的上下文。每次压缩成功同时发一条人类可读的 `status` 和一条结构化 `compaction` 事件（`compacted` / `before_tokens` / `after_tokens` / `strategy` / `handoff_id`），`strategy` 取 `mask` / `summary` / `truncate` / `handoff`（mask_summary）或 `tier1` / `tier2` / `tier3`（tiered），统计面板直接读结构化字段、不解析文案。
+
+截断续跑：若本轮以 `finish_reason=length`（输出达到 `max_tokens` 上限、回答被截断）结束，且压缩开关开启、非 `faux` 模式、用户未中断，则**在截断点再触发一次压缩**，并用一条「继续完成未完成部分」的 user 消息重建 Agent，让模型接着做完，而不是直接停在「运行结束」。续跑的本次输出预算临时翻倍（仅作用于该次运行，不改设置），且**最多自动续跑一次**，避免模型反复超预算时死循环。压缩未达阈值时仍会续跑，但沿用当前上下文；`compaction_enabled` 关闭或 `faux` 模式保持原来的直接结束行为。`tiered` 模式下这个「截断触发」不走低阈值比例，而是只要可折内容 ≥ `MIN_FOLD_TOKENS`（5K tokens）就折。续跑会推结构化 `compaction` 事件（若真的压缩了）与 `status` 提示，`agent_end` 的结束说明也会改成「正在压缩上下文并继续本次任务」。
+
+设置页「其他配置」：压缩开关 `compaction_enabled`（默认开）+ **压缩模式**下拉 `compaction_mode`（默认 `mask_summary`）。选 `mask_summary` 时显示「压缩触发阈值 / 保留比例」两项；选 `tiered` 时改为显示「折叠起点 / 增长节拍 / 压力带宽 / 大输出卸载阈值」四项（其余 tiered 参数只存 `config` 表，界面不暴露；非法模式会被 `PUT /api/settings` 拒绝，数值越界按范围夹取）。`faux` 演示模式不参与压缩。
 
 ### 记忆系统
 
@@ -189,9 +207,10 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - **趋势**：每个有 usage 的助手轮一个柱，柱内绿色段为缓存命中部分；
 - **工具执行**：`tool_end` 事件的成功 / 失败次数与成功率，按工具拆分（成功 / 失败），失败原因按工具返回文案归类后排 Top 5（审批未通过、路径越界、权限或沙箱限制、超时、命令非零退出、文件不存在、参数或文本匹配失败、已取消、其他），每类附一条原始失败信息；
 - **工具排行**：各工具结果的 token 占用（估算）降序，前端取前 8；
-- **压缩历史**：`events` 表里所有 `compaction` 事件（时间 / seq / 前后 tokens / 被合并条数）。
+- **压缩历史**：`events` 表里所有 `compaction` 事件（时间 / seq / 前后 tokens / 被合并条数）；
+- **分层折叠（仅 `tiered` 模式）**：一张额外卡片展示原始 transcript 的 tokens、已卸载工具结果的个数与 tokens（注明可 `context_retrieve` 取回）、T1 / T2 / T3 折叠块数量。
 
-计算在 `src/context_stats/context_stats.rs`，只读 `messages` + `events` 两张既有表，无新表、无缓存；provider 未上报 usage 时（如某些兼容网关）面板退化为纯估算。
+计算在 `src/context_stats/context_stats.rs`：`mask_summary` 模式只读 `messages` + `events`；`tiered` 模式额外用 `build_view` 组装模型实际收到的视图，并从 `message_blob` / `compaction_block` 聚合卸载量与块数量。两种模式都不写库、不缓存、不在 `AppState` 里存结果；provider 未上报 usage 时（如某些兼容网关）面板退化为纯估算。
 
 ### 基准评测
 
@@ -318,7 +337,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 只有**内容变更**（卡片转入、导入、编辑、回滚）才生成新版本快照；**启用/禁用只翻转 `enabled` 标记，不递增版本号**。回滚会**再创建一个指向旧内容的新版本**，历史记录不丢失。技能正文存进 `body`，`dir` 指向工作区库自己的 `<工作区>/.rcode/capabilities/skills/<name>/` —— 转入/导入时会把原技能目录（深度 2、最多 40 个文件、单文件 ≤256 KiB，跳过 `.git`/`node_modules`/`target`）复制过去，再从 `.agents/skills` 删除原目录或 `<name>.md`。所以多文件技能转入后仍可用 `load_skill {"name":"...","file":"..."}` 读取附带文件，且这些副本在文件树中不可见（`.rcode` 是忽略目录）。
 
-管理员在右侧「能力」面板里**直接点击某张技能 / MCP 卡片上的「转入版本管理」**，就能把这一个条目复制进工作区库并生成 v1 快照；转入后该卡片的来源显示为「工作区数据库」，出现 `vN` 版本号，并提供「版本 / 禁用」按钮，可以在同一面板里看历史、预览对比并回滚。顶部只保留一条细状态栏和两个「导入全部」按钮，不再有单独的窄列表。普通用户看不到这些管理操作，但只读卡片会显示工作区库来源与禁用状态。
+管理员在右侧「能力」面板里**直接点击某张技能 / MCP 卡片上的「转入版本管理」**，就能把这一个条目复制进工作区库并生成 v1 快照；转入后该卡片的来源显示为「工作区数据库」，出现 `vN` 版本号，并提供「版本 / 禁用 / 删除」按钮（删除有二次确认，会连同该能力的全部版本一起删掉），可以在同一面板里看历史、预览对比并回滚。顶部只保留一条细状态栏和两个「导入全部」按钮，不再有单独的窄列表。普通用户看不到这些管理操作，但只读卡片会显示工作区库来源与禁用状态。
 
 优先级：工作区库条目（转入后）> `.agents` 文件 > 全局托管库。也就是说转入后由数据库版本接管，同名文件不再覆盖它；禁用工作区库条目会同时遮蔽同名文件条目。MCP 转入/导入成功后会**把该条目从 `.agents/mcp.json` 中删除**，并且不把文件里的 `disabled` 带进数据库——启停完全由工作区库的 `enabled` 控制，不会出现文件里 `disabled: true` 导致永远无法启用的情况。技能转入/导入同样会删除 `.agents/skills` 里的源目录或 `<name>.md`，但先把附带文件复制到 `.rcode` 下。批量导入仍按名称去重、不覆盖已有条目。
 
@@ -328,13 +347,14 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 
 ```
 <用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / roles / config / session_owner / memory / mcp(+版本) / skills(+版本) / user_capability
-<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / memory / handoff / mcp(+版本) / skills(+版本) / bench_dataset / bench_case / bench_run / bench_result
+<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / memory / handoff / message_blob / compaction_block / compaction_ref / mcp(+版本) / skills(+版本) / bench_dataset / bench_case / bench_run / bench_result
+<工作区 A>/.rcode/blobs/<会话>/<ref>.txt # tiered 模式卸载的 ≥64K tokens 工具原文（库里只存路径，会话删除时 DB 行一并删，文件需手动清理）
 <工作区 B>/.rcode/workspace.sqlite
 ```
 
-两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。工作区库的建表语句是 `CREATE TABLE IF NOT EXISTS` 整批执行，老库缺表（如新增的 `handoff`、评测四表）在打开时自动补齐；评测老库的两处列变更由 `ensure_bench_run_columns`（`bench_run.variant_json`）与 `ensure_bench_usage_columns`（`bench_result` 的用量七列）单独 `ALTER TABLE` 补齐；`memory` 表的向量列由 `ensure_memory_embedding_columns` 单独 `ALTER TABLE` 补齐。
+两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。工作区库的建表语句是 `CREATE TABLE IF NOT EXISTS` 整批执行，老库缺表（如新增的 `handoff`、`tiered` 模式的 `message_blob` / `compaction_block` / `compaction_ref`、评测四表）在打开时自动补齐（这几张表只建表、不涉及列变更）；评测老库的两处列变更由 `ensure_bench_run_columns`（`bench_run.variant_json`）与 `ensure_bench_usage_columns`（`bench_result` 的用量七列）单独 `ALTER TABLE` 补齐；`memory` 表的向量列由 `ensure_memory_embedding_columns` 单独 `ALTER TABLE` 补齐。删除会话的同一事务会连带删 `message_blob` / `compaction_block` / `compaction_ref` 的对应行；`unload::prune_blobs(keep)` 能按会话保留最近 N 个卸载目录，但目前没有自动调用。
 
-`events` 表是界面回放的唯一数据源，仍是 append-only、seq 单调递增（复合主键 `(session_id, seq)`，seq 由 `EventBus` 分配）；`messages` 表只用于给 `AgentBuilder::messages` 恢复对话上下文。消息在 `MessageEnd` / `ToolExecutionEnd` / `TurnEnd` / `AgentEnd` 落地时增量写库（复用 `save_messages` 的事务全量替换），运行中被强杀最多丢最后一个工具回合，不再等收尾才整批写；删会话/取消/压缩路径仍各自写库。删除会话会用一个事务删掉三张表里的对应行，不可恢复；想整体清空某工作区的历史，停掉服务后删除该工作区的 `workspace.sqlite`。
+`events` 表是界面回放的唯一数据源，仍是 append-only、seq 单调递增（复合主键 `(session_id, seq)`，seq 由 `EventBus` 分配）；`messages` 表保存 `AgentMessage` 转录，`mask_summary` 模式下直接喂给 `AgentBuilder::messages` 恢复上下文，`tiered` 模式下它是**原始 transcript**，模型实际收到的视图由 `compaction::build_view` 叠加卸载指针与折叠块后生成。消息在 `MessageEnd` / `ToolExecutionEnd` / `TurnEnd` / `AgentEnd` 落地时增量写库（复用 `save_messages` 的事务全量替换），运行中被强杀最多丢最后一个工具回合，不再等收尾才整批写；删会话/取消/压缩路径仍各自写库。删除会话会用一个事务删掉 `session` / `events` / `messages` / `message_blob` / `compaction_block` / `compaction_ref` 六张表里的对应行，不可恢复（磁盘上的 `.rcode/blobs/` 不随事务清理）；想整体清空某工作区的历史，停掉服务后删除该工作区的 `workspace.sqlite`。
 
 > 修改已有工作区的路径后，旧会话仍按其创建时记录的路径运行；新建会话使用新路径。
 
@@ -380,7 +400,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | GET | `/api/sessions` | 按工作区分组的会话列表 `{ groups, active_workspace_id }`；每个会话额外带 `running` 标志（当前 Agent 是否正在运行，来自内存状态） |
 | POST | `/api/sessions` | 在**当前工作区**新建会话，body 可选 `{"title":"..."}` |
 | PUT | `/api/sessions/{id}` | 重命名 `{"title":"..."}`（trim 后 1–80 字），返回更新后的 SessionMeta |
-| DELETE | `/api/sessions/{id}` | 删除会话（session / events / messages 三张表的对应行）；运行中会先中断并等待收尾 |
+| DELETE | `/api/sessions/{id}` | 删除会话（`session` / `events` / `messages` / `message_blob` / `compaction_block` / `compaction_ref` 六张表的对应行）；运行中会先中断并等待收尾 |
 | POST | `/api/sessions/{id}/fork` | 从某一轮结尾派生新会话 `{"at_seq":N,"title":"..."}`（都可省略，缺省取最近一次 `agent_end`）；只能锚在 `agent_end` 上，运行中的半截转录不会被复制 |
 | GET | `/api/sessions/{id}/events?since=N` | SSE：先回放 seq > N 的历史，再推实时事件 |
 | POST | `/api/sessions/{id}/prompt` | 发送任务 `{"text":"..."}`，异步执行 |
@@ -389,7 +409,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/sessions/{id}/cancel` | 中断当前运行 |
 | GET | `/api/sessions/{id}/diffs` | 该会话的全部 diff 事件 |
 | GET | `/api/sessions/{id}/export` | 导出会话转录为 Markdown 附件下载（`Content-Disposition: attachment`，文件名 `rcode-<标题>.md`） |
-| GET | `/api/sessions/{id}/context-stats` | 上下文统计：窗口压力、provider token 明细、消息构成、逐请求趋势、工具 token 排行、压缩历史（按需计算，无额外存储） |
+| GET | `/api/sessions/{id}/context-stats` | 上下文统计：窗口压力、provider token 明细、消息构成、逐请求趋势、工具 token 排行、压缩历史；`tiered` 模式额外含原始 transcript / 已卸载结果 / T1·T2·T3 块（按需计算，无额外存储） |
 | GET | `/api/memory?session=` | 当前身份可见的记忆：工作区作用域 + 全局作用域两组列表 |
 | DELETE | `/api/memory/{id}?session=&scope=` | 删除一条记忆（按 scope 路由到对应库） |
 | GET | `/api/workspace/tree?path=` | 单层目录列表（省略 `path` 为根目录；展开目录时按 `path` 懒加载，目录优先排序，每层最多 600 项、忽略常见构建目录）。前端默认全部折叠 |
@@ -401,7 +421,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | POST | `/api/workspace/upload/abort` | `{"upload_id"}`；丢弃会话并删临时文件 |
 | POST | `/api/workspace/mkdir` | `{"path"}`；建目录（含缺失父目录），已存在则报错 |
 | POST | `/api/workspace/delete` | `{"path"}`；删文件或**递归**删目录，前端已二次确认；路径不存在时静默成功（幂等），禁止删工作区根 |
-| POST | `/api/git/*` | Git 面板后端：`status` / `diff` / `log` / `branches` / `amend-check` 为只读；`stage` / `commit` / `push` / `fetch` / `pull` / `stash` / `stash-pop` / `checkout` / `create-branch` / `discard` / `generate-message` / `head-message` 为变更操作。push 可选 `{"remotes":["origin","gh"]}` 多选：逐个推送并返回 `{ok, results:[{remote, ok, message}]}`，缺省时沿用上游 / 默认 remote |
+| POST | `/api/git/*` | Git 面板后端：`status` / `diff` / `log` / `show`（单次提交的文件级明细，`?sha=<提交>`，基于 `--numstat` + `--name-status`）/ `branches` / `amend-check` 为只读；`stage` / `commit` / `push` / `fetch` / `pull` / `stash` / `stash-pop` / `checkout` / `create-branch` / `discard` / `generate-message` / `head-message` 为变更操作。push 可选 `{"remotes":["origin","gh"]}` 多选：逐个推送并返回 `{ok, results:[{remote, ok, message}]}`，缺省时沿用上游 / 默认 remote |
 | GET / POST | `/api/bench/datasets` | 评测数据集列表 / 上传（`{"filename","data_b64"}`，base64 编码的 xlsx，≤16 MiB） |
 | GET / DELETE | `/api/bench/datasets/{id}` | 数据集详情（含全部用例） / 删除（连带用例） |
 | GET | `/api/bench/datasets/{id}/export` | 导出数据集为 xlsx（可编辑后重新上传） |
@@ -440,7 +460,7 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 | `error` | session / AgentEvent | `message` |
 | `cancelled` | session | `text` |
 | `agents_loaded` | capabilities（Agent 构建时） | `skills`, `mcp_tools`, `mcp_servers`（含连接状态/错误）, `errors` |
-| `compaction` | session（自动压缩成功时） | `compacted`, `before_tokens`, `after_tokens`, `strategy`（`mask` / `summary` / `truncate` / `handoff`）, `handoff_id`（仅 handoff 层有值）（结构化记录，供上下文统计面板读取；同一时刻另有一条人类可读的 `status`） |
+| `compaction` | session（自动压缩成功时） | `compacted`, `before_tokens`, `after_tokens`, `strategy`（`mask` / `summary` / `truncate` / `handoff`，或 `tiered` 模式的 `tier1` / `tier2` / `tier3`）, `handoff_id`（仅 handoff 层有值）（结构化记录，供上下文统计面板读取；同一时刻另有一条人类可读的 `status`） |
 | `forked` | api（会话分支） | `from`（源会话 id）, `title`, `at_seq`, `messages`（复制进新会话的消息条数） |
 | `subagent_started` / `subagent_finished` | subagent 工具 | `subagent_started`: `run_id`, `name`, `description`, `task`, `depth`；`subagent_finished`: `run_id`, `name`, `ok`, `reason`, `session_id`（子会话 id）, `title`, `duration_ms`, `tool_calls`, `summary`。两条都必须在 `EVENT_KINDS` 里注册，否则父会话看不到子 agent 卡片 |
 | `memory_saved` / `memory_recalled` / `memory_deleted` | memory 工具 / session 自动召回与总结 | `memory_saved`: `saved[{id,title,kind,content}]`；`memory_recalled`: `count`, `titles`；`memory_deleted`: `id`。三条都必须在 `EVENT_KINDS` 里注册，否则时间线收不到 |
@@ -465,6 +485,8 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 - 重试只在「首个模型事件之前」生效；流式中途失败不会重试（避免重复输出）。间隔是固定值，不读取服务端的 `Retry-After`。
 - 会话恢复靠 `messages` 表；跨版本升级若 `AgentMessage` 结构变化，旧行可能被安全忽略（反序列化失败会退化为空上下文）。
 - 压缩兜底到 handoff 时会丢弃整段历史、只留一条交接记录；该记录目前只写入 `handoff` 表，**还没有自动注入新会话**，需要人工在新会话里让它读取。
+- `tiered`（分层折叠）模式**尚未在真实模型会话里跑过端到端**：节省比例、T2/T3 蒸馏质量与前缀缓存命中率都没有实测数据（代码有单元测试，设置页与统计面板改动只做过语法检查）。它是可选模式，默认仍是 `mask_summary`；切换后建议新建会话，在「统计」标签看分层折叠卡片确认卸载与折叠按预期发生。
+- `tiered` 模式卸载到磁盘的原文在 `<工作区>/.rcode/blobs/`；`unload::prune_blobs` 能按会话保留最近 N 个目录，但当前没有自动调用——删除会话只清 DB 行，磁盘文件需要手动清理。
 - 记忆的语义检索依赖外部 OpenAI 兼容 `/embeddings` 服务；不可用时退化为关键词匹配，召回质量会下降但不会报错。
 - 设置面板是「整份列表提交」，多标签页同时保存会互相覆盖；改工作区路径后旧会话仍绑定创建时的路径。
 - 旧的 `config.json` / `sessions/` 数据不自动迁移，首次建库从空开始。
@@ -485,11 +507,14 @@ src/
     plugins.rs  前端插件发现：plugin.yaml 解析、路径校验、资源读取
   storage/
     protocol.rs WireEvent / 配置 / 请求响应结构体、默认值与 clamp
-    store.rs    两个 SQLite 库：全局配置与工作区数据（session/events/messages/memory/handoff/能力版本）
+    store.rs    两个 SQLite 库：全局配置与工作区数据（session/events/messages/memory/handoff/卸载原文与折叠块/能力版本）
     events.rs   EventBus、ApprovalBroker、QuestionBroker、ToolTimings
   agent/
-    session.rs      Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复、分层自动压缩
-    tools.rs        GuardedTool、平台命令工具（含 Windows 输出解码）、审批门、diff 快照
+    session.rs      Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复、压缩入口（tiered 模式在构建 Agent 前重建视图并跑节拍判定）
+    compaction.rs   上下文压缩：mask_summary 四层与 tiered 分层折叠（判定、mNNNNN refs、分段摘要、T2/T3 蒸馏、视图渲染）
+    unload.rs       L0 到达即卸载：message_blob 落库 / 大文件导出、[unloaded …] 指针、context_retrieve 工具
+    nudge.rs        增长节拍判定、可折区间与保留尾部选择、折叠基线状态
+    tools.rs        GuardedTool、平台命令工具（含 Windows 输出解码）、审批门、diff 快照、卸载钩子
     lookup_tools.rs 自带的 grep / find / ls（rpi-tools 1.1.0 已移除这些工具）
     edit_tool.rs    自写 edit 工具：行区间替换、expectedOccurrences、详细失败诊断
     edit_diff_util.rs  edit 相关的 diff 辅助
@@ -508,7 +533,7 @@ src/
     snapshot.rs   能力（技能/MCP）快照与版本 pin：内容指纹定位恢复点，跑完恢复原状
     export.rs     xlsx 报告：数据集模板 / 数据集导出 / 单运行报告 / 多运行对比
   context_stats/
-    context_stats.rs  上下文统计：messages 的 provider 用量 + 估算、events 的 compaction 历史 → 统计面板 payload
+    context_stats.rs  上下文统计：messages 的 provider 用量 + 估算、events 的 compaction 历史，tiered 模式再读折叠块与卸载量 → 统计面板 payload
   workspace/
     workspace.rs  路径安全、文件树、文件预览、diff 生成、下载/新建/删除、分片上传
     git.rs        Git 面板后端（固定参数数组调 git，不走 shell；只读 + 日常变更操作）
