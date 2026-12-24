@@ -10,30 +10,30 @@ mobile = ["tauri", "tauri-build"]
 
 [dependencies]
 # rpi: library-first coding-agent runtime (https://github.com/bigfish1913/pi-rust)
-rpi-ai = { version = "1.1.0", features = ["providers"] }
-rpi-agent = "1.1.0"
-rpi-tools = "1.1.0"
+rpi-ai = { version = "1.5.0", features = ["providers"] }
+rpi-agent = "1.5.0"
+rpi-tools = "1.5.0"
 
 axum = "0.8.9"
-tokio = { version = "1.51.4", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-util = "0.7.20"
 async-trait = "0.1.92"
 async-stream = "0.3.6"
 futures-util = "0.3.34"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 anyhow = "1.0.105"
-walkdir = "3.0.0"
-similar = "3.2.1"
+walkdir = "3.1.1"
+similar = "3.3.0"
 # grep / find / ls tools (vendored in src/agent/lookup_tools.rs) need these.
 # schemars pins 0.8 + preserve_order to match rpi-tools' own schema generation.
 regex = "1"
 globset = "0.4"
 schemars = { version = "0.8", features = ["preserve_order"] }
 unicode-normalization = "0.1.26"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 # bench module: xlsx dataset import (calamine) and styled report export (xlsxwriter).
@@ -55,7 +55,7 @@ base64 = "0.22"
 ldap3 = { version = "0.11", default-features = false, features = ["sync", "tls"] }
 
 # Utility tools: time handling + math expression evaluation
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 evalexpr = "14.0.0"
 
 # Shell output decoding: PowerShell 5.1 / cmd.exe write redirected pipes in the
