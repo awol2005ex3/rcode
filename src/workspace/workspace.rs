@@ -219,6 +219,81 @@ pub fn read_file(workspace: &Path, rel: &str) -> Result<Value> {
     }))
 }
 
+/// Search workspace files by name or content.
+///
+/// The workspace tree is lazy (one level per request), so this walks the
+/// whole tree once via WalkDir, skipping the ignored directories and
+/// binary / oversized files (a text-file preview is capped at MAX_FILE_BYTES
+/// by `read_file`; searching content only for readable text files).
+pub fn search(workspace: &Path, q: &str, mode: &str) -> Result<Value> {
+    let needle = q.trim().to_lowercase();
+    let mut hits: Vec<Value> = Vec::new();
+    for entry in WalkDir::new(workspace)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !IGNORED.contains(&name.as_ref())
+        })
+        .filter_map(|entry| entry.ok())
+    {
+        if hits.len() >= MAX_ENTRIES {
+            break;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        // Rel path, workspace-relative, forward slashes.
+        let Ok(rel_str) = path.strip_prefix(workspace) else {
+            continue;
+        };
+        let rel = rel_str.to_string_lossy().replace('\\', "/");
+        // Name match (mode "name" or "content").
+        let name_matches = rel.to_lowercase().contains(&needle);
+        if !name_matches && mode == "name" {
+            continue;
+        }
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        // Content match (mode "content") on readable text files only.
+        if mode == "content" && !name_matches {
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(_) => continue, // binary or non-UTF8
+            };
+            if !content.to_lowercase().contains(&needle) {
+                continue;
+            }
+            hits.push(json!({
+                "path": rel,
+                "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                "match": "content",
+            }));
+            continue;
+        }
+        hits.push(json!({
+            "path": rel,
+            "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            "match": if name_matches { "name" } else { "content" },
+        }));
+    }
+    hits.sort_by(|a, b| {
+        let pa = a["path"].as_str().unwrap_or("");
+        let pb = b["path"].as_str().unwrap_or("");
+        pa.cmp(pb)
+    });
+    Ok(json!({ "root": workspace.to_string_lossy(), "items": hits }))
+}
+
 /// Structured unified diff; `lines` carries one row per change so the browser
 /// can colour it without parsing text.
 pub fn diff_payload(rel: &str, before: &str, after: &str) -> Value {

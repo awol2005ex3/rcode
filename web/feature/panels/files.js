@@ -87,14 +87,17 @@ async function loadTree() {
     const pane = $('#pane-files');
     if (pane) pane.innerHTML = `<div class="pane-title">${esc(S.treeRoot)}</div>
       <div class="file-tools">
+        <input id="file-search-input" class="small" placeholder="搜索文件名…" style="display:none" />
         <button id="btn-upload-file" class="btn ghost small" title="上传文件到目标目录（大文件自动分片）">⬆ 上传</button>
         <button id="btn-new-dir" class="btn ghost small" title="在目标目录下新建文件夹">＋ 文件夹</button>
         <button id="btn-refresh-tree" class="btn ghost small" title="刷新文件树">⟳</button>
+        <button id="btn-search" class="btn ghost small" title="搜索文件（回车执行）">🔍</button>
       </div>
       <div class="upload-target" id="upload-target"></div>
       <div id="upload-progress" class="upload-progress hidden"></div>
       <div class="drop-hint">释放以上传到工作区</div>
       <div id="pane-tree"></div>
+      <div id="search-results"></div>
       <div class="file-preview" id="file-preview"><div class="fp-path">点击任意文件预览内容</div></div>`;
     const up = $('#btn-upload-file');
     if (up) up.onclick = () => $('#file-upload-input').click();
@@ -102,6 +105,9 @@ async function loadTree() {
     if (nd) nd.onclick = promptNewDir;
     const rt = $('#btn-refresh-tree');
     if (rt) rt.onclick = loadTree;
+    const sb = $('#btn-search');
+    if (sb) sb.onclick = toggleFileSearch;
+    bindFileSearch();
     renderUploadTarget();
     renderTree();
   } catch (err) {
@@ -147,6 +153,18 @@ function revokePreviewImage() {
   }
 }
 
+/// Wrap every occurrence of `term` in `text` with a <mark> highlight. The input
+/// is already HTML-escaped by the caller; the term is regex-escaped so it can't
+/// inject markup. Returns the text unchanged when term is empty.
+function highlightTerm(text, term) {
+  if (!term) return text;
+  let safe;
+  try { safe = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  catch { return text; }
+  const re = new RegExp(safe, 'gi');
+  return String(text).replace(re, '<mark>$&</mark>');
+}
+
 async function openFile(path, row) {
   // A workspace-relative reference keeps the line-selection toolbar working.
   const root = String(S.treeRoot || '').replace(/\\/g, '/').replace(/\/+$/, '');
@@ -184,10 +202,12 @@ async function openFile(path, row) {
     const data = await api(`/api/workspace/file?path=${encodeURIComponent(path)}`);
     if (preview) {
       const lines = String(data.content).split('\n');
+      const term = S.fileSearchTerm;
       // Render as a line-numbered grid so the selection toolbar can compute
-      // which line range the user selected (row index = DOM position).
+      // which line range the user selected (row index = DOM position). When a
+      // workspace search is active, the matched term is highlighted inline.
       const body = lines.map((l, i) =>
-        `<div class="fp-line" data-ln="${i + 1}"><span class="fp-ln">${i + 1}</span><span class="fp-tx">${esc(l) || ' '}</span></div>`
+        `<div class="fp-line" data-ln="${i + 1}"><span class="fp-ln">${i + 1}</span><span class="fp-tx">${highlightTerm(esc(l), term) || ' '}</span></div>`
       ).join('');
       preview.innerHTML = `<div class="fp-path">${esc(data.path)} · ${data.size} B</div><div class="fp-code">${body}</div>`;
       S.currentPreviewRef = ref;
@@ -581,4 +601,81 @@ async function fileExists(path) {
     const data = await api(`/api/workspace/file?path=${encodeURIComponent(path)}`);
     return !!data.path;
   } catch (_) { return false; }
+}
+
+// ── workspace search (by name or content) ─────────────────────────────────
+// A small input in the files pane searches the whole workspace. `name` mode
+// matches file names; `content` also greps readable text files. Hits are
+// rendered as rows that open the same preview as clicking a tree file.
+
+let fileSearchMode = 'name';
+
+function bindFileSearch() {
+  const input = $('#file-search-input');
+  if (!input) return;
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const q = input.value.trim();
+      if (q) runWorkspaceSearch(q);
+    } else if (e.key === 'Escape') {
+      exitFileSearch();
+    }
+  };
+}
+
+function exitFileSearch() {
+  const input = $('#file-search-input');
+  if (!input) return;
+  input.value = '';
+  input.style.display = 'none';
+  S.fileSearchTerm = '';
+  const tree = $('#pane-tree');
+  if (tree) tree.style.display = '';
+  const sr = $('#search-results');
+  if (sr) sr.innerHTML = '';
+}
+
+async function runWorkspaceSearch(q) {
+  const sr = $('#search-results');
+  if (!sr) return;
+  const tree = $('#pane-tree');
+  if (tree) tree.style.display = 'none'; // hide the file tree while showing hits
+  S.fileSearchTerm = q;
+  sr.innerHTML = '<div class="tree-hint">搜索中…</div>';
+  try {
+    const data = await api(`/api/workspace/search?q=${encodeURIComponent(q)}&mode=${encodeURIComponent(fileSearchMode)}`);
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (!items.length) {
+      sr.innerHTML = '<div class="tree-hint">没有匹配的文件</div>';
+      return;
+    }
+    sr.innerHTML = `<div class="pane-title">搜索「${esc(q)}」 · ${items.length} 个结果</div>` +
+      items.map((it) => `
+        <div class="tree-row" data-path="${esc(it.path)}" data-dir="" data-name="${esc(it.name)}">
+          <span class="t-glyph">&#183;</span><span class="t-name">${esc(it.path)}</span>
+          <span class="t-act" title="${it.match === 'name' ? '文件名匹配' : '内容匹配'}">${it.match === 'name' ? '名' : '文'}</span>
+        </div>`).join('');
+    sr.querySelectorAll('.tree-row').forEach((row) => {
+      row.onclick = () => openFile(row.dataset.path, row);
+    });
+  } catch (err) {
+    sr.innerHTML = `<div class="tree-hint">搜索失败：${esc(err.message)}</div>`;
+  }
+}
+
+// Toggle the search input on the files pane. Enter runs the search, Escape
+// exits; the 🔍 button toggles it. Each open cycles the mode name → content.
+function toggleFileSearch() {
+  const input = $('#file-search-input');
+  if (!input) return;
+  if (input.style.display === 'none') {
+    input.style.display = '';
+    input.focus();
+    // Cycle the mode on each open: name → content → name.
+    fileSearchMode = fileSearchMode === 'name' ? 'content' : 'name';
+    input.placeholder = fileSearchMode === 'content' ? '搜索文件内容…' : '搜索文件名…';
+  } else {
+    exitFileSearch();
+  }
 }

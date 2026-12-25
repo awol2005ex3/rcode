@@ -891,6 +891,12 @@ pub struct PathQuery {
     pub path: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    pub q: Option<String>,
+    pub mode: Option<String>, // "name" (default) or "content"
+}
+
 /// Body for workspace mutation endpoints that need a single workspace-relative
 /// path (create directory / delete).
 #[derive(Debug, Deserialize)]

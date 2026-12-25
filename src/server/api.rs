@@ -33,7 +33,7 @@ use crate::protocol::{
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery,
     CapabilityImportBody, CapabilityImportOneBody, CapabilityToggleBody, GrantBody, McpUpsertBody,
-    PathBody, PathQuery,
+    PathBody, PathQuery, SearchQuery,
     PromptRequest, PromptImage, RenameSessionRequest,
     RollbackBody, SessionMeta, SettingsPatch, SettingsView, SinceQuery, SkillUpsertBody, UploadIdBody,
     UploadInitBody, WireEvent, clamp_compaction_ratio, clamp_max_tokens, clamp_retry_attempts,
@@ -329,6 +329,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         .route("/api/workspace/tree", get(get_tree))
         .route("/api/workspace/file", get(get_file))
+        .route("/api/workspace/search", get(workspace_search))
         .route("/api/workspace/download", get(download_file))
         .route("/api/workspace/upload/init", axum::routing::post(upload_init))
         .route("/api/workspace/upload/chunk", axum::routing::post(upload_chunk))
@@ -3615,6 +3616,28 @@ async fn get_file(
     let workspace = state.workspace_for(&user.0).await?;
     let path = query.path.ok_or_else(|| ApiError::bad(anyhow!("缺少 path 参数")))?;
     Ok(Json(crate::workspace::read_file(&workspace, &path)?))
+}
+
+/// Search the workspace files by name or content. Query params:
+/// - `q`: the search term (matched against file names and, for text files,
+///   against the file content).
+/// - `mode`: `name` (default) matches file names only; `content` matches
+///   file names and text-file content.
+/// Results are workspace-relative paths sorted by path.
+async fn workspace_search(
+    State(state): State<SharedState>, user: CurrentUser,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state.workspace_for(&user.0).await?;
+    let q = query.q.ok_or_else(|| ApiError::bad(anyhow!("缺少 q 参数")))?;
+    if q.trim().is_empty() {
+        return Ok(Json(json!({ "items": [], "root": workspace.to_string_lossy() })));
+    }
+    let mode = query.mode.unwrap_or_else(|| "name".to_string());
+    if mode != "name" && mode != "content" {
+        return Err(ApiError::bad(anyhow!("mode 只能是 name 或 content")));
+    }
+    Ok(Json(crate::workspace::search(&workspace, &q, &mode)?))
 }
 
 /// Stream a workspace file to the browser as a download attachment. The file
