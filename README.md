@@ -169,9 +169,11 @@ mindmap
       前端插件
     工程与运维
       文件树与 diff
+      工作区搜索
       Git 面板
       基准评测
       登录与权限
+      Docker 部署
 ```
 
 | 能力 | 说明 |
@@ -183,6 +185,7 @@ mindmap
 | 任务清单 | 模型用内置 `todo_write` 维护三态（pending / in_progress / completed）任务清单，消息流里实时渲染进度卡片，右侧「任务」标签同步显示同一份清单（含进度徽标）；整表替换、每轮用户消息重置，回放时按事件还原到最新状态 |
 | 向用户提问 | 模型用内置 `ask_user_question` 在半途提出结构化问题（单选 / 多选 / 自由文本），Web 上以选项卡片作答，答案作为 tool result 回灌给模型继续；中断 / 超时 / 回放均有兜底 |
 | 工作区文件管理 | 「文件」标签与文件树行内操作：上传（大文件自动 2 MiB 分片，先落临时文件、完成后原子改名入位）、下载（≤512 KiB，文件名 RFC 5987 编码）、新建文件夹（含缺失父目录）、删除（目录递归，前端二次确认）；全部经 `safe_join` 路径安全检查 |
+| 工作区文件搜索 | 「文件」标签的 🔍 打开搜索框，一次性遍历整棵工作区树（`GET /api/workspace/search`）：`mode=name`（默认）按路径 / 文件名匹配，`mode=content` 再 grep UTF-8 文本文件内容；命中按路径排序、最多 600 条，行尾「名」/「文」标注匹配来源，点击用同一预览面板打开并高亮命中词；每次点 🔍 在「文件名 / 文件内容」之间交替，回车执行、Esc 退出，搜索期间隐藏文件树 |
 | 上下文统计 | 右侧「统计」标签展示当前会话的上下文窗口占用（真实 provider 用量 + 估算）、消息构成环图、逐请求用量趋势柱状图、工具结果 token 排行与压缩历史；`tiered` 模式另有原始 transcript / 已卸载结果 / T1·T2·T3 折叠块卡片；数据按需计算，无额外存储 |
 | 上下文压缩（双模式） | 默认 `mask_summary`：到阈值后按「观察掩码 → 摘要检查点 → 硬截断 → handoff」四层兜底；可选 `tiered`（分层折叠）：大工具输出**到达即卸载**成指针（`context_retrieve` 可取回）、按用量增长节拍把早期段落折成 T1 摘要块并逐级蒸馏 T2/T3、折叠区间用 `mNNNNN` ref 保持可回溯，首条用户消息钉住、视图永不结束在摘要上 |
 | 真实模型 / 离线演示 | `faux` 脚本化 provider 无需密钥即可跑通全流程；`openai` 兼容协议可接任意 OpenAI 兼容服务 |
@@ -196,7 +199,7 @@ mindmap
 | 文件拖拽引用 | 把操作系统里的文件拖进输入框（或从文件树拖文件行）会插入 `@路径` 引用：工作区内的文件用工作区相对路径，工作区外的用本地绝对路径 |
 | 登录与权限（可选） | 开关式登录：关闭时与旧版完全一致（所有人即管理员）；开启后**必须设置 admin 账号密码**。普通用户走 CAS 单点登录，管理员用**单独的密码入口**（登录页 `?admin=1` 只显示密码表单，不跳 CAS）。管理员才可看设置界面；普通用户工作区锁定在 `<临时目录>/<用户名>/workspace`。**每个用户（含 admin）只能看到自己创建的会话**，按 `session_owner` 过滤 |
 | Git 面板 | 「变更」标签内直接做日常 git 操作：暂存 / 提交（含 AI 起草提交信息）/ push / pull（`--ff-only`）/ fetch / 切分支 / stash，丢弃文件改动需二次确认；**最近提交可点击展开**该提交的文件级明细（状态字母、每个文件的增删行数、二进制标记，只读 `/api/git/show`）；**多 remote 仓库 push 时弹层多选要推送的 remote**（逐个推送、单个失败不影响其他，无上游则逐 remote `--set-upstream`）；不提供 force push、不改写已推送历史、不写 git config |
-| 记忆系统 | 内置 `memory_save` / `memory_search` / `memory_delete` 三个工具，模型主动沉淀可复用经验与坑；分 **global**（`~/.rcode/config.sqlite`）与 **workspace**（工作区库）两个作用域，带过期时间与命中计数；检索优先走向量语义（可配 OpenAI 兼容 `/embeddings` 后端，按模型 id + 维度隔离），不可用时自动退化为关键词打分；每轮提问前自动召回相关记忆注入上下文，运行结束后后台再跑一次静默总结尝试落库；`memory_saved` / `memory_recalled` / `memory_deleted` 事件在时间线可见 |
+| 记忆系统 | 内置 `memory_save` / `memory_search` / `memory_delete` 三个工具，模型主动沉淀可复用经验与坑；分 **global**（`~/.rcode/config.sqlite`）与 **workspace**（工作区库）两个作用域，带过期时间与命中计数；检索优先走向量语义（可配 OpenAI 兼容 `/embeddings` 后端，按模型 id + 维度隔离），不可用时自动退化为关键词打分；每轮提问前自动召回相关记忆注入上下文，运行结束后后台再跑一次静默总结尝试落库；`memory_saved` / `memory_recalled` / `memory_deleted` 事件在时间线可见；「记忆」标签里每条**工作区**记忆带「↑ 推送全局」按钮（`POST /api/memory/promote`）：复制进全局库并生成新 id，同 title + content 已存在时不重复插入（返回 `created:false`） |
 | 会话分支（fork） | 在某一轮回答下方点「从此分支」从该轮结尾派生新会话：复制截至该 `agent_end` 的 `messages`（并按最近一次 `compaction` 事件截断），事件流重新开始，源会话不受影响；锚点必须是已完成轮次，运行中的半截转录不会被复制 |
 | 基准评测 | 右侧「评测」标签：上传 `.xlsx` 数据集（首个工作表，表头需含「提示词」，可选「名称 / 期望 / 判分 / 备注」，中英文表头均可，未知列忽略；可下载空白模板）。运行时为**每个用例新建独立会话**（干净上下文），自动批准工具调用，跑完后按判分方式自动打分：`contains`（包含）/ `regex`（正则）/ `exact`（精确）/ `manual`（人工，界面上一键判过/不过并留备注）。单用例硬超时 15 分钟。可一次勾选多个模型（每个模型一条独立运行），也可选一项带版本历史的技能 / MCP，勾选多个版本 → 每个版本各跑一次（version pin 基于能力版本库，跑前应用、跑完按内容指纹恢复）。运行快照模型 / 角色 / 能力配置，结果页展示逐用例答案、tokens、耗时、轮次与工具调用数；勾选多条运行可页内对比（通过率 / tokens / 耗时 / 能力版本差异表），单次运行与多运行对比都可导出带样式的 `.xlsx` 报告；数据集本身也可导出 xlsx，编辑后可重新上传 |
 | 前端插件 | `<用户目录>/.rcode/plugins/<name>/plugin.yaml`（或 `--plugins-dir`）声明 `name` / `type: tool-call-render` / `tools` / `src`，浏览器按需拉取 JS/CSS 重新渲染对应工具调用的输出；**纯数据驱动，不向 Rust 进程加载任何代码** |
@@ -208,7 +211,7 @@ mindmap
 ## 技术栈
 
 - **内核**：`rpi-ai` 1.5.0（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 1.5.0（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 1.5.0（read / write / edit / bash / powershell 及执行环境）。**rpi-tools 1.5.0 删掉了独立的 `grep` / `find` / `ls` 工具**，rcode 在 `src/agent/lookup_tools.rs` 里自带一份（从 0.22.1 移植、只读、走 `FileSystem` trait），`edit` 也换成了自写的 `src/agent/edit_tool.rs`（支持行区间替换、`expectedOccurrences`、更详细的失败诊断）。
-- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）；登录用 `hmac` + `sha2` 做票据签名与密码哈希、`subtle` 常量时间比较、`hex` / `base64` 编解码、`reqwest`（rustls）请求 CAS `/validate`、LDAP bind、OAuth2 token/userinfo 与记忆向量 `/embeddings`；`regex` / `globset` / `schemars` 供自带的 lookup 工具与工具 schema 使用；`encoding_rs` + `codepage` 解码 Windows 控制台输出（PowerShell 5.1 / cmd.exe 重定向管道走系统 OEM 代码页，中文 Windows 是 GBK）；Linux 额外用 `landlock` 做 shell 沙箱；`chrono` / `evalexpr` 是内置小工具。
+- **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）；登录用 `hmac` + `sha2` 做票据签名与密码哈希、`subtle` 常量时间比较、`hex` / `base64` 编解码、`reqwest`（rustls）请求 CAS `/validate`、LDAP bind、OAuth2 token/userinfo 与记忆向量 `/embeddings`；`regex` / `globset` / `schemars` 供自带的 lookup 工具与工具 schema 使用；`encoding_rs` + `codepage` 解码 Windows 控制台输出（PowerShell 5.1 / cmd.exe 重定向管道走系统 OEM 代码页，中文 Windows 是 GBK）；Linux 额外用 `landlock` 做 shell 沙箱；`chrono` / `evalexpr` 是内置小工具；`htmd` 0.8.1 把 `web_fetch` 的 HTML 转成 Markdown（Turndown 的 Rust 等价实现）。
 - **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成 `web/core/`（`core.js` 状态与工具、`login.js`、`app.js` 入口、`style.css`）、`web/render/`（`markdown.js`、`transcript.js`）、`web/feature/`（`panels.js` 检查器外壳、`panels/` 下的时间线/文件/能力/统计/Git/评测分片、`sessions.js`、`settings.js` 与 `settings/` 下的列表/登录/能力/版本分片、`layout.js`、`plugins.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号（`vendor/mermaid.min.js` 除外）。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
@@ -225,13 +228,28 @@ cargo run
 # 或：cargo build --release && ./target/release/rcode
 ```
 
-# 交叉编译
+打开 **http://localhost:7878**，默认 `faux` 离线演示模式，不需要任何 API Key。点左侧「＋」新建会话，输入任意一句话即可看到完整流程。
+
+### 交叉编译
+
 ```bash
 cargo install cargo-zigbuild
-
 cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 ```
-打开 **http://localhost:7878**，默认 `faux` 离线演示模式，不需要任何 API Key。点左侧「＋」新建会话，输入任意一句话即可看到完整流程。
+
+### Docker
+
+`docker/` 提供两阶段镜像与 compose 编排。运行阶段基于 `node:22-bookworm-slim`，自带 `node` / `npm` / `npx` 供 `.agents/mcp.json` 里的 stdio MCP server 使用：
+
+```bash
+bash docker/build.sh                        # Windows：docker\build.bat
+docker run --rm -p 7878:7878 -v rcode-data:/data -v "$PWD":/workspace rcode:latest
+docker compose -f docker/compose.yml up -d  # 或用编排
+```
+
+- **镜像**：`rust:1-bookworm` 编 release 二进制（`web/` 必须在构建上下文里——前端靠 `include_str!` 编进二进制），运行阶段装 `bash` / `git` / `curl`，以非 root（uid 10001）运行，`HEALTHCHECK` 每 30 秒 GET `/`。
+- **目录与端口**：`RCODE_HOME=/data` 让全局库落在 `/data/config.sqlite`（容器内不走 `~/.rcode`），`/workspace` 是工作区卷，监听 `0.0.0.0:7878`；compose 默认把仓库根目录挂成工作区（`RCODE_WORKSPACE` 可换成绝对路径）、透传 `RCODE_SANDBOX`，需要宿主的全局 `.agents` 时取消注释那行只读挂载。
+- **构建上下文**：`.dockerignore` 只放行 `Cargo.toml` / `Cargo.lock` / `build.rs` / `src` / `web`，避免把 `.agents/mcp.json`（含 token）与 `.rcode/workspace.sqlite` 打进镜像。
 
 > 本机备注：全局 `~/.cargo/config.toml` 把 `target-dir` 指向 `D:/cargo-target`，所以产物实际是 `D:/cargo-target/debug/rcode.exe`，不在项目 `target/` 下。改过 `web/` 下任一文件后，必须重新 `cargo build` 并重启服务才会生效（静态资源是编译进二进制的）。服务端对所有响应（含 REST 与 SSE）返回 `Cache-Control: no-store`，并给所有 Web 资源 URL 加上按文件内容生成的版本参数（`asset_version()` 的 FNV hash，新增 JS 文件必须同步纳入），避免浏览器复用旧版页面；从更早版本升级时请 `Ctrl+F5` 强刷一次。
 
@@ -273,6 +291,7 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 | `RCODE_HOST` / `RCODE_PORT` | 监听主机/端口（优先级高于 `RCODE_ADDR`），默认 `0.0.0.0:7878` |
 | `RCODE_ADDR` | 兼容旧版：完整的 `host:port` 字符串，默认 `0.0.0.0:7878` |
 | `RCODE_WORKSPACE` | 首次建库时的默认工作区路径，默认进程当前目录 |
+| `RCODE_HOME` | 全局配置目录（默认 `~/.rcode`，**不再追加** `.rcode`）；桌面 / 移动端与容器用它把库放进应用私有目录或数据卷，未设置时才用系统用户目录 |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` | 首次建库时额外播种一个 `openai` 模型；之后配置以 SQLite 为准 |
 | `RUST_LOG` | tracing 过滤，默认 `rcode=info,axum=warn` |
 | `RCODE_SHELL` / `RCODE_SHELL_PATH` | 命令工具覆盖，见下节 |
@@ -285,6 +304,8 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - **Windows**：`powershell`（rpi-tools 自带，走 `ShellOverride`）；检测不到 PowerShell 的老系统降级为自写 `cmd` 工具（`cmd.exe /C`，含超时、中断、隐藏控制台窗口）。两者的输出按**系统控制台代码页**解码（`GetConsoleOutputCP()` → `codepage` → `encoding_rs`，中文 Windows 是 GBK/cp936），否则重定向管道里的中文会变成乱码。
 
 手动覆盖：`RCODE_SHELL=cmd|dos|powershell|pwsh`（Windows）、`RCODE_SHELL=sh|bash`（Linux）、`RCODE_SHELL_PATH=/path/to/shell`。
+
+**`shell` 别名**：平台命令工具会以 `shell` 这个名字再声明一份（同一实现、同一审批门），Schema 描述里注明它属于哪个工具。原因：部分上游模型按 Responses API 的内置 `shell` 工具发起调用，只声明 `powershell` / `bash` / `cmd` 的网关会整条拒掉（「declared no such tool」），声明别名既不丢这些调用，又仍走 `GuardedTool` 审批与沙箱。`needs_approval` / `approval_reason` 已覆盖 `shell`，能力面板也会把它列成内置工具（`approval: true`）。
 
 > 工具以宿主用户权限运行。**Linux** 上有 Landlock 沙箱把 shell 子进程及其后代限制在会话工作区：`RCODE_SANDBOX` 未设=尝试启用、内核不支持时打警告并降级为不隔离；`on`/`1`=必须启用、做不到就拒绝执行命令（fail-closed）；`off`/`0`/`false`/`no`=完全不启用。**Windows / macOS 没有沙箱隔离**，不要把它直接暴露到公网或不可信输入。
 
@@ -408,6 +429,8 @@ flowchart TB
 检索是**语义优先、关键词兜底**：`memory_embedding.rs` 走 OpenAI 兼容的 `POST /embeddings`（设置页「记忆向量」里配模型列表与总开关，存 `config.embedding_config`），按余弦相似度排序；每条向量记录产生它的模型 id 与维度，不同后端的向量不会互相比较。开关关闭、缺 key、网络失败或响应形状不对时，一律退化为关键词打分——召回永远可用，不会因为向量服务不可用而报错。
 
 记忆还有两条自动路径：每次提问前按用户输入召回相关记忆注入上下文（并推 `memory_recalled` 事件），一轮结束后后台用一个静默 Agent 总结本轮是否值得落库（`auto_save_memory_summary`，不写事件流、不广播，只在真的存了记忆时推一条 `memory_saved`）。`memory_enabled` 关闭时整套工具与自动路径都不启用。
+
+「记忆」标签里每条**工作区**记忆都带「↑ 推送全局」按钮（`POST /api/memory/promote`）：把该条复制进全局库并生成新 id、`scope` 改为 `global`；title + content 完全相同已有全局条目时不重复插入（`created:false`，前端提示无需重复推送）。没有反向的「降级到工作区」，项目专属记忆让模型重新 `memory_save` 到工作区作用域即可。推送不改事件流，界面直接重读 `GET /api/memory`。
 
 ### 上下文统计面板
 
@@ -668,8 +691,10 @@ flowchart LR
 | GET | `/api/sessions/{id}/context-stats` | 上下文统计：窗口压力、provider token 明细、消息构成、逐请求趋势、工具 token 排行、压缩历史；`tiered` 模式额外含原始 transcript / 已卸载结果 / T1·T2·T3 块（按需计算，无额外存储） |
 | GET | `/api/memory?session=` | 当前身份可见的记忆：工作区作用域 + 全局作用域两组列表 |
 | DELETE | `/api/memory/{id}?session=&scope=` | 删除一条记忆（按 scope 路由到对应库） |
+| POST | `/api/memory/promote` | 把一条工作区记忆复制进全局库 `{"id":"...","session":"..."}`（`session` 缺省时用当前活动工作区）；返回 `{created, memory}`，title + content 已存在时 `created:false` |
 | GET | `/api/workspace/tree?path=` | 单层目录列表（省略 `path` 为根目录；展开目录时按 `path` 懒加载，目录优先排序，每层最多 600 项、忽略常见构建目录）。前端默认全部折叠 |
 | GET | `/api/workspace/file?path=` | 文件内容预览（上限 512 KiB，UTF-8） |
+| GET | `/api/workspace/search?q=&mode=` | 工作区搜索：`q` 必填，`mode` 取 `name`（默认，按路径 / 文件名）或 `content`（再 grep UTF-8 文本内容；其它值 400）；返回 `{root, items:[{path, name, match}]}`，按路径排序、最多 600 条，跳过文件树忽略目录与 >512 KiB 文件 |
 | GET | `/api/workspace/download?path=` | 下载工作区文件（≤512 KiB）：附件下载，文件名 RFC 5987 编码（非 ASCII 可存活），Content-Type 按扩展名推断 |
 | POST | `/api/workspace/upload/init` | `{"path","total_chunks","overwrite"}` → `{"upload_id","chunk_size"}`（默认 2 MiB）；临时文件落 `<工作区>/.rcode/uploads/`，不在文件树可见；每次 init 顺带清扫 24h 前的残留 |
 | POST | `/api/workspace/upload/chunk?upload_id=&chunk_index=` | 原始 body 为一个分片，客户端**顺序**发送，服务端追加写同一临时文件 |
@@ -750,6 +775,8 @@ flowchart LR
 - 子 agent 目前只有「全新上下文」一种委派形态：不继承父 agent 的对话历史（需要的信息由 `task` / `context` 参数显式交代），子 agent 内部不加载 MCP / 技能能力，委派深度实际只到 1 层；子 agent 的会话与父会话同工作区、同库，删除会话时各自独立。
 - `.agents` 能力按会话缓存：每个会话各自与 MCP server 握手，多个会话会各自启动 stdio 子进程；改动配置后需在「能力」面板重新加载。
 - 评测运行按「请求时刻」钉住模型与角色：运行中改设置不影响已创建的运行，但变体能力 pin 是**工作区级**的，pin 期间该工作区其它会话也会加载被切换的技能/MCP 版本（runner 串行执行 + 跑完自动恢复就是为此设计，请勿在同一工作区并发跑评测）。人工判分只记录通过/未通过与备注，不会重跑用例；计数口径是 `done = 全部已跑用例`、`failed = 判未通过`，待人工（`passed=NULL`）算进 `done` 但不算失败。
+- 工作区搜索没有索引：每次搜索都重走一遍整棵树，最多返回 600 条命中；`content` 模式只读 ≤512 KiB 的 UTF-8 文本文件（二进制 / 超大文件只按文件名匹配），忽略目录与文件树同一份清单（`.git` / `.rcode` / `target` / `node_modules` 等），因此与 `grep` 的全局结果不会完全一致。
+- Docker 镜像没有在 CI 里构建验证过，`docker/` 只提供 Dockerfile、compose 与构建脚本：容器内全局库是 `/data/config.sqlite`（`RCODE_HOME=/data`），若把 `/data` 挂成只读或无写权限会建库失败（镜像已把 `/data` / `/workspace` chown 给 uid 10001）。
 
 ## 目录
 
@@ -770,8 +797,10 @@ src/
     compaction.rs   上下文压缩：mask_summary 四层与 tiered 分层折叠（判定、mNNNNN refs、分段摘要、T2/T3 蒸馏、视图渲染）
     unload.rs       L0 到达即卸载：message_blob 落库 / 大文件导出、[unloaded …] 指针、context_retrieve 工具
     nudge.rs        增长节拍判定、可折区间与保留尾部选择、折叠基线状态
-    tools.rs        GuardedTool、平台命令工具（含 Windows 输出解码）、审批门、diff 快照、卸载钩子
-    lookup_tools.rs 自带的 grep / find / ls（rpi-tools 1.1.0 已移除这些工具）
+    ratelimit.rs    按模型的调用频率闸门（最小间隔 + 每分钟令牌桶，排队可取消）
+    search_tools.rs 免密钥 web_search / web_fetch（多引擎兜底、正文提取、SSRF 防护、代理）
+    tools.rs        GuardedTool、平台命令工具（含 Windows 输出解码）、shell 别名、审批门、diff 快照、卸载钩子
+    lookup_tools.rs 自带的 grep / find / ls（rpi-tools 1.5.0 已移除这些工具）
     edit_tool.rs    自写 edit 工具：行区间替换、expectedOccurrences、详细失败诊断
     edit_diff_util.rs  edit 相关的 diff 辅助
     interaction.rs  内置 todo_write / ask_user_question 工具（事件广播 + 提问等待）
@@ -802,9 +831,13 @@ web/
   core/     core.js（状态 / 工具 / 轨迹 trace 助手）、login.js、app.js（入口 + 文件拖拽引用）、style.css
   render/   markdown.js（渲染 + mermaid + 表格导出 Excel）、transcript.js（消息流与事件）
   feature/  panels.js（检查器外壳：标签可见性 / switchTab / 任务 / 变更）、sessions.js、settings.js（设置外壳：标签 / 字段 / 通用表单）、layout.js、plugins.js
-    panels/    timeline.js（时间线）、files.js（文件树 / 预览 / 上传）、capabilities.js（能力）、context.js（统计）、git.js + git-dialogs.js（Git）、bench.js（评测）
+    panels/    timeline.js（时间线）、files.js（文件树 / 预览 / 上传 / 搜索）、capabilities.js（能力）、context.js（统计 + 记忆）、git.js + git-dialogs.js（Git）、bench.js（评测）
     settings/  list.js（模型 / 工作区 / 角色表格 + 弹窗编辑器）、auth.js（登录页 + 站点图标）、capabilities.js（MCP / 技能 / 授权）、versions.js（版本历史）
   vendor/   mermaid.min.js（内嵌 UMD 库，不参与 asset_version 的 hash）
+docker/
+  Dockerfile    两阶段构建（rust 编译 → node 运行，非 root，healthcheck）
+  compose.yml   编排：/data 数据卷、/workspace 工作区卷、RCODE_SANDBOX 透传
+  build.sh / build.bat  构建镜像脚本
 ```
 
 对外 URL 仍是扁平的（`/core.js`、`/panels.js`…），目录只是源码组织；新增文件要同步 `api.rs` 的路由与 `asset_version()` 的数组。

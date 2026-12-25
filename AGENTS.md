@@ -15,10 +15,10 @@
 
 - 目标：用 rpi 库替代 dsh 的插件内核，做 Web 形态编码 Agent。支持**前端插件**（数据驱动的 JS/CSS 包，重新渲染 tool call 输出，见 `src/server/plugins.rs` / `web/feature/plugins.js`），但**没有原生插件体系**：不引入插件注册扩展点、动态加载库、在服务端执行插件代码。
 - 已交付的四大能力（会话回放、工具时间线、文件树与 diff、审批与取消）是验收基线，改动不得让其中任何一个失效。
-- Agent 内核只用 `rpi-ai` / `rpi-agent` / `rpi-tools` 三个核心 crate（当前 1.1.0）：
+- Agent 内核只用 `rpi-ai` / `rpi-agent` / `rpi-tools` 三个核心 crate（当前 1.5.0）：
   - 不要引入 `rpi-harness`（会话树/JSONL 面向 CLI，Web 场景过重）；
   - 不要依赖 `rpi-runtime::builtin_catalog()`（`pub(crate)`，外部不可用）；
-  - rpi-tools 1.1.0 **不再导出独立的 `grep` / `find` / `ls` 工具**，别再从它 import；用 `agent/lookup_tools.rs` 里自带的那份。`edit` 也已换成自写的 `agent/edit_tool.rs`。
+  - rpi-tools 1.5.0 **不再导出独立的 `grep` / `find` / `ls` 工具**，别再从它 import；用 `agent/lookup_tools.rs` 里自带的那份。`edit` 也已换成自写的 `agent/edit_tool.rs`。
 - 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `roles` / `config` / `session_owner` / `memory` / 托管能力表 + 每工作区 `session` / `events` / `messages` / `memory` / `handoff` / `message_blob` / `compaction_block` / `compaction_ref` / 工作区能力表 / 评测四表（`bench_dataset` / `bench_case` / `bench_run` / `bench_result`）。状态外置（压缩交接记录、卸载原文、折叠块）优先走表，不落散文件；唯一例外是 `tiered` 模式 ≥64K tokens 的工具原文按设计导出到 `<工作区>/.rcode/blobs/<会话>/`，`message_blob.file_path` 只存路径——不要再扩大散文件的使用范围。
 - 前端保持零构建：原生 JS + CSS，不引入框架、打包器、CDN、npm 依赖。
 - `.agents/skills` 与 `.agents/mcp.json` 是**数据驱动的能力**（提示词片段 + 工具），不是代码插件：不允许注册扩展点、动态加载库或执行技能文件里的代码。`.agents/subagents/*.md` 同理，是子 agent 的**定义**（角色提示词 + 可选模型 / 工具白名单），仍然只是数据，不是插件。`mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍只在 SQLite，不得把两者混成一套存储。
@@ -38,6 +38,7 @@
      agent/subagent.rs (子 agent 委派: subagent 工具)
      agent/compaction.rs (上下文压缩: mask_summary 四层 / tiered T1·T2·T3)
      agent/unload.rs (L0 卸载 + context_retrieve) / agent/nudge.rs (增长节拍 + 保留尾部 + mNNNNN refs)
+     agent/ratelimit.rs (按模型频率闸门) / agent/search_tools.rs (免密钥 web_search · web_fetch)
      agent/memory.rs (记忆三工具) ── memory_embedding.rs (语义向量)
      bench/ (评测: dataset·runner·judge·snapshot·export，见第 3 节表)
         |          |                      ^
@@ -70,8 +71,9 @@
 | `agent/unload.rs` | L0 到达即卸载：`message_blob` 落库 / ≥64K 导出文件、`[unloaded …]` 指针文案、`context_retrieve` 工具、`prune_blobs` | 压缩判定、会话状态 |
 | `agent/nudge.rs` | tiered 的增长节拍判定（用量地板 / 增长地板 / 高压带 / 首见即满 / 未响应不重发）、可折区间与保留尾部选择、`mNNNNN` ref 映射 | 模型调用、持久化 |
 | `agent/ratelimit.rs` | 按模型调用频率的节流闸门（最小间隔 + 每分钟令牌桶，可取消排队），进程内唯一实例，按 Base URL + 模型 ID + Key 指纹分桶 | 会话状态、重试策略（在 `session.rs`） |
-| `agent/tools.rs` | 工具组装、审批门、快照 diff、平台命令工具（含 Windows 输出解码） | HTTP |
-| `agent/lookup_tools.rs` | 自带的 `grep` / `find` / `ls`（rpi-tools 1.1.0 已移除这些导出） | 业务语义 |
+| `agent/tools.rs` | 工具组装、审批门、快照 diff、平台命令工具（含 Windows 输出解码）与 `shell` 别名（`ShellAliasTool`） | HTTP |
+| `agent/search_tools.rs` | 免密钥 `web_search` / `web_fetch`：Bing / DDG / SearXNG 兜底链、正文提取 + `htmd` 转 Markdown、SSRF 防护、沿用 `proxy_url` / `https_proxy` | 会话状态、写库 |
+| `agent/lookup_tools.rs` | 自带的 `grep` / `find` / `ls`（rpi-tools 1.5.0 已移除这些导出） | 业务语义 |
 | `agent/edit_tool.rs` / `edit_diff_util.rs` | 自写 `edit` 工具（行区间、`expectedOccurrences`、失败诊断）与 diff 辅助 | 审批、HTTP |
 | `agent/interaction.rs` | 内置 `todo_write` / `ask_user_question`：事件广播 + 提问等待（经 QuestionBroker） | 会话状态、UI |
 | `agent/subagent.rs` | 子 agent 委派：`.agents/subagents/*.md` 定义发现、`subagent` 工具（同步等子 agent 跑完）、子会话建立与审批转发 | 事件映射（复用 `session.rs` 的 `map_agent_event`）、会话 CRUD |
@@ -141,6 +143,8 @@
 
 49. **模型调用频率限制是「发送前」的进程级闸门，不是事后重试**：有些端点不接受高频调用，只靠 `retry_max_attempts` 事后补救 429 会在连续触发时反复失败。`models.min_interval_ms` / `models.rpm_per_min`（每模型，`0` = 不限，走 `clamp_model_min_interval_ms` / `clamp_model_rpm`）由 `AppState.limiter`（`agent/ratelimit.rs::RateLimiter`，进程内唯一）执行，`Session::new` 必须传入同一个实例，子 agent 通过 `SubagentHost.limiter` 共享。闸门**按 Base URL + 模型 ID + Key 指纹分桶**（不同模型/端点不互相拖慢，Key 只存 FNV 指纹、绝不落日志或回显），所有发起模型请求的路径都要过：`session.rs::make_stream_fn`（每次尝试前，含重试）、`compaction.rs::summarize_region`（压缩摘要）、`git.rs::generate_message`（AI 提交信息）。排队是预期静默：`first_event_deadline_ms` 要顺延到「等待 + 连接窗口」之后（与重试等待同一规则，不变量 22），状态推 `status`（`state: retry`）说明排队；取消必须能丢弃排队中的请求。新增任何直接调用 `provider.stream_simple` 的路径都要同步接入，否则该路径会绕过限流。模型块字段随 `cfg` 走（子 agent 覆盖模型时同步 `min_interval_ms` / `rpm_per_min`），不要改回全局一个值。
 
+50. **`shell` 别名与平台命令工具是同一个实现，必须一起过审批门**：上游模型常按 Responses API 的内置 `shell` 工具发起调用，只声明 `powershell` / `bash` / `cmd` 的网关会以「declared no such tool」整条拒掉。`tools.rs::push_shell_tool` 因此把平台工具再包一层 `ShellAliasTool`，以 `shell` 名声明、`execute` 直接委托内层；**它不是第四个 shell 实现**，不许绕过 `GuardedTool`、不许单独指定 cwd / 沙箱。`needs_approval` / `approval_reason` 必须同时覆盖 `shell`（否则别名会变成免审批的执行入口），`builtin_tool_views` 会把它列进能力面板；系统提示词仍只提示平台工具名（`ShellKind::hint()`）。
+
 ### 4.1 SQLite 表结构速查
 
 | 库 | 表 | 关键列 |
@@ -174,7 +178,8 @@
 - 起因：本机没有标准 Git for Windows，`bash.exe` 只存在于 WorkBuddy 的 PortableGit 里；rpi-tools 的 `windows_probe_bash()` 只查 `%ProgramFiles%\Git` 和 PATH，从普通终端启动就会报 `shell_unavailable: bash not found`。**不要重新引入对 `bash.exe` / Git Bash 的依赖**。
 - `ShellKind::hint()` 会追加到系统提示词，告诉真实模型用哪个工具、哪种语法；`agent/faux.rs` 的演示第 4 步用 `shell.tool_name()` / `demo_command()` 生成。新增平台分支要同时改这三处。
 - 覆盖开关：`RCODE_SHELL=cmd|dos|powershell|pwsh`（Windows）、`RCODE_SHELL=sh|bash`（Linux）、`RCODE_SHELL_PATH`（POSIX 自定义路径）。
-- 需要审批的工具名集合在 `agent/tools.rs::needs_approval`：`bash` / `powershell` / `cmd` / `write` / `edit`。新增命令工具必须同步加入，否则会绕过人工确认。
+- 需要审批的工具名集合在 `agent/tools.rs::needs_approval`：`bash` / `powershell` / `cmd` / `shell` / `write` / `edit`。新增命令工具必须同步加入，否则会绕过人工确认（`shell` 别名也必须在集合里，见不变量 50）。
+- `shell` 别名（`ShellAliasTool`）：`push_shell_tool` 先 push 平台工具、再 push 它的 `shell` 包装，两者共享同一 `Arc` 内层。不要为了「让模型认得」把平台工具改名成 `shell`（`ShellKind::hint()`、`faux` 演示和审批文案都按平台名走），也不要只声明别名不声明真名。
 
 ## 6. 事件协议：新增一种事件要改哪些地方
 
@@ -202,7 +207,8 @@
 - **改设置面板**：模型/工作区列表由 `renderSettingsList()` 渲染，`data-kind` / `data-idx` / `data-field` 三个属性驱动就地编辑；重渲染会重建 DOM，所以输入值必须实时写回 `S.settings`（`oninput` / `onchange`），否则「设为当前」「删除」后用户填写的内容会丢。新增行要给一个非空临时 id，否则无法被设为当前。
 - **改 `faux` 演示**：`demo_steps` 里每个 `FauxStep` 对应一次 `stream_simple` 调用（一次工具回合 = 一步），改动步数要确认最后一轮仍是文本回复，否则 Agent 可能不停调用工具；每次 prompt 前会 `script.set_responses(...)` 重置共享队列。
 - **改压缩**：入口在 `agent/compaction.rs`（`maybe_compact` 按 `compaction_mode` 分流），三层分工——`compaction.rs` 管算法、提示词、视图与两个模式的执行；`agent/nudge.rs` 管 tiered 的节拍判定（用量地板 / 增长地板夹取到 20K–50K / 高压带 / 首见即满 / 未响应不重发）与保留尾部选择；`agent/unload.rs` 管 L0 卸载与 `context_retrieve`。本地层（`mask_observations` / `hard_truncate` / `build_view` / `clamp_blocks`）保持纯函数、不依赖模型调用；改阈值先动 `MIN_SUMMARY_GAIN` / `MAX_CONSECUTIVE_COMPACTION_FAILURES` / `HARD_KEEP_RECENT_MESSAGES` / `TIER1_MAX_FOLD_TOKENS` / `MIN_FOLD_TOKENS` 这几个常量。新增策略或一层时同步 `strategy_label()`、`compaction` 事件的 `strategy`、README 压缩章节与事件表；新配置键按第 7 节「加配置字段」走 `AppConfig` / `ConfigPatch` / `SettingsPatch` / `settings_view` 与 `apply_tiered_patch` 的校验夹取。落库字段只加 `handoff` / `message_blob` / `compaction_block` / `compaction_ref` 这几张既有表（`CREATE TABLE IF NOT EXISTS` 自动补）；**不要**把交接记录改成写文件，也**不要**让折叠摘要写回 `messages`（持久化的永远是原始 transcript，见不变量 48）。
-- **改记忆**：`agent/memory.rs` 负责三工具与作用域路由，`agent/memory_embedding.rs` 只负责向量；检索失败必须退化为 `store.rs` 里的关键词打分，不要把向量服务变成硬依赖。新增记忆事件按第 6 节清单同步 `EVENT_KINDS` 与 `applyEvent`。
+- **改记忆**：`agent/memory.rs` 负责三工具与作用域路由，`agent/memory_embedding.rs` 只负责向量；检索失败必须退化为 `store.rs` 里的关键词打分，不要把向量服务变成硬依赖。新增记忆事件按第 6 节清单同步 `EVENT_KINDS` 与 `applyEvent`。`POST /api/memory/promote`（`api.rs::promote_memory`）只做「工作区 → 全局」的复制：新 id、`scope=global`、按 title + content 去重、不删原件、不写事件流；不要把语义改成移动或直接改 scope。
+- **改工作区文件接口 / 搜索**：`workspace/workspace.rs` 的 `tree` / `read_file` / `search` 只收工作区相对路径，共享 `IGNORED` / `MAX_ENTRIES`（600）/ `MAX_FILE_BYTES`（512 KiB）；`search` 的 `mode` 只认 `name` / `content`（`content` 只 grep UTF-8 文本文件，二进制与超大文件只按文件名命中），返回 `{root, items:[{path,name,match}]}` 并按路径排序。路由 `GET /api/workspace/search`（`SearchQuery`）；前端在 `web/feature/panels/files.js`：`🔍` 切换输入框、每次打开在 name/content 间交替、回车搜索、Esc 退出，搜索期间隐藏文件树。预览高亮必须**先 `esc()` 再 `highlightTerm()`**（term 做正则转义），不要在未转义 HTML 上替换。
 - **改子 agent**：`agent/subagent.rs` 管三件事——定义发现（frontmatter 复用 `skills::split_frontmatter`，工作区覆盖用户目录）、委派工具、子会话与审批转发。新增委派事件要同步 `web/core/core.js` 的 `EVENT_KINDS`、`web/render/transcript.js` 的 `applyEvent` 与 README 事件表（漏一项就是「后端发了但界面没反应」）。改「子 agent 能用哪些工具」时要同时看 `tools.rs::needs_approval` 与审批转发链路：子 agent 的工具集合默认与父 agent 相同，敏感工具的审批会转发到父会话，子进程没人批就会卡死。
 - **改技能 / MCP**：`agent/skills.rs` 只做发现与解析（`split_frontmatter` 是极简实现，只取标量字符串和 `>` / `|` 折叠值，别为两个键引入 YAML 依赖）；`agent/mcp.rs` 做配置解析、两种 transport 的 JSON-RPC 和工具适配；`agent/capabilities.rs` 做装配与静态报告。新增 transport 要保持 `Client::request(method, params, expect, timeout)` 单一入口，并同步 `configs_view` 的脱敏视图与 README 支持矩阵。新增能力工具必须明确 `wrap_tool` 的 `force_approval`，且系统提示词片段要追加到 `cfg.system_prompt` 之后——用户自定义提示词不能丢掉能力目录。新增事件按第 6 节清单同步前端。
 - **改评测模块**：`src/bench/` 五个文件各司其职——`dataset.rs` 只管 xlsx 解析（`calamine`；判分方式归一化在 `normalize_judge`，新判分方式要同时改 `judge.rs`）、`runner.rs` 管调度与执行（批次必须串行、单例 `CASE_TIMEOUT` 15 分钟、`auto_approve=true`，见不变量 46）、`judge.rs` 管四种判分（异常转人工，返回 `passed=None`）、`snapshot.rs` 管能力快照与版本 pin（恢复点按内容指纹定位）、`export.rs` 管 xlsx 报告（`rust_xlsxwriter`）。数据表与 CRUD 在 `store.rs`（`bench_*` 方法与四张建表语句；老库列变更靠 `ensure_bench_run_columns` / `ensure_bench_usage_columns`）。接口在 `api.rs` 的 `bench_*` handler。新增 `bench_run` / `bench_result` 字段时必须同步加进对应的 `ensure_bench_*_columns` 老库补列逻辑，否则旧工作区库打开即报错。评测会话走完整 `Session` 生命周期，改动会话/压缩/审批逻辑时要确认评测路径不受影响。
@@ -257,13 +263,18 @@
 | `tiered` 折叠后模型「忘了」刚做过的事 / 摘要块内容错位 | 摘要按覆盖区间**末尾**插入、首条 user 消息钉住，且视图不结束在摘要上；`clamp_blocks` 在历史缩短后应失活越界块。不要为了「省空间」把摘要写回 `messages`（会破坏 `mNNNNN` 与回溯） |
 | 记忆保存/召回后时间线没反应 | `memory_saved` / `memory_recalled` / `memory_deleted` 没加进 `web/core/core.js` 的 `EVENT_KINDS`，SSE 不会转发 |
 | 记忆检索报网络错误 / 换向量模型后结果乱 | 向量后端不可用必须退化为关键词；向量按 `embedding_model` + `embedding_dim` 隔离比较，不要跨模型比余弦（见不变量 42） |
-| 从 `rpi-tools` import `grep` / `find` / `ls` 编译不过 | 1.1.0 已移除这些独立工具，用 `agent/lookup_tools.rs`（见第 2 节） |
+| 从 `rpi-tools` import `grep` / `find` / `ls` 编译不过 | 1.5.0 已移除这些独立工具，用 `agent/lookup_tools.rs`（见第 2 节） |
 | Windows 命令工具输出中文乱码 | PowerShell 5.1 / cmd.exe 写重定向管道用的是系统 OEM 代码页；`tools.rs::console_encoding()` 用 `GetConsoleOutputCP()` + `codepage` + `encoding_rs` 解码，别改回按 UTF-8 读 |
 | Linux 上 shell 命令莫名报权限错误 | Landlock 沙箱生效中（工作区外默认拒绝、系统目录只读）；`RCODE_SANDBOX=off` 可临时关闭，`on` 是 fail-closed（见不变量 45） |
 | 老工作区库打不开 / 查评测表报 `no such column` | 新增 `bench_run` / `bench_result` 字段没同步加进 `ensure_bench_run_columns` / `ensure_bench_usage_columns`（见不变量 46 与第 7 节评测条目） |
 | 评测运行里的变体跑成了“当前版本” / 跑完能力版本没恢复 | 变体 pin 应用失败只记日志继续跑（快照里如实记录）；恢复失败看 `tracing` 的 `bench variant restore` 警告。恢复按内容指纹找版本，别改成按版本号回退 |
 | 评测运行中途卡住不动 | 某个用例把整个批次挂死了？单例有 `CASE_TIMEOUT`（15 分钟）硬超时，到点会 `cancel()`；若真卡住先查该用例会话的运行状态与 provider 是否限流重试中 |
 | `cargo add 多 crate --features pkg/feat` 报错 | 本机 cargo 1.99 上的已知行为，直接编辑 `Cargo.toml` 更省事 |
+| Docker 构建报 `include_str!` 找不到 `web/...` | `.dockerignore` 只放行 `Cargo.toml` / `Cargo.lock` / `build.rs` / `src` / `web`；构建 context 必须是仓库根（`docker/build.sh` 已算好），不要在 `docker/` 里直接 `docker build .` |
+| 容器里建库失败 / 数据丢失 | 镜像用 `RCODE_HOME=/data`；把 `/data` 挂成只读或宿主用户不可写的目录会失败，`/workspace` 同理（镜像内 uid 10001） |
+| 模型回复整条报 `declared no such tool` | `push_shell_tool` 只 push 了平台工具、没包 `ShellAliasTool`，或 `needs_approval` 漏了 `shell`（见不变量 50） |
+| 工作区搜索漏文件 / 结果 0 条 | 只搜 `IGNORED` 之外、≤512 KiB 的 UTF-8 文本；`name` 模式只匹配路径；命中上限 600；无索引，每次重走树 |
+| 「推送全局」后全局出现两条同样内容 | `promote_memory` 只在 title + content 完全相同时去重，改过正文再推就是新条目（预期），不要另加合并逻辑 |
 
 ## 10. 改动检查清单
 
@@ -278,7 +289,11 @@
 - [ ] 压缩事件的 `strategy` 已覆盖实际产生它的层（`mask`/`summary`/`truncate`/`handoff`/`tier1`/`tier2`/`tier3`），README 事件表与压缩章节同步。
 - [ ] 记忆相关改动保持失败退化（向量不可用退化为关键词）、自动总结走静默 bus、三条 `memory_*` 事件已在 `EVENT_KINDS` 注册（不变量 42）。
 - [ ] `.agents` 仍在 `build_agent()` 装配、经 invalidate 刷新；MCP 工具强制审批、名称 sanitize/去重、`env`/`headers` 不回显；能力发现失败不阻断 Agent 构建，stdio 子进程随 Agent 回收。
-- [ ] 审批门覆盖新增的敏感工具；审批卡片渲染仍然幂等、null-safe。
+- [ ] 审批门覆盖新增的敏感工具（含 `shell` 别名）；审批卡片渲染仍然幂等、null-safe。
+- [ ] 内置工具变更已同步 `builtin_tool_views` / `needs_approval` / 能力面板与 README 工具列表；`push_shell_tool` 仍同时声明平台工具与 `shell` 别名（不变量 50）。
+- [ ] 工作区搜索与文件接口仍走 `workspace_for(&user).await?` + 相对路径校验，沿用 `IGNORED` / `MAX_ENTRIES` / `MAX_FILE_BYTES`；前端命中高亮先 `esc()` 再正则转义。
+- [ ] 记忆推送全局只复制不移动、按 title + content 去重、不写事件流。
+- [ ] `docker/` 改动后 `docker/build.sh` 可构建（`web/` 在构建上下文、`.dockerignore` 不放行密钥与库文件），`RCODE_HOME` / `RCODE_WORKSPACE` 语义未变。
 - [ ] 取消路径仍然 `abort` + `reject_all` + 抑制尾部事件 + 复位标志；连接超时路径同样能复位 idle 且推送 `error`（见不变量 20）。
 - [ ] 失败分流仍为「网络停 / 过载按配置重试 / 其他原样报错」，`max_retries = 0` 未被改动，重试不在有输出后进行（不变量 21）；watchdog 在重试等待期间会顺延且不清零（不变量 22）。
 - [ ] 会话删除仍是「先中断 → `mark_deleted` → 多表事务删除（session / events / messages / message_blob / compaction_block / compaction_ref）」；重命名仍 `UPDATE session.title` 且不改 `events`。
