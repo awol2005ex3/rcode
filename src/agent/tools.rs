@@ -59,12 +59,12 @@ pub struct UnloadHook {
 }
 
 fn needs_approval(name: &str) -> bool {
-    matches!(name, "bash" | "powershell" | "cmd" | "write" | "edit")
+    matches!(name, "bash" | "powershell" | "cmd" | "shell" | "write" | "edit")
 }
 
 fn approval_reason(name: &str) -> &'static str {
     match name {
-        "bash" | "powershell" | "cmd" => "执行命令",
+        "bash" | "powershell" | "cmd" | "shell" => "执行命令",
         "write" => "写入/覆盖文件",
         "edit" => "修改文件",
         _ => "敏感操作",
@@ -217,22 +217,83 @@ fn build_execution_env(workspace: &Path) -> OsExecutionEnv {
     }
 }
 
+/// Alias named `shell` for the platform shell tool.
+///
+/// Some upstream models (trained on Responses API's built-in `shell` tool)
+/// emit a `shell` tool call even when the host only declared `powershell` /
+/// `bash` / `cmd`. Gateways that validate tool names reject such responses
+/// with "... declared no such tool — re-send it with that tool declared".
+/// Declaring `shell` as an alias keeps those responses valid and routes the
+/// execution through the same guarded platform shell.
+struct ShellAliasTool {
+    schema: Tool,
+    inner: Arc<dyn AgentTool>,
+}
+
+impl ShellAliasTool {
+    fn new(inner: Arc<dyn AgentTool>) -> Self {
+        let mut schema = inner.schema().clone();
+        schema.description = format!(
+            "Alias of `{}`. {}",
+            inner.schema().name,
+            inner.schema().description
+        );
+        schema.name = "shell".into();
+        Self { schema, inner }
+    }
+}
+
+#[async_trait]
+impl AgentTool for ShellAliasTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "shell"
+    }
+
+    fn execution_mode(&self) -> ToolExecutionMode {
+        self.inner.execution_mode()
+    }
+
+    fn prepare_arguments(&self, args: Value) -> Result<Value, AgentError> {
+        self.inner.prepare_arguments(args)
+    }
+
+    async fn execute(
+        &self,
+        tool_call_id: &str,
+        params: Value,
+        signal: CancellationToken,
+        on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        self.inner
+            .execute(tool_call_id, params, signal, on_update)
+            .await
+    }
+}
+
 #[cfg(windows)]
 fn push_shell_tool(
     raw: &mut Vec<Arc<dyn AgentTool>>,
     _ctx: &ExecutionToolContext,
     workspace: &Path,
 ) {
-    if shell_kind() == ShellKind::Cmd {
-        raw.push(Arc::new(CmdTool::new(workspace.to_path_buf())));
+    let shell: Arc<dyn AgentTool> = if shell_kind() == ShellKind::Cmd {
+        Arc::new(CmdTool::new(workspace.to_path_buf()))
     } else {
-        raw.push(Arc::new(PowerShellTool::new(workspace.to_path_buf())));
-    }
+        Arc::new(PowerShellTool::new(workspace.to_path_buf()))
+    };
+    raw.push(shell.clone());
+    raw.push(Arc::new(ShellAliasTool::new(shell)));
 }
 
 #[cfg(not(windows))]
 fn push_shell_tool(raw: &mut Vec<Arc<dyn AgentTool>>, _ctx: &ExecutionToolContext, workspace: &Path) {
-    raw.push(Arc::new(BashTool::new(workspace)));
+    let shell: Arc<dyn AgentTool> = Arc::new(BashTool::new(workspace));
+    raw.push(shell.clone());
+    raw.push(Arc::new(ShellAliasTool::new(shell)));
 }
 
 /// The unguarded rpi built-ins. `build_tools` wraps these with the approval
@@ -1754,5 +1815,65 @@ mod tests {
         // On zh-CN Windows this decodes to 无法; elsewhere the codepage query
         // differs, so only assert that it did NOT produce replacement chars.
         assert!(!out.contains('\u{FFFD}'), "got: {out}");
+    }
+
+    #[test]
+    fn builtin_tools_declare_shell_alias() {
+        let views = builtin_tool_views(Path::new("."));
+        let shell = views.iter().find(|v| v["name"] == "shell");
+        assert!(shell.is_some(), "shell alias must be declared: {views:?}");
+        assert_eq!(shell.unwrap()["approval"], true);
+        assert!(needs_approval("shell"));
+        assert_eq!(approval_reason("shell"), "执行命令");
+    }
+
+    #[tokio::test]
+    async fn shell_alias_delegates_to_inner_tool() {
+        #[derive(Clone)]
+        struct EchoTool(Tool);
+
+        #[async_trait]
+        impl AgentTool for EchoTool {
+            fn schema(&self) -> &Tool {
+                &self.0
+            }
+            fn label(&self) -> &str {
+                "powershell"
+            }
+            async fn execute(
+                &self,
+                _tool_call_id: &str,
+                params: Value,
+                _signal: CancellationToken,
+                _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+            ) -> Result<AgentToolResult, AgentError> {
+                Ok(AgentToolResult::text(
+                    params["command"].as_str().unwrap_or_default().to_string(),
+                ))
+            }
+        }
+
+        let inner = Arc::new(EchoTool(Tool {
+            name: "powershell".into(),
+            description: "Execute a PowerShell command".into(),
+            parameters: rpi_ai::types::Schema::new(json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"]
+            })),
+            constrained_sampling: None,
+        }));
+        let alias = ShellAliasTool::new(inner);
+        assert_eq!(alias.schema().name, "shell");
+        assert!(alias.schema().description.contains("powershell"));
+        assert_eq!(alias.label(), "shell");
+        let result = alias
+            .execute("t1", json!({ "command": "echo hi" }), CancellationToken::new(), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        match &result.content[0] {
+            TextContentOrImage::Text(t) => assert_eq!(t.text, "echo hi"),
+            _ => panic!("expected text result"),
+        }
     }
 }
