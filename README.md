@@ -1,16 +1,178 @@
+<div align="center">
+
 # rcode
 
-基于 [rpi / pi-rust](https://github.com/bigfish1913/pi-rust) 系列库构建的 **Web 形态编码 Agent**。
+### Web 形态编码 Agent · Event-Sourced · Library-First
 
-思路上对齐 DeepSeek Harness（dsh）的「可回放会话事件流 + Web 面板」，但**用 rpi 的 library-first 运行时直接组装内核，没有实现插件体系**。浏览器里可以看到 Agent 的每一步：消息、工具调用、审批、文件变更，刷新页面后从事件日志完整重建。
+基于 [rpi / pi-rust](https://github.com/bigfish1913/pi-rust) 系列库直接组装内核，
+对齐 DeepSeek Harness（dsh）的「可回放会话事件流 + Web 面板」——
+浏览器里看得到 Agent 的每一步，刷新页面从事件日志完整重建。
+
+`Rust 2024` · `axum 0.8` · `SQLite` · `SSE` · `零 Node / 零构建 / 零 CDN` · `Mermaid 原生渲染`
+
+</div>
 
 ---
+
 ![截图1](docs/截图1.png)
 ![截图2](docs/截图2.png)
 ![截图3](docs/截图3.png)
+
+> **导航**：[架构总览](#架构总览) · [功能](#功能) · [快速开始](#快速开始) · [配置](#配置) ·
+> [上下文压缩](#上下文自动压缩compaction) · [基准评测](#基准评测) · [登录与权限](#登录与权限) ·
+> [数据与存储](#数据与存储) · [HTTP API](#http-api) · [事件类型](#事件类型) · [已知边界](#已知边界)
+
+---
+
+## 架构总览
+
+### 系统分层
+
+```mermaid
+flowchart TB
+    subgraph Client["浏览器 · 纯原生 SPA，include_str! 编译进二进制"]
+        UI["三栏 IDE 界面<br/>会话列表 / 消息流 / 右侧九标签"]
+        Render["轨迹时间线 · 任务卡片 · 统计环图<br/>Markdown + Mermaid 懒加载 + 前端插件"]
+    end
+
+    subgraph Server["axum 服务 · 单进程，可选 Tauri 桌面窗口"]
+        Gate["auth_gate 鉴权<br/>HMAC 签名 Cookie · owner 隔离"]
+        API["REST + SSE 路由<br/>src/server/api.rs"]
+        Bus["EventBus · ApprovalBroker · QuestionBroker<br/>SSE broadcast / ?since 增量回放"]
+        Sess["Session 编排<br/>取消 · watchdog · 失败分类与重试 · 按模型限流"]
+        Agent["rpi-agent 循环 + GuardedTool<br/>审批门 · diff 快照 · 卸载钩子"]
+        Caps["能力装配<br/>Skills · MCP · 子 Agent · 记忆 · 内置工具"]
+        Comp["上下文压缩<br/>mask_summary / tiered 双模式"]
+    end
+
+    subgraph Storage["持久化 · SQLite 双库"]
+        Global["&lt;用户目录&gt;/.rcode/config.sqlite<br/>models · workspaces · roles · config · memory · 能力版本"]
+        Ws["&lt;工作区&gt;/.rcode/workspace.sqlite<br/>session · events · messages · memory · blobs · 折叠块 · bench"]
+    end
+
+    subgraph World["外部世界"]
+        LLM["OpenAI 兼容端点 / faux 离线演示"]
+        FS["工作区文件系统 + Git"]
+        MCP["MCP Server<br/>stdio / Streamable HTTP"]
+        Net["免密钥联网搜索<br/>Bing · DDG · SearXNG"]
+    end
+
+    UI -->|"HTTP / SSE"| Gate
+    Gate --> API
+    API --> Sess
+    Sess --> Agent
+    Sess --> Comp
+    Agent --> Caps
+    Agent --> Bus
+    API <--> Bus
+    API <--> Global
+    API <--> Ws
+    Sess <--> Ws
+    Comp <--> Ws
+    Bus -->|"SSE ?since=seq"| UI
+    Render --- UI
+    Agent --> FS
+    Agent --> LLM
+    Caps --> MCP
+    Caps --> Net
+```
+
+### 事件流与回放
+
+`events` 表是界面回放的**唯一数据源**（append-only，`seq` 单调递增）；`messages` 表保存 `Vec<AgentMessage>` 用于恢复模型上下文。两条流各司其职：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as 浏览器
+    participant A as axum API
+    participant E as events 表
+    participant S as Session / Agent
+    participant P as 模型 Provider
+
+    B->>A: GET /api/sessions/{id}/events?since=0
+    A->>E: 按 seq 顺序读取历史
+    E-->>B: 回放 WireEvent 序列
+    A-->>B: replay_end { running }
+    B->>B: 重建消息流 / 时间线 / 任务 / 文件变更
+
+    B->>A: POST /api/sessions/{id}/prompt
+    A->>S: 异步启动 do_run
+    S->>P: stream_simple（连接超时 · 过载重试 · 按模型限流）
+    P-->>S: 流式增量 + 工具调用
+    S->>E: user_message / message_delta / tool_start ...
+    E-->>B: SSE 实时推送
+    opt 敏感工具需要批准
+        S->>B: approval_request
+        B->>A: POST /approve { allow }
+        A-->>S: 放行 / 拒绝
+    end
+    S->>E: tool_end / diff / agent_end
+    E-->>B: SSE 实时推送
+    S->>S: 增量写回 messages 表
+```
+
+### 一次提问的完整生命周期
+
+```mermaid
+flowchart LR
+    Q["用户提问"] --> R["记忆自动召回<br/>memory_recalled"]
+    R --> C{"上下文超限?"}
+    C -->|"是"| CP["mask_summary 四层<br/>或 tiered 节拍折叠"]
+    C -->|"否"| B
+    CP --> B["build_agent<br/>角色提示词 · 技能清单 · 工具 · MCP"]
+    B --> L["频率闸门 + 首事件 watchdog"]
+    L --> P["模型流式输出"]
+    P --> T{"工具调用?"}
+    T -->|"是"| G["GuardedTool 审批门"]
+    G --> D["执行 + diff 快照<br/>大输出到达即卸载"]
+    D --> P
+    T -->|"否"| E["agent_end + 消息落库"]
+    E --> SM["后台静默记忆总结"]
+```
+
+### 模块速查
+
+| 层 | 目录 | 职责 |
+| --- | --- | --- |
+| 入口 | `src/main.rs`、`src/desktop.rs` | 配置装配、会话恢复、axum 绑定 / Tauri 桌面壳 |
+| 服务 | `src/server/` | REST + SSE、鉴权与 CAS/LDAP/OAuth2、前端插件发现 |
+| Agent | `src/agent/` | 会话编排、压缩、卸载、工具、能力、记忆、MCP、子 Agent |
+| 存储 | `src/storage/` | WireEvent 协议、两个 SQLite 库、EventBus 与审批/提问 Broker |
+| 周边 | `src/bench/`、`src/context_stats/`、`src/workspace/`、`src/export/`、`src/sandbox/` | 评测、统计、文件树与 Git、会话导出、Linux Landlock 沙箱 |
+
 ---
 
 ## 功能
+
+```mermaid
+mindmap
+  root((rcode))
+    会话与回放
+      事件流 SSE
+      分支 fork
+      导出 Markdown
+    Agent 内核
+      工具调用时间线
+      审批与中断
+      任务清单
+      向用户提问
+    上下文工程
+      mask_summary 四层
+      tiered 分层折叠
+      统计面板
+      记忆系统
+    能力扩展
+      Skills
+      MCP
+      子 Agent
+      前端插件
+    工程与运维
+      文件树与 diff
+      Git 面板
+      基准评测
+      登录与权限
+```
 
 | 能力 | 说明 |
 | --- | --- |
@@ -45,7 +207,7 @@
 
 ## 技术栈
 
-- **内核**：`rpi-ai` 1.1.0（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 1.1.0（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 1.1.0（read / write / edit / bash / powershell 及执行环境）。**rpi-tools 1.1.0 删掉了独立的 `grep` / `find` / `ls` 工具**，rcode 在 `src/agent/lookup_tools.rs` 里自带一份（从 0.22.1 移植、只读、走 `FileSystem` trait），`edit` 也换成了自写的 `src/agent/edit_tool.rs`（支持行区间替换、`expectedOccurrences`、更详细的失败诊断）。
+- **内核**：`rpi-ai` 1.5.0（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 1.5.0（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 1.5.0（read / write / edit / bash / powershell 及执行环境）。**rpi-tools 1.5.0 删掉了独立的 `grep` / `find` / `ls` 工具**，rcode 在 `src/agent/lookup_tools.rs` 里自带一份（从 0.22.1 移植、只读、走 `FileSystem` trait），`edit` 也换成了自写的 `src/agent/edit_tool.rs`（支持行区间替换、`expectedOccurrences`、更详细的失败诊断）。
 - **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）；登录用 `hmac` + `sha2` 做票据签名与密码哈希、`subtle` 常量时间比较、`hex` / `base64` 编解码、`reqwest`（rustls）请求 CAS `/validate`、LDAP bind、OAuth2 token/userinfo 与记忆向量 `/embeddings`；`regex` / `globset` / `schemars` 供自带的 lookup 工具与工具 schema 使用；`encoding_rs` + `codepage` 解码 Windows 控制台输出（PowerShell 5.1 / cmd.exe 重定向管道走系统 OEM 代码页，中文 Windows 是 GBK）；Linux 额外用 `landlock` 做 shell 沙箱；`chrono` / `evalexpr` 是内置小工具。
 - **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成 `web/core/`（`core.js` 状态与工具、`login.js`、`app.js` 入口、`style.css`）、`web/render/`（`markdown.js`、`transcript.js`）、`web/feature/`（`panels.js` 检查器外壳、`panels/` 下的时间线/文件/能力/统计/Git/评测分片、`sessions.js`、`settings.js` 与 `settings/` 下的列表/登录/能力/版本分片、`layout.js`、`plugins.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号（`vendor/mermaid.min.js` 除外）。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
@@ -53,6 +215,9 @@
 > 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only `events` 表 + `messages` 表持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
 
 ## 快速开始
+
+> 三步上手：**构建** → **启动** → 打开 `http://localhost:7878`，点左侧「＋」新建会话并输入任意一句话。
+> 默认 `faux` 离线演示模式，无需任何 API Key，即可跑通工具调用、审批、diff 与回放全链路。
 
 ```bash
 cargo build
@@ -178,6 +343,31 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 ### 上下文自动压缩（compaction）
 
+```mermaid
+flowchart TB
+    START["估算历史 tokens<br/>UTF-8 字节 / 3 · 图片按 4k 计"] --> MODE{"compaction_mode"}
+
+    subgraph M1["mask_summary · 阈值触发 · 四层兜底"]
+        direction TB
+        M1A["① 观察掩码<br/>本地零成本 · 头 400 + 尾 200"] --> M1B["② 摘要检查点<br/>单次模型调用 · 收益 ≥15% 才采用"]
+        M1B --> M1C["③ 硬截断<br/>锚定首条用户消息 + 最近 6 条"]
+        M1C --> M1D["④ handoff<br/>交接文档写入 handoff 表"]
+    end
+
+    subgraph M2["tiered · 增长节拍 · 分层折叠"]
+        direction TB
+        L0["L0 到达即卸载 CCR<br/>大输出写 message_blob，留 unloaded 指针"] --> L1["L1 掩码<br/>中等输出收口"]
+        L1 --> L3["L3 分段折叠 T1<br/>≤64K tokens/段 · mNNNNN ref"]
+        L3 --> L4["L4 蒸馏 T2 / T3<br/>按 survived 代数提升"]
+        L4 --> L5["L5 兜底<br/>硬截断 / handoff"]
+    end
+
+    MODE -->|"默认"| M1A
+    MODE -->|"可选"| L0
+    M1D --> NEXT["下一次 build_agent 生效<br/>events 表保持完整历史"]
+    L5 --> NEXT
+```
+
 长会话的历史会不断逼近模型窗口上限。每次提问前（`Session::maybe_compact` → `src/agent/compaction.rs`）用启发式估算全部历史消息的 tokens（UTF-8 字节 / 3，图片按固定 4k 计），按 `compaction_mode` 走两套实现：默认 **`mask_summary`**（dsh 的 `compaction-basic` 风格四层兜底），可选 **`tiered`**（移植自 billion-context / acp-kernel 的分层折叠）。两种模式都是**分层兜底**的：模型摘要只是其中一层，每一层都能独立把历史变小，失败不会让本轮「什么都没发生」。
 
 #### mask_summary（默认）
@@ -235,6 +425,17 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 
 ### 基准评测
 
+```mermaid
+flowchart LR
+    DS["上传 .xlsx 数据集<br/>bench_dataset / bench_case"] --> MX["模型列表 × 版本变体<br/>笛卡尔积生成多条运行"]
+    MX --> Q["串行调度<br/>避免抢 provider 限流"]
+    Q --> PIN["应用能力版本 pin<br/>按内容指纹记恢复点"]
+    PIN --> CASE["逐用例新建干净会话<br/>自动批准 · 15 分钟硬超时"]
+    CASE --> JUDGE["判分<br/>contains / regex / exact / manual"]
+    JUDGE --> RESTORE["恢复版本 + 落库 bench_result"]
+    RESTORE --> OUT["页内对比 / 导出 xlsx 报告"]
+```
+
 右侧「评测」标签（`src/bench/` 模块 + 前端 `web/feature/panels/bench.js`）用于对比模型与能力版本的成效。数据落在**工作区库**的四张表（`bench_dataset` / `bench_case` / `bench_run` / `bench_result`），评测会话与普通会话一样出现在会话列表里（标题带 `[bench]` 前缀）。
 
 - **数据集**：上传 `.xlsx`（≤16 MiB，取首个工作表），表头需含「提示词」列（也认 prompt / 输入 / 问题），可选「名称 / 期望 / 判分 / 备注」，中英文表头均可、未知列忽略；可下载空白模板（`GET /api/bench/datasets/template`），也可把已有数据集导出 xlsx、编辑后重新上传。
@@ -246,6 +447,25 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 评测是「读写真实工作区」的：用例提示词会让 Agent 真正调用工具改文件，请只在专用工作区里跑；版本 pin 期间该工作区的其它会话也会加载被切换的能力版本，串行执行 + 自动恢复就是为此设计的。
 
 ## 登录与权限
+
+```mermaid
+flowchart TB
+    REQ["请求"] --> ON{"auth_enabled?"}
+    ON -->|"关"| ALL["所有人即 admin"]
+    ON -->|"开"| LOGIN["登录页"]
+    LOGIN -->|"admin=1 / admin 账号"| LP["本地密码校验<br/>HMAC-SHA256(salt, password)"]
+    LOGIN -->|"普通用户"| MODE{"auth_user_mode"}
+    MODE -->|"cas"| CAS["CAS /login → /validate"]
+    MODE -->|"ldap"| LDAP["LDAP simple bind"]
+    MODE -->|"oauth2"| OA["OAuth2 authorize → token → userinfo"]
+    LP --> TICKET["无状态签名 Cookie<br/>base64url(json).base64url(hmac)"]
+    CAS --> TICKET
+    LDAP --> TICKET
+    OA --> TICKET
+    TICKET --> GATE["auth_gate"]
+    GATE --> A["admin：设置界面 · 全部工作区"]
+    GATE --> U["user：锁定默认模型与角色<br/>工作区锁在临时目录/用户名/workspace<br/>session_owner 过滤（含 admin）"]
+```
 
 登录默认**关闭**，旧部署升级后行为不变（任何访问者都是隐式 admin）。在「设置 → 登录」里开启：
 
@@ -365,6 +585,21 @@ MCP 子进程与它所属的缓存 Agent 同生命周期：`Session::invalidate(
 > 工作区能力的变更只让**该工作区**的缓存 Agent 失效；其他工作区的会话不受影响。
 
 ## 数据与存储
+
+```mermaid
+flowchart LR
+    subgraph G["全局库 · 随用户走，所有工作区共享"]
+        G1["&lt;用户目录&gt;/.rcode/config.sqlite<br/>models · workspaces · roles · config<br/>session_owner · memory · 托管能力及版本"]
+    end
+    subgraph W["工作区库 · 随项目走"]
+        W1["&lt;工作区&gt;/.rcode/workspace.sqlite<br/>session · events · messages · memory<br/>handoff · message_blob · compaction_block/ref<br/>bench_* · 工作区能力及版本"]
+    end
+    B["&lt;工作区&gt;/.rcode/blobs/&lt;会话&gt;/*.txt<br/>≥64K tokens 卸载原文"]
+    UI["浏览器 SPA"] -->|"设置 / 鉴权"| G1
+    UI -->|"SSE / REST"| W1
+    G1 -.->|"工作区注册表"| W1
+    W1 -.->|"大输出落盘"| B
+```
 
 ```
 <用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / roles / config / session_owner / memory / mcp(+版本) / skills(+版本) / user_capability
