@@ -1,0 +1,25 @@
+services:
+  rcode:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: rcode:latest
+    container_name: rcode
+    ports:
+      - "${RCODE_PORT:-7878}:7878"
+    environment:
+      # 留空 = Fallback：内核支持 Landlock 时隔离 shell，否则降级运行
+      # 可设为 on（fail-closed）或 off（关闭沙箱）
+      RCODE_SANDBOX: ${RCODE_SANDBOX:-}
+      # 需要 npm/npx 在 agent 的 bash 工具里可用时，把缓存挪进工作区
+      # NPM_CONFIG_CACHE: /workspace/.npm
+    volumes:
+      - rcode-data:/data
+      # 默认挂载仓库根目录作为工作区；可用 RCODE_WORKSPACE 覆盖为绝对路径
+      - "${RCODE_WORKSPACE:-..}:/workspace"
+      # 全局 MCP / 技能配置：按需挂载宿主的 ~/.agents
+      # - "${HOME}/.agents:/home/rcode/.agents:ro"
+    restart: unless-stopped
+
+volumes:
+  rcode-data:

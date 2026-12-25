@@ -1,0 +1,10 @@
+# 只放行构建所需的 cargo 清单、源码与前端资源；
+# 尤其避免把 .agents/mcp.json（含 token）与 .rcode/workspace.sqlite 打进镜像。
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!src/**
+!web
+!web/**
