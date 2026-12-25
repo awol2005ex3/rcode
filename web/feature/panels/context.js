@@ -121,11 +121,15 @@ function memoryCard(m, scope) {
   const exp = m.expires_at ? ` · 过期 ${new Date(m.expires_at).toLocaleDateString('zh-CN')}` : '';
   const kw = (m.keywords || '').split(',').map((k) => k.trim()).filter(Boolean)
     .map((k) => `<span class="mem-kw">${esc(k)}</span>`).join('');
+  const pushBtn = scope === 'workspace'
+    ? `<button class="mem-push" title="推送到全局记忆" data-id="${esc(m.id)}">↑ 推送全局</button>`
+    : '';
   return `
     <div class="mem-card" data-id="${esc(m.id)}" data-scope="${scope}">
       <div class="mem-head">
         ${memoryBadge(m.kind)}
         <span class="mem-title">${esc(m.title || '')}</span>
+        ${pushBtn}
         <button class="mem-del" title="删除这条记忆" data-id="${esc(m.id)}" data-scope="${scope}">✕</button>
       </div>
       <div class="mem-content">${esc(m.content || '')}</div>
@@ -173,6 +177,23 @@ function renderMemory(data) {
         await loadMemory();
       } catch (err) {
         alert(`删除失败：${err.message}`);
+      }
+    };
+  });
+  // Promote a workspace memory into the global store.
+  pane.querySelectorAll('.mem-push').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        const res = await api('/api/memory/promote', {
+          method: 'POST',
+          body: JSON.stringify({ id: btn.dataset.id, session: S.currentId || '' }),
+        });
+        await loadMemory();
+        if (!res.created) alert('全局记忆中已有相同内容，无需重复推送。');
+      } catch (err) {
+        alert(`推送失败：${err.message}`);
+        btn.disabled = false;
       }
     };
   });

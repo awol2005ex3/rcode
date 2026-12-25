@@ -574,6 +574,12 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
   font-size: 12px; cursor: pointer; padding: 2px 4px; border-radius: 4px;
 }
 .mem-del:hover { color: #e06c75; background: rgba(224,108,117,.12); }
+.mem-push {
+  flex: 0 0 auto; background: transparent; border: 1px solid var(--border, #2c3345); color: var(--accent, #7aa2f7);
+  font-size: 10px; cursor: pointer; padding: 2px 6px; border-radius: 4px;
+}
+.mem-push:hover:not(:disabled) { background: rgba(122,162,247,.12); }
+.mem-push:disabled { opacity: .5; cursor: default; }
 .mem-content { font-size: 12px; color: var(--fg, #dfe4ee); line-height: 1.6; margin-top: 6px; white-space: pre-wrap; word-break: break-word; }
 .mem-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .mem-badge {

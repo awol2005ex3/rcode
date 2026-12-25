@@ -326,6 +326,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/{id}/diffs", get(get_diffs))
         .route("/api/sessions/{id}/context-stats", get(get_context_stats))
         .route("/api/memory", get(get_memory))
+        .route("/api/memory/promote", axum::routing::post(promote_memory))
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
         .route("/api/workspace/tree", get(get_tree))
         .route("/api/workspace/file", get(get_file))
@@ -3485,6 +3486,33 @@ async fn get_memory(
     let ws_mem = workspace.list_workspace_memory()?;
     let global_mem = state.global.list_global_memory()?;
     Ok(Json(json!({ "workspace": ws_mem, "global": global_mem })))
+}
+
+/// Copy a workspace memory into the global store so it applies to every
+/// workspace. A fresh id is generated; an identical global row is not duplicated.
+async fn promote_memory(
+    State(state): State<SharedState>, user: CurrentUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if id.is_empty() {
+        return Err(ApiError::bad(anyhow!("缺少记忆 id")));
+    }
+    let session = body.get("session").and_then(Value::as_str);
+    let workspace = memory_workspace_store(&state, &user.0, session).await?;
+    let rec = workspace.list_workspace_memory()?.into_iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| ApiError::bad(anyhow!("工作区记忆不存在")))?;
+    let global = state.global.list_global_memory()?;
+    if let Some(existing) = global.iter().find(|m| m.title == rec.title && m.content == rec.content) {
+        return Ok(Json(json!({ "created": false, "memory": existing })));
+    }
+    let mut copy = rec;
+    copy.id.clear();
+    copy.scope = crate::storage::protocol::MEMORY_SCOPE_GLOBAL.to_string();
+    copy.created_at = 0;
+    let saved = state.global.save_global_memory(&copy)?;
+    Ok(Json(json!({ "created": true, "memory": saved })))
 }
 
 /// Delete one memory by id from the targeted scope.
