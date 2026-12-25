@@ -7,6 +7,8 @@
 // MCP server cards expand on demand: expanding POSTs /api/agents/mcp-tools,
 // which is allowed to connect because the user clicked for it. Expansion
 // state lives in S.mcpExpanded / S.mcpTools so a re-render keeps it open.
+// Read-only rows of the built-in tool set, including the approval flag, so the
+// panel answers "what will need a click" without opening a session.
 function builtinToolRows(tools) {
   if (!tools.length) return '<div class="pane-empty">未发现内置工具</div>';
   return tools.map((t) => `
@@ -61,6 +63,9 @@ function mcpSourcePath(s, roots) {
   return `${String(root.path).replace(/[\\/]+$/, '')}/.agents/mcp.json`;
 }
 
+// One card per MCP server. Expanding is a user action because it connects to the
+// server; the body renders the cached probe state so a re-render never dials out
+// again.
 function mcpServerCard(s, roots) {
   const open = S.mcpExpanded.has(s.name);
   const cache = S.mcpTools.get(s.name);
@@ -104,8 +109,12 @@ function mcpServerCard(s, roots) {
 // "转入版本管理" action. Clicking it copies that single item into
 // <workspace>/.rcode/workspace.sqlite with a v1 snapshot; the card then shows
 // 工作区数据库 + version and offers 版本 / 禁用 actions.
+// Workspace-scoped capability management is admin-only. The typeof guard matters:
+// card builders run before core.js has finished loading on a cold page.
 function isWsAdmin() { return typeof isAdmin === 'function' && isAdmin(); }
 
+// Look up the workspace-managed twin of a discovered skill / MCP by name; null
+// means "not imported yet", which the card turns into the import action.
 function managedCap(kind, name) {
   if (!isWsAdmin()) return null;
   return (((S.workspaceCaps || {})[kind]) || []).find((x) => x.name === name) || null;
@@ -119,6 +128,8 @@ function sourceLabel(source) {
   return source || '';
 }
 
+// Either the managed actions (version / toggle / delete) or the import button,
+// decided only by whether the item already sits in workspace.sqlite.
 function capVersionActions(kind, cap, name, path) {
   if (!isWsAdmin()) return '';
   if (cap) {
@@ -136,6 +147,8 @@ function capVersionActions(kind, cap, name, path) {
     </div>`;
 }
 
+// Banner above the lists: counts what is already managed and offers the bulk
+// import; per-item import lives on each card.
 function workspaceCapBar() {
   if (!isWsAdmin()) return '';
   const caps = S.workspaceCaps || { mcp: [], skills: [] };
@@ -147,6 +160,8 @@ function workspaceCapBar() {
     </div>`;
 }
 
+// Import one discovered item into the workspace DB. The cached build/probe state
+// no longer describes the DB-backed definition, so it is dropped before reload.
 async function importOneWorkspaceCap(kind, name, path) {
   try {
     const data = await api('/api/capabilities/workspace/import-one', {
@@ -170,6 +185,8 @@ function openWorkspaceVersion(kind, id) {
   if (idx >= 0) openVersionPanel(kind, idx, 'workspace');
 }
 
+// Failure is not fatal: an empty map simply renders the import actions instead
+// of the managed ones, so the capabilities pane stays usable.
 async function loadWorkspaceCapabilities() {
   if (typeof isAdmin !== 'function' || !isAdmin()) {
     S.workspaceCaps = { mcp: [], skills: [] };
@@ -186,6 +203,8 @@ async function loadWorkspaceCapabilities() {
   }
 }
 
+// Bulk import from .agents. Per-item errors are logged rather than alerted: a
+// half-broken directory should still import its healthy items.
 async function importWorkspaceCaps(kind) {
   try {
     const data = await api('/api/capabilities/workspace/import', {
@@ -233,6 +252,8 @@ async function deleteWorkspaceCap(kind, id) {
   }
 }
 
+// One repaint from S.capabilities (+ S.workspaceCaps): sources, build errors,
+// built-in tools, skills and MCP cards, then all delegated handlers.
 function renderCapabilities() {
   const d = S.capabilities;
   const pane = $('#pane-agents');
@@ -313,6 +334,8 @@ function renderCapabilities() {
   });
 }
 
+// Expanding connects once (the click is the consent) and caches the probe in
+// S.mcpTools, so collapsing and re-expanding costs no extra connection.
 async function toggleMcpServer(name) {
   if (!name) return;
   if (S.mcpExpanded.has(name)) {
@@ -335,6 +358,8 @@ async function toggleMcpServer(name) {
   renderCapabilities();
 }
 
+// Fetch the static report plus workspace state, render once, then probe every
+// enabled MCP server in parallel and repaint with the live status.
 async function loadCapabilities() {
   try {
     const [data] = await Promise.all([api('/api/agents'), loadWorkspaceCapabilities()]);

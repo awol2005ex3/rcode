@@ -8,6 +8,9 @@
 
 S.bench = { datasets: [], runs: [], models: [], detail: null, detailCases: null, compare: new Set(), pollTimer: null, cmp: null };
 
+// Display mappings for run status and per-case verdicts. `passed` is a
+// tri-state (1 = pass, 0 = fail, null = needs manual review), so it is never
+// coerced to a boolean here.
 function benchStatusText(status) {
   return status === 'running' ? '执行中' : status === 'done' ? '已完成' : status === 'error' ? '异常终止' : status;
 }
@@ -18,6 +21,8 @@ function benchPassedClass(p) {
   return p === 1 || p === true ? 'b-ok' : p === 0 || p === false ? 'b-fail' : 'b-pend';
 }
 
+// Fetch datasets and runs in parallel, repaint, then re-arm the poller (a
+// previous run may have just finished).
 async function loadBench() {
   const pane = $('#pane-bench');
   if (!pane) return;
@@ -47,6 +52,8 @@ function pollRunningBench() {
   }, 3000);
 }
 
+// Repaint both blocks from S.bench state. The comparison selection lives in
+// S.bench.compare (a Set of run ids) so it survives every re-render.
 function renderBench() {
   const pane = $('#pane-bench');
   if (!pane) return;
@@ -114,6 +121,8 @@ function renderBench() {
   if (S.bench.detail) renderBenchDetail();
 }
 
+// The API takes JSON + base64 (not multipart), so the file is read as a data
+// URL and only the payload after the comma is sent.
 async function benchUpload(input) {
   const f = input.files && input.files[0];
   if (!f) return;
@@ -138,6 +147,8 @@ async function benchUpload(input) {
   }
 }
 
+// One delegated handler for every `data-act` button in the pane; `data-id`
+// carries the dataset/run id.
 async function benchAction(btn) {
   const id = btn.dataset.id;
   try {
@@ -339,6 +350,8 @@ async function benchPreviewCompare() {
   } catch (err) { alert(`对比加载失败：${err.message}`); }
 }
 
+// `silent` is used by the poller: a transient failure during auto-refresh
+// must not pop an alert over whatever the user is doing.
 async function openBenchRun(id, silent) {
   try {
     const d = await api(`/api/bench/runs/${encodeURIComponent(id)}`);
@@ -349,12 +362,16 @@ async function openBenchRun(id, silent) {
   }
 }
 
+// `config_json` / `capabilities_json` come back as text on old rows and as
+// objects on new ones; both shapes have to render.
 function parseBenchJson(v) {
   if (!v) return {};
   if (typeof v === 'object') return v;
   try { return JSON.parse(v) || {}; } catch { return {}; }
 }
 
+// Read-only grid for one run. `pending` is derived because done / passed /
+// failed are stored as independent counters.
 function benchRunSummary(run) {
   const cfg = parseBenchJson(run.config_json);
   const caps = parseBenchJson(run.capabilities_json);
@@ -391,6 +408,8 @@ function benchUsageTotals(results) {
   return t;
 }
 
+// Token / latency line under the run summary. Token counters are hidden when
+// the provider never reported usage, otherwise a hard 0 reads as "free".
 function benchUsageBlock(results) {
   if (!results || !results.length) return '';
   const t = benchUsageTotals(results);
@@ -461,6 +480,8 @@ function capVersionText(items) {
   return items.map((it) => (it.version > 0 ? `${it.name} v${it.version}` : it.name)).join('、');
 }
 
+// The detail slot renders three shapes — dataset cases, one run's results,
+// or the multi-run comparison — selected by S.bench.detail.kind.
 function renderBenchDetail() {
   const box = $('#bench-detail');
   if (!box || !S.bench.detail) return;
@@ -527,10 +548,13 @@ function renderBenchDetail() {
   });
 }
 
+// Judge labels; anything unrecognised is presented as manual review.
 function benchJudgeText(j) {
   return j === 'contains' ? '包含' : j === 'regex' ? '正则' : j === 'exact' ? '精确' : '人工';
 }
 
+// Fetched directly instead of via api(): the response is an xlsx blob, not
+// the JSON envelope api() expects.
 async function benchCompareExport() {
   const ids = [...S.bench.compare];
   if (ids.length < 2) { alert('请至少勾选两个运行'); return; }

@@ -15,6 +15,8 @@
    保存配置 submits the whole settings payload; MCP/Skills save immediately via
    their own endpoints from inside the editor. */
 
+// Rebuild the three master tables (models / workspaces / roles) from
+// S.settings and rebind their rows; the ● marker follows the active_* ids.
 function renderSettingsList() {
   const st = S.settings;
   if (!st) return;
@@ -176,6 +178,8 @@ function renderUserDefaults(st) {
   }
 }
 
+// Field declarations per entity. `data-idx` is always 0 inside the editor;
+// bindEditorInputs maps it back through S.editing.idx.
 function editorFieldsHtml(kind, item) {
   const f = settingsField;
   if (kind === 'model') {
@@ -224,6 +228,8 @@ function editorFieldsHtml(kind, item) {
   return '';
 }
 
+// Open the shared overlay for one row. The item is edited in place, so
+// everything typed survives tab switches until 保存配置.
 function openSettingsEditor(kind, idx) {
   if (!S.settings) return;
   const list = kind === 'model' ? S.settings.models
@@ -244,6 +250,7 @@ function openSettingsEditor(kind, idx) {
   if (first) first.focus();
 }
 
+// Hide the overlay and drop its DOM; the values already live in the item.
 function closeSettingsEditor() {
   S.editing = null;
   const ed = $('#settings-editor');
@@ -279,6 +286,8 @@ function bindEditorInputs(rootSel, kind, idx) {
   });
 }
 
+// Nothing to persist here: inputs wrote into the item while the admin typed.
+// Closing the overlay and repainting the list is the whole save action.
 function saveSettingsEditor() {
   const ed = S.editing;
   if (!ed || !S.settings) return;

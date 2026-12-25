@@ -19,6 +19,8 @@ function clampWidth(value, lim) {
   return Math.min(lim.max, Math.max(lim.min, Math.round(value)));
 }
 
+// Project the layout state onto the CSS variables and the fold buttons. Drag,
+// fold and load all funnel through here, so DOM and state cannot disagree.
 function applyLayout() {
   const app = $('#app');
   app.style.setProperty('--side-w', (layout.sideFolded ? 0 : layout.side) + 'px');
@@ -39,6 +41,8 @@ function applyLayout() {
   }
 }
 
+// localStorage is user-editable and may hold junk: every field falls back to its
+// default, which is why the parse sits in try/catch.
 function loadLayout() {
   try {
     const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}');
@@ -119,6 +123,8 @@ function bindSplitter(el, key, lim) {
   el.appendChild(btn);
 }
 
+// Wire both splitters after loadLayout(), so saved widths are already in effect
+// when the chevrons are first painted.
 function bindLayout() {
   loadLayout();
   bindSplitter($('#split-left'), 'side', SIDE_LIMITS);

@@ -286,6 +286,8 @@ function openRemotePushPicker() {
       }
       close();
     } catch (err) {
+      // Push needs a committer identity. Offer the dialog once and then retry
+      // the same selection, instead of making the user reopen the picker.
       if (err.message === 'no-identity') {
         const saved = await openGitIdentityModal();
         if (saved) {
@@ -307,6 +309,10 @@ function openRemotePushPicker() {
   };
 }
 
+// Branch picker is a plain prompt instead of a modal: the list is short and
+// the user may type any ref, including a remote one that creates a tracking
+// branch. A dirty tree asks for confirmation because checkout can clobber
+// local changes.
 async function openBranchSwitcher() {
   let data;
   try {

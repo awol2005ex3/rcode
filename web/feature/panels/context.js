@@ -84,6 +84,8 @@ function contextBrowserHtml(cats) {
   }).join('');
 }
 
+// Fetch once and cache the payload in S.contextStats; the trend-mode switch
+// re-renders from that cache instead of paying for another round-trip.
 async function loadContextStats() {
   const pane = $('#pane-context');
   if (!pane || !S.currentId) return;
@@ -131,6 +133,9 @@ function memoryCard(m, scope) {
     </div>`;
 }
 
+// Two sections on purpose: workspace memories only apply here, global ones
+// travel with the user. Expired rows are filtered server-side, so a missing
+// entry means "gone", not "hidden".
 function renderMemory(data) {
   const pane = $('#pane-memory');
   if (!pane) return;
@@ -173,10 +178,14 @@ function renderMemory(data) {
   });
 }
 
+// Exact thousand separators for figures the user may want to compare; the
+// charts use compactNum instead to keep labels short.
 function fmtNum(n) {
   return (n ?? 0).toLocaleString('en-US');
 }
 
+// Pressure bar with the compaction threshold drawn as a marker. The marker sits
+// at threshold/window so the bar stays valid even if the threshold changes.
 function contextBar(pct, threshold, window) {
   const safe = Math.max(0, Math.min(100, pct));
   const thrPct = window > 0 ? Math.min(100, (threshold / window) * 100) : 80;
@@ -227,6 +236,8 @@ function contextDonut(slices) {
     </div>`;
 }
 
+// Chart-friendly abbreviation (1.2k / 3.4M). Rounds to one decimal on purpose:
+// these numbers are estimates, not accounting.
 function compactNum(n) {
   const v = Number(n) || 0;
   if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
@@ -319,6 +330,9 @@ function contextToolBars(rows) {
   }).join('');
 }
 
+// Build every card of the pane from one payload and return nothing: the whole
+// body is one innerHTML assignment, which keeps the eleven cards consistent with
+// each other (they all read the same stats snapshot).
 function renderContext(stats) {
   const pane = $('#pane-context');
   if (!pane) return;

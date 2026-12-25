@@ -167,6 +167,9 @@ function initTabVisibilityMenu() {
   });
 }
 
+// Every tab activation is idempotent and lazy: panes that are expensive to
+// rebuild (timeline, changes) are refreshed on show instead of on every event,
+// which is what keeps long replays cheap.
 function switchTab(tab) {
   S.tab = tab;
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));

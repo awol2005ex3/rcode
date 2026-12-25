@@ -37,6 +37,9 @@ function gitChangeIcon(change) {
   return GIT_STATUS_ICON[code] || '?';
 }
 
+// Human label for the XY code. X is the index side (staged) and Y the worktree
+// side, so `A` reads as staged-new while a leading space plus `M` reads as plain
+// modified.
 function gitChangeLabel(change) {
   const x = change.x || '.';
   const y = change.y || '.';
@@ -52,6 +55,8 @@ function gitChangeLabel(change) {
   return tags.join(' · ') || '变更';
 }
 
+// Status drives every other block (branch, change list, badge); the log is
+// fetched in parallel and a failing log read only hides the history section.
 async function loadGit() {
   const pane = $('#pane-git');
   if (!pane) return;
@@ -92,6 +97,8 @@ async function loadGit() {
   }
 }
 
+// Full repaint from S.gitStatus / S.gitLog. The commit toolbar is rebuilt every
+// time, so button disabled states are derived from status instead of patched.
 function renderGit() {
   const pane = $('#pane-git');
   const st = S.gitStatus;
@@ -296,6 +303,9 @@ function gitBusy(btn, on) {
   else if (btn.dataset.label) { btn.textContent = btn.dataset.label; }
 }
 
+// Single entry point for every mutating action: optional confirm, busy state on
+// the clicked button, one-shot recovery for a missing identity or remote (then
+// retry), and a final refresh so the pane reflects whatever the server did.
 async function gitAct(label, path, body, { confirmText, btn } = {}) {
   if (confirmText && !window.confirm(confirmText)) return;
   gitBusy(btn, true);
@@ -450,6 +460,8 @@ function bindGitActions(pane) {
   if (switchBtn) switchBtn.onclick = () => openBranchSwitcher();
 }
 
+// Split a unified diff into display lines. File headers (`---` / `+++`) are
+// dropped by staying outside a hunk; a no-newline marker becomes a meta row.
 function parseDiffLines(diffText) {
   if (!diffText) return [];
   const lines = diffText.split('\n');
@@ -470,6 +482,8 @@ function parseDiffLines(diffText) {
   return out;
 }
 
+// Both sides of one file: the staged section first, then the worktree. Binary
+// files short-circuit because a byte diff is meaningless in a text panel.
 function renderGitDiff(data) {
   const wt = data.worktree || {};
   const idx = data.index || {};

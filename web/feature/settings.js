@@ -31,6 +31,9 @@ function switchSettingsTab(tab) {
   }
 }
 
+// Shared field builder for every editor (model / workspace / role / MCP / skill).
+// The `data-kind` / `data-idx` / `data-field` triple is the binding contract:
+// one handler can then write the value back by field name, whatever the control.
 function settingsField(kind, idx, field, label, value, opts = {}) {
   let control;
   if (opts.textarea) {
@@ -68,6 +71,8 @@ function renderCompactionMode(mode) {
   }
 }
 
+// Render the embedding model rows straight from S.settings.embedding and bind
+// each input to the array item, so there is no separate form state to reconcile.
 function renderEmbeddingConfig() {
   const emb = S.settings.embedding
     || { enabled: false, active_model: '', models: [] };
@@ -134,6 +139,8 @@ function renderEmbeddingConfig() {
   }
 }
 
+// Serialise the embedding block for the settings PUT. Copies are plain objects so
+// the in-memory state is never aliased into the request payload.
 function collectEmbeddingConfig() {
   const emb = S.settings.embedding;
   if (!emb) return undefined;
@@ -148,6 +155,9 @@ function collectEmbeddingConfig() {
   };
 }
 
+// Load the whole settings payload once, then fill every control from it. The
+// compaction mode is applied last inside the pair so the conditional rows match
+// the selected mode on first paint.
 async function openSettings() {
   if (!isAdmin()) return; // settings are admin-only; regular users never see them
   try {
@@ -189,6 +199,9 @@ async function openSettings() {
   } catch (err) { appendNote(`读取设置失败：${err.message}`, 'error'); }
 }
 
+// One PUT carries the entire settings document (lists + limits + memory +
+// embedding + site identity). Login secrets live on their own endpoint and are
+// saved right after, so 保存配置 remains the single action an admin needs.
 async function saveSettings() {
   if (!S.settings) return;
   const patch = {

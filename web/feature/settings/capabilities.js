@@ -6,6 +6,8 @@
    POSTs the dedicated endpoint immediately (the footer 保存配置 button is NOT
    used for these tabs, so adding one can't accidentally submit the model list). */
 
+// Each loader refreshes one tab, but S.managed is shared: the grants matrix
+// and the popup editor read the same arrays, so they always match the lists.
 async function loadManagedMcp() {
   const r = await api('/api/capabilities/mcp');
   S.managed.mcp = r.items || [];
@@ -24,6 +26,8 @@ async function loadGrants() {
   renderGrants();
 }
 
+// Rows carry their position as `data-idx`; every handler resolves the item
+// through S.managed instead of trusting ids embedded in the DOM.
 function renderMcpList() {
   const list = S.managed.mcp || [];
   const el = $('#mcp-list');
@@ -51,6 +55,7 @@ function renderMcpList() {
   bindManagedRow('#mcp-list', 'mcp');
 }
 
+// Same row contract as renderMcpList; skills just have no transport column.
 function renderSkillList() {
   const list = S.managed.skills || [];
   const el = $('#skill-list');
@@ -75,6 +80,8 @@ function renderSkillList() {
   bindManagedRow('#skill-list', 'skill');
 }
 
+// Grants matrix: one row per capability, one checkbox per (user, capability).
+// A toggle POSTs that single pair, so one click never rewrites the whole table.
 function renderGrants() {
   const grants = S.managed.grants || [];
   const mcp = S.managed.mcp || [];
@@ -142,6 +149,8 @@ function renderGrants() {
   });
 }
 
+// Double-click and the action buttons share one editor. Deleting also drops
+// the capability's version history on the server, hence the confirmation.
 function bindManagedRow(rootSel, kind) {
   const root = $(rootSel);
   if (!root) return;
@@ -192,6 +201,9 @@ function openManagedEditor(kind, idx) {
   if (first) first.focus();
 }
 
+// Field declarations for the popup editor. `data-idx` is hard-coded to 0
+// because the overlay renders exactly one item; the real index lives in
+// S.editing.
 function managedFieldsHtml(kind, item) {
   const f = settingsField;
   if (kind === 'mcp') {
@@ -240,6 +252,9 @@ function managedFieldsHtml(kind, item) {
    the editor must write them there or every edit to these fields is lost. */
 const CONFIG_FIELDS = new Set(['command', 'url', 'args', 'env', 'headers']);
 
+// Inputs write straight into the in-memory item (same contract as the model
+// editor). Switching transport swaps the URL/command control, so the freshly
+// inserted element is rebound by hand.
 function bindManagedEditorInputs(rootSel, kind, idx) {
   const root = $(rootSel);
   if (!root) return;
@@ -287,6 +302,9 @@ function bindManagedEditorInputs(rootSel, kind, idx) {
   });
 }
 
+// MCP / skills save immediately through their own endpoint; the footer 保存配置
+// button never submits them. The capabilities cache is refreshed afterwards so
+// the agent panel shows the new version without a restart.
 async function saveManagedEditor() {
   const ed = S.editing;
   if (!ed || (ed.kind !== 'mcp' && ed.kind !== 'skill')) return;
@@ -311,6 +329,10 @@ async function saveManagedEditor() {
   }
 }
 
+// Build the POST body. The selected transport decides whether url or command
+// is sent; args/env/headers may still be text from the textareas and are parsed
+// leniently. A lone "-" is rewritten to the -clear sentinel the server
+// understands as "forget the stored secret".
 function managedPayload(kind, item) {
   if (kind === 'mcp') {
     const cfg = {};

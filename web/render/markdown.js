@@ -4,6 +4,9 @@
    plus lazy mermaid diagram glue. Every dynamic text passes through esc();
    never bypass md() with raw innerHTML. */
 
+// Block-level dispatcher, checked in this order: fence → hr → heading → quote
+// → table → list → paragraph. The order matters: a table separator line also
+// looks like a horizontal rule, and a list marker line also looks like text.
 function md(source) {
   const text = String(source ?? '').replace(/\r\n?/g, '\n');
   const lines = text.split('\n');
@@ -99,6 +102,8 @@ function md(source) {
   return out.join('\n');
 }
 
+// Split a table row on unescaped `|` (a `\|` inside a cell is content, not a
+// delimiter) and drop the optional leading/trailing pipes.
 function splitRow(line) {
   let s = line.trim();
   if (s.startsWith('|')) s = s.slice(1);
@@ -116,11 +121,16 @@ function splitRow(line) {
 
 function isWord(ch) { return ch != null && /[A-Za-z0-9]/.test(ch); }
 
+// Indent-based membership test: a line belongs to the list whose base indent is
+// no deeper than its own. Used by the dispatcher and while scanning children.
 const isListItemLine = (l, base) => {
   const m = l.match(/^(\s*)([-*+]|\d+[.)])\s+/);
   return m ? m[1].length >= (base == null ? 0 : base) : false;
 };
 
+// Recursive list parser. Deeper-indented lines recurse into a child list; a
+// marker-type switch at the same depth starts a new list instead of merging, so
+// `1.` and `-` siblings render as two lists, matching CommonMark.
 function parseList(lines, i, base) {
   const ordered = /^\s*\d+[.)]\s+/.test(lines[i]);
   const items = [];
@@ -159,6 +169,8 @@ function parseList(lines, i, base) {
   return { html, next: i };
 }
 
+// GFM task item (`[ ]` / `[x]`). The checkbox is disabled because the
+// transcript is read-only.
 function renderListItem(content) {
   const task = content.match(/^\[([ xX])\]\s+(.*)$/);
   if (task) {
@@ -167,7 +179,9 @@ function renderListItem(content) {
   return inline(content);
 }
 
-// inline-level markdown: escapes everything, emits only the tags we generate.
+// Inline-level markdown. Anything not recognised as a marker lands in `buf`
+// and is escaped by flush(), so raw HTML in the source can never reach the DOM;
+// nested spans recurse back through inline().
 function inline(text) {
   let out = '';
   let buf = '';
