@@ -68,6 +68,9 @@ pub struct AppState {
     /// Frontend-only plugin snapshot (manifest + JS/CSS assets), discovered at
     /// startup from ~/.rcode/plugins and any --plugins-dir roots.
     pub plugins: Arc<crate::plugins::Discovered>,
+    /// Per-model call throttle, shared by every session and auxiliary model
+    /// call (sub-agents, compaction summaries, git drafts) of this process.
+    pub limiter: Arc<crate::agent::ratelimit::RateLimiter>,
 }
 
 impl AppState {
@@ -1648,6 +1651,7 @@ async fn put_settings(
                             meta,
                             state.config.clone(),
                             state.auto_approve.clone(),
+                            state.limiter.clone(),
                         ),
                     );
                 }
@@ -2984,6 +2988,7 @@ async fn load_persisted_session(state: &SharedState, id: &str) -> Option<Arc<Ses
             meta,
             state.config.clone(),
             state.auto_approve.clone(),
+            state.limiter.clone(),
         ));
     }
     None
@@ -3111,6 +3116,7 @@ async fn create_session(
         meta.clone(),
         state.config.clone(),
         state.auto_approve.clone(),
+        state.limiter.clone(),
     );
     session.bus.emit(
         "session_created",
@@ -3216,6 +3222,7 @@ async fn fork_session(
         meta.clone(),
         state.config.clone(),
         state.auto_approve.clone(),
+        state.limiter.clone(),
     );
     session.bus.emit(
         "forked",
@@ -3927,6 +3934,7 @@ async fn git_generate_message(
         &cfg,
         &body.mode,
         body.language.as_deref(),
+        Some(state.limiter.as_ref()),
     ).await?))
 }
 

@@ -200,6 +200,9 @@ async function saveSettings() {
       api_key: m.api_key || (m.api_key_from ? `@${m.api_key_from}` : ''),
       enabled: m.enabled !== false, supports_vision: !!m.supports_vision,
       reasoning: !!m.reasoning,
+      // Per-model call throttle (0 = unlimited); some endpoints reject bursts.
+      min_interval_ms: Math.max(0, Math.round(Number(m.min_interval_ms) || 0)),
+      rpm_per_min: Math.max(0, Number(m.rpm_per_min) || 0),
       sort_order: m.sort_order || 0, created_at: m.created_at || 0,
     })),
     workspaces: (S.settings.workspaces || []).map((w) => ({

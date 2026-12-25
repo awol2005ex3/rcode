@@ -757,6 +757,7 @@ pub async fn summarize_region(
     instruction: &str,
     output_tokens: u32,
     cfg: &AppConfig,
+    limiter: Option<&crate::agent::ratelimit::RateLimiter>,
     cancelled: impl Fn() -> bool,
 ) -> Result<String> {
     let mut converted: Vec<AiMessage> = region.iter().filter_map(to_ai_message).collect();
@@ -788,6 +789,36 @@ pub async fn summarize_region(
     // A failed compaction must not drag on: no retries, one bounded attempt.
     opts.max_retries = Some(0);
     opts.max_tokens = Some(u64::from(output_tokens));
+
+    // A summarizer call is still a model call: queue it behind the same
+    // per-model throttle as the main turn, otherwise a compaction burst can
+    // trip a low-frequency endpoint. Abandoned when the run is cancelled.
+    if let Some(limiter) = limiter {
+        let limits = crate::agent::ratelimit::limits_for(
+            &cfg.base_url,
+            &cfg.model_id,
+            &cfg.api_key,
+            cfg.min_interval_ms,
+            cfg.rpm_per_min,
+        );
+        // `cancelled` is a plain closure (the session's flag or the summary
+        // deadline), so poll it while queued: a user interrupt drops the queued
+        // summary instead of waiting out the throttle window.
+        tokio::select! {
+            _ = limiter.acquire(&limits, None) => {}
+            _ = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if cancelled() {
+                        break;
+                    }
+                }
+            } => {}
+        }
+        if cancelled() {
+            anyhow::bail!("压缩已取消");
+        }
+    }
 
     let mut source = provider.stream_simple(&model, &ctx, &opts).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
@@ -851,6 +882,7 @@ pub async fn summarize_segmented(
     messages: &[AgentMessage],
     end: usize,
     cfg: &AppConfig,
+    limiter: Option<&crate::agent::ratelimit::RateLimiter>,
     cancelled: impl Fn() -> bool,
 ) -> Result<String> {
     let segments = plan_segments(messages, end, TIER1_MAX_FOLD_TOKENS);
@@ -866,6 +898,7 @@ pub async fn summarize_segmented(
             &segment_instruction(number + 1, total),
             budget,
             cfg,
+            limiter,
             &cancelled,
         )
         .await?;
@@ -881,6 +914,7 @@ pub async fn summarize_segmented_with(
     model: Model,
     region: &[AgentMessage],
     cfg: &AppConfig,
+    limiter: Option<&crate::agent::ratelimit::RateLimiter>,
     cancelled: impl Fn() -> bool,
 ) -> Result<String> {
     let segments = plan_segments(region, region.len(), TIER1_MAX_FOLD_TOKENS);
@@ -895,6 +929,7 @@ pub async fn summarize_segmented_with(
             &segment_instruction(number + 1, total),
             budget,
             cfg,
+            limiter,
             &cancelled,
         )
         .await?;
@@ -1124,7 +1159,7 @@ async fn maybe_compact_legacy(
         tracing::warn!("summarizer failed {MAX_CONSECUTIVE_COMPACTION_FAILURES}x in a row; local layers only this round");
         None
     } else if let Some(keep_from) = select_keep_from(&masked, retain_tokens) {
-        match summarize_segmented(&masked, keep_from, cfg, || false).await {
+        match summarize_segmented(&masked, keep_from, cfg, session.limiter().map(|l| l.as_ref()), || false).await {
             Ok(summary) => Some(summary),
             Err(err) => {
                 tracing::warn!("compaction summarizer failed, using local fallback: {err:#}");
@@ -1588,7 +1623,15 @@ async fn run_fold(
     region: &[AgentMessage],
 ) -> Result<String> {
     let (provider, model) = crate::agent::session::build_openai_provider(cfg)?;
-    summarize_segmented_with(provider, model, region, cfg, || session.compaction_cancelled()).await
+    summarize_segmented_with(
+        provider,
+        model,
+        region,
+        cfg,
+        session.limiter().map(|l| l.as_ref()),
+        || session.compaction_cancelled(),
+    )
+    .await
 }
 
 async fn run_distill(
@@ -1605,6 +1648,7 @@ async fn run_distill(
         distill_instruction(tier),
         summary_output_budget(cfg),
         cfg,
+        session.limiter().map(|l| l.as_ref()),
         || session.compaction_cancelled(),
     )
     .await

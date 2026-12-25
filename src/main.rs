@@ -132,6 +132,9 @@ pub fn build_app_state() -> Result<Arc<AppState>> {
     let effective = global.effective_config()?;
     let auto_approve = Arc::new(AtomicBool::new(effective.auto_approve));
     let shared_config: SharedConfig = Arc::new(RwLock::new(effective));
+    // One throttle for the whole process: per-model limits must hold across
+    // sessions, sub-agents and auxiliary calls (see `agent/ratelimit.rs`).
+    let limiter = Arc::new(crate::agent::ratelimit::RateLimiter::new());
 
     let mut workspace_dbs = HashMap::new();
     for ws in global.workspaces()? {
@@ -154,6 +157,7 @@ pub fn build_app_state() -> Result<Arc<AppState>> {
                     meta,
                     shared_config.clone(),
                     auto_approve.clone(),
+                    limiter.clone(),
                 ),
             );
         }
@@ -175,6 +179,7 @@ pub fn build_app_state() -> Result<Arc<AppState>> {
         auth_runtime: std::sync::Mutex::new(crate::auth::AuthRuntime::default()),
         addr: addr.clone(),
         plugins,
+        limiter,
     }))
 }
 

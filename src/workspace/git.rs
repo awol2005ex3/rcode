@@ -1062,6 +1062,7 @@ pub async fn generate_message(
     cfg: &AppConfig,
     mode: &str,
     language: Option<&str>,
+    limiter: Option<&crate::agent::ratelimit::RateLimiter>,
 ) -> Result<Value> {
     if !matches!(mode, "staged" | "unstaged" | "all") {
         bail!("invalid-mode");
@@ -1110,6 +1111,20 @@ pub async fn generate_message(
     // than asking the user to click again. Room for reasoning models to think.
     opts.max_retries = Some(0);
     opts.max_tokens = Some(8192);
+
+    // Same per-model throttle as the chat turn: a draft is a real request and
+    // must not burst past a low-frequency endpoint. A cancelled run (or an
+    // unthrottled profile) skips the wait.
+    if let Some(limiter) = limiter {
+        let limits = crate::agent::ratelimit::limits_for(
+            &cfg.base_url,
+            &cfg.model_id,
+            &cfg.api_key,
+            cfg.min_interval_ms,
+            cfg.rpm_per_min,
+        );
+        limiter.acquire(&limits, Some(&opts.signal)).await;
+    }
 
     let mut source = provider.stream_simple(&model, &ctx, &opts).await;
     let deadline = tokio::time::Instant::now() + LLM_TIMEOUT;

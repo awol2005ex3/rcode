@@ -108,6 +108,10 @@ pub struct Session {
     /// Kept here because `build_agent()` reads it after the API handler has
     /// returned; `None` means "use the global shared config" (legacy).
     config_override: AsyncMutex<Option<AppConfig>>,
+    /// Process-wide model call throttle. Shared with every model call path
+    /// (sub-agents, compaction summaries, git drafts) so the per-model limits
+    /// hold across sessions; `None` only for isolated tests.
+    limiter: Option<Arc<crate::agent::ratelimit::RateLimiter>>,
     /// Per-session faux script. `FauxScript` shares its step queue across
     /// clones, so resetting it here also resets the provider's view.
     script: FauxScript,
@@ -136,6 +140,7 @@ impl Session {
         meta: SessionMeta,
         config: SharedConfig,
         auto_approve: SharedFlag,
+        limiter: Arc<crate::agent::ratelimit::RateLimiter>,
     ) -> Arc<Self> {
         let bus = Arc::new(EventBus::open(store.clone(), &meta.id));
         let workspace_path = PathBuf::from(&meta.workspace);
@@ -156,6 +161,7 @@ impl Session {
             first_event_deadline_ms: Arc::new(AtomicU64::new(0)),
             config,
             config_override: AsyncMutex::new(None),
+            limiter: Some(limiter),
             auto_approve,
             script: FauxScript::new(),
             managed_mcp: AsyncRwLock::new(Vec::new()),
@@ -1086,6 +1092,7 @@ impl Session {
                 parent_bus: bus.clone(),
                 cfg: cfg.clone(),
                 auto_approve: self.auto_approve.clone(),
+                limiter: self.shared_limiter(),
                 depth: 0,
             });
             tools.push(Arc::new(crate::agent::subagent::SubagentTool::new(host)));
@@ -1132,6 +1139,8 @@ impl Session {
                     max_attempts: cfg.retry_max_attempts,
                     interval: Duration::from_secs(cfg.retry_interval_secs),
                     connect_timeout_secs: cfg.connect_timeout_secs,
+                    limiter: self.limiter.clone(),
+                    limits: self.limits(&cfg),
                 },
                 bus.clone(),
                 self.first_event_deadline_ms.clone(),
@@ -1171,6 +1180,31 @@ impl Session {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.meta.id
+    }
+
+    /// Throttle of the profile in `cfg` (per-model settings travel with the
+    /// model block, so a sub-agent that switches models gets that model's limits).
+    pub(crate) fn limits(&self, cfg: &AppConfig) -> crate::protocol::ModelRateLimit {
+        crate::agent::ratelimit::limits_for(
+            &cfg.base_url,
+            &cfg.model_id,
+            &cfg.api_key,
+            cfg.min_interval_ms,
+            cfg.rpm_per_min,
+        )
+    }
+
+    /// Process-wide limiter shared with every other model call.
+    pub(crate) fn limiter(&self) -> Option<&Arc<crate::agent::ratelimit::RateLimiter>> {
+        self.limiter.as_ref()
+    }
+
+    /// Limiter for children to share; a session without one (isolated tests)
+    /// gets a fresh process-local instance so the contract stays the same.
+    fn shared_limiter(&self) -> Arc<crate::agent::ratelimit::RateLimiter> {
+        self.limiter
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::agent::ratelimit::RateLimiter::new()))
     }
 
     pub(crate) fn compact_baseline(&self) -> Option<u64> {
@@ -1299,12 +1333,15 @@ pub(crate) fn build_openai_provider(cfg: &AppConfig) -> Result<(Arc<dyn Provider
     Ok((Arc::new(provider) as Arc<dyn Provider>, model))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct RetryPolicy {
     /// Extra attempts after the first overload-style failure; `0` disables it.
     pub(crate) max_attempts: u32,
     pub(crate) interval: Duration,
     pub(crate) connect_timeout_secs: u64,
+    /// Per-model call throttle; `None` sends without queueing.
+    pub(crate) limiter: Option<Arc<crate::agent::ratelimit::RateLimiter>>,
+    pub(crate) limits: crate::protocol::ModelRateLimit,
 }
 
 /// How a provider terminal `Error` must be handled.
@@ -1361,9 +1398,38 @@ pub(crate) fn make_stream_fn(
             let signal = opts.signal.clone();
             let bus = bus.clone();
             let deadline_ms = deadline_ms.clone();
+            let limiter = retry.limiter.clone();
+            let limits = retry.limits.clone();
+            let connect_timeout_secs = retry.connect_timeout_secs;
             tokio::spawn(async move {
                 let mut attempt = 0u32;
                 loop {
+                    // Per-model call throttle: queue until this target may send
+                    // again. Waiting is expected silence, so the connect
+                    // watchdog window is moved past the wait (same rule as a
+                    // retry backoff below); a cancel drops the queued call.
+                    if let Some(limiter) = limiter.as_ref() {
+                        let wait = limiter.wait_duration(&limits);
+                        if wait > Duration::ZERO {
+                            deadline_ms.store(
+                                now_ms().max(0) as u64
+                                    + wait.as_millis() as u64
+                                    + connect_timeout_secs * 1_000,
+                                Ordering::SeqCst,
+                            );
+                            bus.emit(
+                                "status",
+                                json!({
+                                    "state": "retry",
+                                    "text": crate::agent::ratelimit::waiting_text(&limits, wait),
+                                }),
+                            );
+                        }
+                        limiter.acquire(&limits, Some(&signal)).await;
+                        if signal.is_cancelled() {
+                            return;
+                        }
+                    }
                     let mut source = provider.stream_simple(&model, &ctx, &opts).await;
                     let mut failed: Option<AssistantMessageEvent> = None;
                     let mut produced_any = false;

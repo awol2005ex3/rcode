@@ -735,6 +735,8 @@ CREATE TABLE IF NOT EXISTS models (
   enabled     INTEGER NOT NULL DEFAULT 1,
   supports_vision INTEGER NOT NULL DEFAULT 0,
   reasoning   INTEGER NOT NULL DEFAULT 0,
+  min_interval_ms INTEGER NOT NULL DEFAULT 0,
+  rpm_per_min REAL NOT NULL DEFAULT 0,
   sort_order  INTEGER NOT NULL DEFAULT 0,
   created_at  INTEGER NOT NULL
 );
@@ -903,6 +905,34 @@ impl GlobalDb {
         if has_reasoning == 0 {
             conn.execute(
                 "ALTER TABLE models ADD COLUMN reasoning INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        // Per-model call throttle (some endpoints reject bursts). Default 0 /
+        // 0 keeps every existing profile unthrottled.
+        let has_min_interval: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('models') WHERE name='min_interval_ms'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_min_interval == 0 {
+            conn.execute(
+                "ALTER TABLE models ADD COLUMN min_interval_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let has_rpm: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('models') WHERE name='rpm_per_min'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_rpm == 0 {
+            conn.execute(
+                "ALTER TABLE models ADD COLUMN rpm_per_min REAL NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -1145,7 +1175,7 @@ impl GlobalDb {
     pub fn models(&self) -> Result<Vec<ModelConfig>> {
         let conn = lock(&self.conn);
         let mut stmt = conn.prepare(
-            "SELECT id,name,provider,model_id,base_url,api_key,enabled,supports_vision,reasoning,sort_order,created_at
+            "SELECT id,name,provider,model_id,base_url,api_key,enabled,supports_vision,reasoning,min_interval_ms,rpm_per_min,sort_order,created_at
              FROM models ORDER BY sort_order, created_at",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1159,8 +1189,12 @@ impl GlobalDb {
                 enabled: r.get::<_, i64>(6)? != 0,
                 supports_vision: r.get::<_, i64>(7)? != 0,
                 reasoning: r.get::<_, i64>(8)? != 0,
-                sort_order: r.get(9)?,
-                created_at: r.get(10)?,
+                min_interval_ms: crate::protocol::clamp_model_min_interval_ms(
+                    r.get::<_, i64>(9)? as u64,
+                ),
+                rpm_per_min: crate::protocol::clamp_model_rpm(r.get(10)?),
+                sort_order: r.get(11)?,
+                created_at: r.get(12)?,
             })
         })?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -1421,6 +1455,8 @@ impl GlobalDb {
         out.api_key = model.api_key;
         out.supports_vision = model.supports_vision;
         out.reasoning = model.reasoning;
+        out.min_interval_ms = model.min_interval_ms;
+        out.rpm_per_min = model.rpm_per_min;
         Ok(out)
     }
 
@@ -1447,6 +1483,8 @@ impl GlobalDb {
             out.api_key = m.api_key.clone();
             out.supports_vision = m.supports_vision;
             out.reasoning = m.reasoning;
+            out.min_interval_ms = m.min_interval_ms;
+            out.rpm_per_min = m.rpm_per_min;
         }
         let active_ws = kv.get("active_workspace_id");
         let ws = active_ws
@@ -1667,13 +1705,16 @@ impl GlobalDb {
             if m.created_at == 0 {
                 m.created_at = now_ms();
             }
+            m.min_interval_ms = crate::protocol::clamp_model_min_interval_ms(m.min_interval_ms);
+            m.rpm_per_min = crate::protocol::clamp_model_rpm(m.rpm_per_min);
             tx.execute(
-                "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,supports_vision,reasoning,sort_order,created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO models (id,name,provider,model_id,base_url,api_key,enabled,supports_vision,reasoning,min_interval_ms,rpm_per_min,sort_order,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     m.id, m.name, m.provider, m.model_id, m.base_url, m.api_key,
                     i64::from(m.enabled), i64::from(m.supports_vision),
-                    i64::from(m.reasoning), i as i64, m.created_at
+                    i64::from(m.reasoning), m.min_interval_ms as i64, m.rpm_per_min,
+                    i as i64, m.created_at
                 ],
             )?;
         }

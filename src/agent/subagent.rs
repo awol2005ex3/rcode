@@ -232,6 +232,8 @@ pub struct SubagentHost {
     pub parent_bus: SharedBus,
     pub cfg: AppConfig,
     pub auto_approve: Arc<AtomicBool>,
+    /// Parent's process-wide model call throttle (shared with every session).
+    pub limiter: Arc<crate::agent::ratelimit::RateLimiter>,
     /// 当前深度：父会话为 0，子 agent 为 1。
     pub depth: u32,
 }
@@ -240,6 +242,17 @@ impl SubagentHost {
     /// 当前 agent 还能不能再派一层。
     fn may_delegate(&self) -> bool {
         self.depth + 1 <= self.cfg.subagent_max_depth
+    }
+
+    /// Throttle of the child's (possibly overridden) model profile.
+    fn limits(&self, cfg: &crate::protocol::AppConfig) -> crate::protocol::ModelRateLimit {
+        crate::agent::ratelimit::limits_for(
+            &cfg.base_url,
+            &cfg.model_id,
+            &cfg.api_key,
+            cfg.min_interval_ms,
+            cfg.rpm_per_min,
+        )
     }
 
     /// 跑一个子 agent：建独立会话 → 跑一轮 → 落库 → 回结论。
@@ -265,6 +278,9 @@ impl SubagentHost {
             cfg.api_key = m.api_key.clone();
             cfg.supports_vision = m.supports_vision;
             cfg.reasoning = m.reasoning;
+            // The throttle belongs to the model profile, not to the parent.
+            cfg.min_interval_ms = m.min_interval_ms;
+            cfg.rpm_per_min = m.rpm_per_min;
         }
 
         // 2. 子会话：一条真实会话，可回放、可导出。
@@ -364,6 +380,7 @@ impl SubagentHost {
             parent_bus: child_bus.clone(),
             cfg: cfg.clone(),
             auto_approve: self.auto_approve.clone(),
+            limiter: self.limiter.clone(),
             depth: self.depth + 1,
         });
         if child_host.may_delegate() {
@@ -381,6 +398,8 @@ impl SubagentHost {
                     max_attempts: cfg.retry_max_attempts,
                     interval: Duration::from_secs(cfg.retry_interval_secs),
                     connect_timeout_secs: cfg.connect_timeout_secs,
+                    limiter: Some(self.limiter.clone()),
+                    limits: self.limits(&cfg),
                 },
                 child_bus.clone(),
                 Arc::new(AtomicU64::new(0)),

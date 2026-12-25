@@ -337,6 +337,7 @@ async fn run_case(
         meta.clone(),
         state.config.clone(),
         state.auto_approve.clone(),
+        state.limiter.clone(),
     );
     session.resolve_managed_capabilities(state, user).await;
     state.sessions.write().await.insert(meta.id.clone(), session.clone());

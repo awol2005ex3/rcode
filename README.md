@@ -75,7 +75,7 @@ cargo zigbuild --target x86_64-unknown-linux-gnu.2.17 --release
 
 | 库 | 表 | 内容 |
 | --- | --- | --- |
-| `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、`supports_vision`（多模态）、`reasoning`（推理模型：开启后 `reasoning_content` 走「思考过程」卡片，不混进回答）、排序；克隆出的副本记录 `api_key_from`（源模型 id），服务端按需解密源模型的 key，密钥本身不在前端表单里回显 |
+| `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、`supports_vision`（多模态）、`reasoning`（推理模型：开启后 `reasoning_content` 走「思考过程」卡片，不混进回答）、`min_interval_ms` / `rpm_per_min`（调用频率限制：两次请求最小间隔毫秒 / 每分钟最多请求数，`0` = 不限）、排序；克隆出的副本记录 `api_key_from`（源模型 id），服务端按需解密源模型的 key，密钥本身不在前端表单里回显 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
 | 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`max_tokens`（单次输出预算，默认 8192，256–200000）、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_mode`（`mask_summary` / `tiered`，默认前者）、`compaction_threshold_ratio`、`compaction_retain_ratio`、`ccr_enabled`、`ccr_min_tool_tokens`（默认 4000）、`ccr_inline_tokens`（默认 4000）、`compact_nudge_min_usage`（默认 0.45）、`compact_nudge_growth_tokens`（默认 50000，实际按 20K–50K 夹取）、`compact_emergency_usage`（默认 0.75）、`compact_preserve_recent_messages`（默认 3）、`compact_preserve_recent_tokens`（默认 5000）、`compact_promotion_threshold`（默认 5）、`compact_min_old_gen_blocks`（默认 2）、`memory_enabled`（记忆工具与自动召回，默认开）、`embedding_config`（记忆语义检索的 JSON：总开关 / 当前模型 / 模型列表）、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`（`cas` / `ldap` / `oauth2` 三选一）、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`；OAuth2 相关 `oauth2_client_id`、`oauth2_client_secret`、`oauth2_authorize_url`、`oauth2_token_url`、`oauth2_userinfo_url`、`oauth2_userinfo_username_field`（默认 `preferred_username`）、`oauth2_scope`、`oauth2_tls_reject`、`oauth2_timeout_secs` |
@@ -135,6 +135,15 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 | `proxy_url` | 空 | URL | HTTP 代理（访问 OpenAI 兼容接口用），同时覆盖 http 与 https 流量；空则沿用系统/环境默认 |
 | `https_proxy` | 空 | URL | HTTPS 代理，仅覆盖 https 流量；空则沿用 `proxy_url` |
 
+模型级的调用频率限制在「设置 → 模型」编辑弹窗（存 `models` 表）：
+
+| 字段 | 默认 | 范围 | 含义 |
+| --- | --- | --- | --- |
+| `min_interval_ms` | 0 | 0–600000 | 两次请求启动之间的最小间隔（毫秒）；`0` = 不限 |
+| `rpm_per_min` | 0 | 0–600 | 每分钟最多请求数（滑动窗口令牌桶）；`0` = 不限 |
+
+两项同时生效，超出时排队等待（见下文「调用频率限制」）。
+
 失败按类型分流，规则在 `session.rs::classify_model_error`：
 
 | 类别 | 判定 | 行为 |
@@ -154,6 +163,8 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 重试等待是**预期静默**，不算卡死：`first_event_deadline_ms` 在每次重试时被推到「间隔 + 一整个连接窗口」之后，watchdog 据此顺延，直到该绝对时刻仍无响应才报超时。等待期间状态依次显示「连接模型中（Ns 超时 · 限流重试 M 次 / Ks）」→「模型限流/繁忙，Ks 后重试 k/M」→「第 k 次重试连接中」→「Agent 运行中」。工具审批等待不受 watchdog 影响。
 
 **只在首个模型事件之前失败才重试**：若已经向前端推过任意内容，重试会产生半截重复文本，此时直接停止。这是「首次连接」策略，不是整轮任务的总时长限制；慢推理模型请调大 `connect_timeout_secs`。服务端不解析 `Retry-After`，一律用固定间隔。
+
+**调用频率限制（按模型）**：有些端点不接受高频调用（按分钟配额、「QPS 限 1」式网关、共享试用 Key），重试只能事后补救 429，解决不了连续触发限流。在「设置 → 模型」给单个模型填写**最小调用间隔（毫秒）**和**每分钟最多请求数**（都填 0 = 不限制，保持原行为），超过时**排队等待**再发请求，而不是直接报错。限制由进程内唯一的 `agent/ratelimit.rs::RateLimiter` 执行，**按「Base URL + 模型 ID + Key 指纹」划分**：同一模型的会话、子 agent、压缩摘要、AI 提交信息生成共用一份配额，不同模型/端点互不影响。排队期间推一条 `status`（`state: retry`，文案「按模型调用频率设置排队中…」），watchdog 的 `first_event_deadline_ms` 会顺延到等待结束之后，取消会直接丢弃排队中的请求。每次尝试（含过载重试）进入请求前都过一次闸门。
 
 ### 上下文自动压缩（compaction）
 

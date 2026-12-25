@@ -163,6 +163,14 @@ pub struct AppConfig {
     /// any chain-of-thought the endpoint returns in plain `content` stays in
     /// the assistant text, exactly as the provider delivered it.
     pub reasoning: bool,
+    /// Client-side throttle of the active model profile (`models` table):
+    /// minimum gap between two request starts and a per-minute request budget.
+    /// `0` / `0.0` means "no limit" (legacy behaviour). Shared by every model
+    /// call of this target — sessions, sub-agents, summaries, git drafts.
+    #[serde(default)]
+    pub min_interval_ms: u64,
+    #[serde(default)]
+    pub rpm_per_min: f64,
     /// HTTPS proxy for OpenAI-compatible endpoints, e.g. `https://proxy:8443`.
     /// Empty means fall back to `proxy_url` (or environment default).
     pub https_proxy: String,
@@ -242,6 +250,38 @@ impl EmbeddingConfig {
     }
 }
 
+/// Resolved model call throttle. `target` identifies one call target (endpoint
+/// + model + key fingerprint) so the process-wide limiter only queues calls that
+/// share a quota; an empty target is fine when both limits are off, because the
+/// limiter is never entered then.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelRateLimit {
+    pub target: String,
+    /// At most one request start per window; `0` = no gap requirement.
+    pub min_interval_ms: u64,
+    /// Requests allowed per sliding minute; `0.0` = unlimited.
+    pub rpm_per_min: f64,
+}
+
+impl ModelRateLimit {
+    pub fn new(min_interval_ms: u64, rpm_per_min: f64) -> Self {
+        Self {
+            target: String::new(),
+            min_interval_ms: clamp_model_min_interval_ms(min_interval_ms),
+            rpm_per_min: clamp_model_rpm(rpm_per_min),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.min_interval_ms > 0 || self.rpm_per_min > 0.0
+    }
+
+    pub fn with_target(mut self, target: String) -> Self {
+        self.target = target;
+        self
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -274,6 +314,8 @@ impl Default for AppConfig {
             compact_min_old_gen_blocks: DEFAULT_COMPACT_MIN_OLD_GEN_BLOCKS,
             supports_vision: false,
             reasoning: false,
+            min_interval_ms: 0,
+            rpm_per_min: 0.0,
             https_proxy: String::new(),
             memory_enabled: true,
             embedding: EmbeddingConfig::default(),
@@ -303,6 +345,10 @@ pub const DEFAULT_SUBAGENT_MAX_CONCURRENCY: usize = 4;
 pub const MAX_SUBAGENT_MAX_DEPTH: u32 = 4;
 pub const MAX_SUBAGENT_TIMEOUT_SECS: u64 = 3600;
 pub const MAX_SUBAGENT_MAX_CONCURRENCY: usize = 16;
+/// Model call throttling (`models.min_interval_ms` / `models.rpm_per_min`).
+/// `0` disables a limit; the ceiling keeps a typo from queueing a run for hours.
+pub const MAX_MODEL_MIN_INTERVAL_MS: u64 = 600_000;
+pub const MAX_MODEL_RPM: f64 = 600.0;
 /// Defaults mirroring dsh compaction-basic: trigger at 80% of the window,
 /// keep the most recent 16% verbatim.
 pub const DEFAULT_COMPACTION_THRESHOLD_RATIO: f64 = 0.8;
@@ -385,6 +431,22 @@ pub fn clamp_subagent_concurrency(value: usize) -> usize {
         DEFAULT_SUBAGENT_MAX_CONCURRENCY
     } else {
         value.clamp(1, MAX_SUBAGENT_MAX_CONCURRENCY)
+    }
+}
+
+/// Minimum gap between two model request starts. `0` is meaningful (no limit).
+pub fn clamp_model_min_interval_ms(value: u64) -> u64 {
+    value.min(MAX_MODEL_MIN_INTERVAL_MS)
+}
+
+/// Per-minute model request budget. `0` is meaningful (no limit); anything in
+/// (0, 1) would never admit a request, so it is treated as the smallest usable
+/// value rather than silently blocking every call.
+pub fn clamp_model_rpm(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        0.0
+    } else {
+        value.clamp(1.0, MAX_MODEL_RPM)
     }
 }
 
@@ -1071,6 +1133,13 @@ pub struct ModelConfig {
     /// channel that must be routed to the thinking card instead of the answer.
     #[serde(default)]
     pub reasoning: bool,
+    /// Client-side throttle: minimum gap (ms) between two request starts to
+    /// this model. `0` = no limit.
+    #[serde(default)]
+    pub min_interval_ms: u64,
+    /// Client-side throttle: requests per sliding minute. `0.0` = no limit.
+    #[serde(default)]
+    pub rpm_per_min: f64,
     #[serde(default)]
     pub sort_order: i64,
     #[serde(default)]
@@ -1093,6 +1162,9 @@ pub struct ModelView {
     pub enabled: bool,
     pub supports_vision: bool,
     pub reasoning: bool,
+    /// Per-model call throttle (0 = unlimited), see `ModelConfig`.
+    pub min_interval_ms: u64,
+    pub rpm_per_min: f64,
     pub sort_order: i64,
     pub created_at: i64,
 }
@@ -1110,6 +1182,8 @@ impl ModelView {
             enabled: m.enabled,
             supports_vision: m.supports_vision,
             reasoning: m.reasoning,
+            min_interval_ms: m.min_interval_ms,
+            rpm_per_min: m.rpm_per_min,
             sort_order: m.sort_order,
             created_at: m.created_at,
         }

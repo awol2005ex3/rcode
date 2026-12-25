@@ -26,7 +26,7 @@ function renderSettingsList() {
         <tr class="settings-row ${m.id === st.active_model_id ? 'active' : ''}" data-kind="model" data-idx="${i}">
           <td class="st-current"><button class="sc-current" data-kind="model" data-idx="${i}"
             title="${m.id === st.active_model_id ? '当前使用' : '设为当前'}">${m.id === st.active_model_id ? '● 当前' : '○ 设为当前'}</button></td>
-          <td>${esc(m.name || '')}</td>
+          <td>${esc(m.name || '')}${rateLimitBadge(m)}</td>
           <td>${esc(m.provider || '')}</td>
           <td class="st-mono">${esc(m.model_id || '—')}</td>
           <td class="st-mono st-ellipsis" title="${esc(m.base_url || '')}">${esc(m.base_url || '—')}</td>
@@ -78,6 +78,18 @@ function rowActions(kind, idx, isCurrent, hideDelete) {
   return `${clone}<button class="sc-edit" data-act="edit" data-kind="${kind}" data-idx="${idx}">编辑</button>${del}`;
 }
 
+/// Compact marker for a model with a call throttle, e.g. "≤12/分 · ≥5s".
+function rateLimitBadge(m) {
+  const parts = [];
+  if (Number(m.rpm_per_min) > 0) parts.push(`≤${Number(m.rpm_per_min)}/分`);
+  if (Number(m.min_interval_ms) > 0) {
+    const secs = Number(m.min_interval_ms) / 1000;
+    parts.push(`≥${secs % 1 ? secs.toFixed(1) : secs}s`);
+  }
+  if (!parts.length) return '';
+  return ` <span class="badge" title="模型调用频率限制">${esc(parts.join(' · '))}</span>`;
+}
+
 /// Duplicate a model profile. The key itself never reaches the browser, so the
 /// new row carries `api_key_from` (source id) instead: saveSettings() turns it
 /// into the "@<id>" sentinel that the server resolves to the stored key.
@@ -93,6 +105,7 @@ function cloneModel(idx) {
     api_key_set: src.api_key_set, api_key_masked: src.api_key_masked,
     enabled: true, supports_vision: !!src.supports_vision,
     reasoning: !!src.reasoning, sort_order: models.length, created_at: 0,
+    min_interval_ms: src.min_interval_ms || 0, rpm_per_min: src.rpm_per_min || 0,
   });
   renderSettingsList();
   openSettingsEditor('model', models.length - 1);
@@ -186,6 +199,13 @@ function editorFieldsHtml(kind, item) {
            ${item.reasoning ? 'checked' : ''} />
          <span><strong>推理模型（思考过程单独显示）</strong><em>开启后 reasoning_content 走「思考过程」卡片，不会混进回答；适用于 DeepSeek 等带独立思考通道的模型</em></span>
        </label>`,
+      f('model', 0, 'min_interval_ms', '最小调用间隔（毫秒）', item.min_interval_ms || 0, {
+        type: 'number', placeholder: '0 = 不限',
+      }),
+      f('model', 0, 'rpm_per_min', '每分钟最多请求数', item.rpm_per_min || 0, {
+        type: 'number', placeholder: '0 = 不限',
+      }),
+      `<div class="field wide" style="grid-column:1 / -1;"><span>调用频率限制<em>部分模型不支持高频调用：两次请求之间至少间隔「最小调用间隔」，且每分钟不超过「每分钟最多请求数」，超出时排队等待而不是报错。限制按「接口地址 + 模型 ID + Key」生效，同一模型的会话、子 agent、压缩摘要和提交信息生成共用；两项都填 0 表示不限制（原行为）。</em></span></div>`,
     ].join('');
   }
   if (kind === 'workspace') {
@@ -244,7 +264,15 @@ function bindEditorInputs(rootSel, kind, idx) {
   if (!item) return;
   root.querySelectorAll('[data-field]').forEach((el) => {
     const apply = () => {
-      item[el.dataset.field] = el.type === 'checkbox' ? el.checked : el.value;
+      const field = el.dataset.field;
+      // Numeric fields must reach saveSettings() as numbers; a string would be
+      // sent as-is and the server clamp would see 0.
+      if (kind === 'model' && (field === 'min_interval_ms' || field === 'rpm_per_min')) {
+        const v = Number(el.value);
+        item[field] = el.value === '' || !Number.isFinite(v) || v <= 0 ? 0 : v;
+        return;
+      }
+      item[field] = el.type === 'checkbox' ? el.checked : el.value;
     };
     el.oninput = apply;
     el.onchange = apply;
