@@ -57,6 +57,8 @@ ldap3 = { version = "0.11", default-features = false, features = ["sync", "tls"]
 # Utility tools: time handling + math expression evaluation
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 evalexpr = "14.0.0"
+# web_fetch HTML -> Markdown (Turndown equivalent; Readability-like main cleanup in search_tools.rs)
+htmd = "0.8.1"
 
 # Shell output decoding: PowerShell 5.1 / cmd.exe write redirected pipes in the
 # system console codepage (GBK on zh-CN Windows), not UTF-8. Both crates are

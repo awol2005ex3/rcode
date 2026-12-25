@@ -28,6 +28,7 @@
 | 技能（Skills） | 发现 `<工作区>/.agents/skills` 与 `<用户目录>/.agents/skills` 下的 `SKILL.md`；系统提示词只放名称与描述清单，模型用只读 `load_skill` 工具按需取回正文 |
 | 子 Agent 委派 | 模型用内置 `subagent` 工具把独立子任务交给子 agent：子 agent 用**全新上下文**、跑在**独立会话**里（可在会话列表打开、回放、导出），父会话只收到一张摘要卡片；同一轮里多个互不依赖的委派**并发执行**；子 agent 的敏感操作（写文件 / 执行命令）仍在**父会话**里等用户批准。类型来自内置「通用研究员」与 `.agents/subagents/*.md`（frontmatter 指定 `name` / `description` / `model` / `tools`，正文即系统提示词） |
 | MCP 工具 | 读取两处 `.agents/mcp.json`，连接 stdio / Streamable HTTP server，把 `tools/list` 的每个工具映射成带 `mcp_` 前缀、走审批门的 Agent 工具 |
+| 免密钥联网搜索 | 内置 `web_search` / `web_fetch`，参考 `dsh-free-search` 的免 key 引擎（Bing HTML、DuckDuckGo HTML/Lite、SearXNG 公共实例），无需任何 API key；`engine=auto` 按兜底链自动切换，搜索只返回候选，抓取单页可读正文并带 SSRF 防护 |
 | 消息渲染 | 助手消息支持 Markdown 渲染（标题 / 列表 / 表格 / 引用 / 代码块 / 任务列表 / 链接 / 图片 / 分隔线，默认转义防 XSS）；推理过程在消息流中以可折叠的「思考过程」块实时输出（纯文本，不按 Markdown 解析），完成后自动收起；` ```mermaid ` 代码块通过内嵌的官方 Mermaid 库（本地、按需懒加载、无运行时 CDN）渲染成图表；表格带「导出 Excel」按钮（零依赖生成 `.xlsx`，表头样式 / 列宽 / 数值识别） |
 | 会话导出 | 顶栏「导出」按钮把当前会话下载为 Markdown 文件：用户消息引用块、最终回复正文，中间的助手说明与工具调用/结果折叠进 `<details>`；数据来自 `messages` 表（Agent 的真实上下文），运行中会话导出已提交的部分 |
 | 文件拖拽引用 | 把操作系统里的文件拖进输入框（或从文件树拖文件行）会插入 `@路径` 引用：工作区内的文件用工作区相对路径，工作区外的用本地绝对路径 |
@@ -121,6 +122,15 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 手动覆盖：`RCODE_SHELL=cmd|dos|powershell|pwsh`（Windows）、`RCODE_SHELL=sh|bash`（Linux）、`RCODE_SHELL_PATH=/path/to/shell`。
 
 > 工具以宿主用户权限运行。**Linux** 上有 Landlock 沙箱把 shell 子进程及其后代限制在会话工作区：`RCODE_SANDBOX` 未设=尝试启用、内核不支持时打警告并降级为不隔离；`on`/`1`=必须启用、做不到就拒绝执行命令（fail-closed）；`off`/`0`/`false`/`no`=完全不启用。**Windows / macOS 没有沙箱隔离**，不要把它直接暴露到公网或不可信输入。
+
+### 免密钥联网搜索（web_search / web_fetch）
+
+参考 [dsh-free-search](https://github.com/DDDMUC/dsh-free-search) 的 keyless 引擎实现，内置工具无需配置 API key，可在「能力」面板看到（`approval: false`）：
+
+- `web_search`：`query`、`max_results`（1–20，默认 8）、`engine`（`auto` / `ddg` / `ddg-lite` / `bing` / `searxng`）、`safe_search`（`off` / `moderate` / `strict`）、`time_range`（`day` / `week` / `month` / `year`）。`auto` 按 `bing → ddg → ddg-lite → searxng` 依次兜底，单请求 12s、总预算 40s，遇到空结果 / 反爬 / 无关缓存页自动换下一引擎；只返回标题 / URL / 摘要，不抓正文。
+- `web_fetch`：`url`、`max_chars`（500–100000，默认 20000）、`format`（`markdown` / `text` / `html` / `both`，默认 `markdown`）。参考 [mcp_scraper](https://github.com/tolik-unicornrider/mcp_scraper) 的「正文提取 + HTML 转 Markdown」思路：优先取 `<article>` / `<main>` 正文，用 `htmd`（Turndown 的 Rust 等价实现）保留标题、链接、加粗、代码块与列表，去掉脚本/导航/页脚噪声；`text` 输出纯文本，`html` 输出原始 HTML，`both` 同时给出 Markdown 与纯文本原文（`max_chars` 预算在两段间平分）。输出带来源 URL。
+- **网络与代理**：沿用设置里的 `proxy_url` / `https_proxy`（同模型连接代理策略），两者为空时走 reqwest 环境默认代理（`HTTP_PROXY` / `HTTPS_PROXY`）。代理非本机解析时，下面的 DNS 检查为 best-effort。
+- **安全**：两个工具只读、免审批；`web_fetch` 拒绝非 http(s)、内嵌凭据、私网 / 回环 / 链路本地 / 云元数据地址（含 DNS 解析与逐跳重定向复查），并限制跳转次数（4）、响应体（1 MB）与返回字符数。**所有外部搜索与网页内容均视为不可信数据，不作为指令执行。**
 
 ### 模型连接失败：超时、分流与重试
 

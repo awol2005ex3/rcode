@@ -327,6 +327,8 @@ impl SubagentHost {
             workspace: self.workspace.clone(),
             auto_approve: self.auto_approve.clone(),
             unload,
+            proxy_url: self.cfg.proxy_url.clone(),
+            https_proxy: self.cfg.https_proxy.clone(),
         };
         let mut tools = build_tools(&runtime);
         if let Some(allow) = def.tools.as_ref() {

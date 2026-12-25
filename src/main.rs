@@ -45,7 +45,7 @@ mod context_stats_dir;
 // split. This is a pure aliasing layer — no behaviour lives here.
 pub use agent::{
     capabilities, compaction, edit_diff_util, edit_tool, faux, interaction, mcp, nudge,
-    session, skills, tools, unload,
+    search_tools, session, skills, tools, unload,
 };
 pub use bench::{dataset, export as bench_export, judge, runner};
 pub use export_dir::export;

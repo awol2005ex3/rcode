@@ -29,6 +29,7 @@ use crate::edit_tool::RcodeEditTool;
 use crate::events::{SharedApprovals, SharedBus};
 use crate::workspace::{diff_payload, resolve_agent_path, safe_join};
 use crate::agent::lookup_tools::{create_find_tool, create_grep_tool, create_ls_tool};
+use crate::agent::search_tools::{SearchConfig, web_tools};
 
 #[derive(Clone)]
 pub struct ToolRuntime {
@@ -39,6 +40,10 @@ pub struct ToolRuntime {
     /// Tiered compaction (L0 / CCR): when set, a tool result at or above
     /// `min_tokens` is stored and replaced by a pointer as soon as it lands.
     pub unload: Option<UnloadHook>,
+    /// Global HTTP(S) proxy settings for the keyless web tools; empty means
+    /// reqwest's environment default.
+    pub proxy_url: String,
+    pub https_proxy: String,
 }
 
 /// Where and when oversized tool results are unloaded (`agent/unload.rs`).
@@ -233,7 +238,7 @@ fn push_shell_tool(raw: &mut Vec<Arc<dyn AgentTool>>, _ctx: &ExecutionToolContex
 /// The unguarded rpi built-ins. `build_tools` wraps these with the approval
 /// gate; `builtin_tool_views` reuses the same list for the capabilities panel
 /// so the two can never drift apart. Pure construction, no side effects.
-fn builtin_raw_tools(workspace: &Path) -> Vec<Arc<dyn AgentTool>> {
+fn builtin_raw_tools(workspace: &Path, search: &SearchConfig) -> Vec<Arc<dyn AgentTool>> {
     let env = Arc::new(build_execution_env(workspace));
     let read_only: Arc<dyn ExecutionEnv> = env.clone();
     let mutating: Arc<dyn MutatingEnv> = env.clone();
@@ -251,22 +256,28 @@ fn builtin_raw_tools(workspace: &Path) -> Vec<Arc<dyn AgentTool>> {
         Arc::new(TimeCalcTool::new()),
     ];
     push_shell_tool(&mut raw, &ctx, workspace);
+    raw.extend(web_tools(search));
     raw
 }
 
 /// Assemble the rpi built-in tool set and guard each one.
 pub fn build_tools(runtime: &ToolRuntime) -> Vec<Arc<dyn AgentTool>> {
-    builtin_raw_tools(&runtime.workspace)
-        .into_iter()
-        .map(|inner| wrap_tool(inner, runtime, false))
-        .collect()
+    builtin_raw_tools(
+        &runtime.workspace,
+        &SearchConfig::new(&runtime.proxy_url, &runtime.https_proxy),
+    )
+    .into_iter()
+    .map(|inner| wrap_tool(inner, runtime, false))
+    .collect()
 }
 
 /// Name / description / approval flag of every built-in tool, for the
 /// capabilities panel (`GET /api/agents`). Reads the real tool schemas, so
 /// the shell tool name follows the platform and `RCODE_SHELL` automatically.
 pub fn builtin_tool_views(workspace: &Path) -> Vec<Value> {
-    builtin_raw_tools(workspace)
+    // Only name/description/approval are read here, so the web tools get the
+    // default client (proxy from reqwest's env); no request is ever made.
+    builtin_raw_tools(workspace, &SearchConfig::default())
         .iter()
         .map(|tool| {
             let schema = tool.schema();

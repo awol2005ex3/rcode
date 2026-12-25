@@ -1027,6 +1027,8 @@ impl Session {
             workspace,
             auto_approve: self.auto_approve.clone(),
             unload,
+            proxy_url: cfg.proxy_url.clone(),
+            https_proxy: cfg.https_proxy.clone(),
         };
         // `.agents` is re-scanned on every Agent build. MCP handshakes are
         // time-boxed so a dead server can never stall the first prompt.
