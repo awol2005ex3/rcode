@@ -186,6 +186,10 @@ async function openSettings() {
     $('#cfg-subagent-depth').value = S.settings.subagent_max_depth ?? 1;
     $('#cfg-subagent-timeout').value = S.settings.subagent_timeout_secs ?? 600;
     $('#cfg-subagent-concurrency').value = S.settings.subagent_max_concurrency ?? 4;
+    $('#cfg-acp').checked = !!S.settings.acp_enabled;
+    $('#cfg-acp-command').value = S.settings.acp_command || '';
+    $('#cfg-acp-args').value = (S.settings.acp_args || []).join(' ');
+    $('#cfg-acp-timeout').value = S.settings.acp_timeout_secs ?? 900;
     renderEmbeddingConfig();
     $('#cfg-site-title').value = S.settings.site_title || 'rcode';
     $('#cfg-site-icon').value = S.settings.site_icon && S.settings.site_icon.startsWith('data:') ? '' : (S.settings.site_icon || 'r');
@@ -252,6 +256,10 @@ async function saveSettings() {
     subagent_max_depth: Number($('#cfg-subagent-depth').value) || 0,
     subagent_timeout_secs: Number($('#cfg-subagent-timeout').value) || 600,
     subagent_max_concurrency: Number($('#cfg-subagent-concurrency').value) || 4,
+    acp_enabled: $('#cfg-acp').checked,
+    acp_command: ($('#cfg-acp-command').value || '').trim(),
+    acp_args: ($('#cfg-acp-args').value || '').split(/\s+/).filter(Boolean),
+    acp_timeout_secs: Number($('#cfg-acp-timeout').value) || 900,
     embedding: collectEmbeddingConfig(),
     site_title: $('#cfg-site-title').value.trim() || 'rcode',
     site_icon: S.settings.site_icon || 'r',
@@ -264,6 +272,9 @@ async function saveSettings() {
     await saveAuthSettings();
     $('#settings').classList.add('hidden');
     await loadConfig();
+    // Re-read the settings so the ACP takeover button reflects what was just
+    // saved (renderSessions reads S.settings to enable/disable it).
+    try { S.settings = await api('/api/settings'); } catch (_) { /* keep the old copy */ }
     await loadSessions();
     await loadTree();
     await loadCapabilities();

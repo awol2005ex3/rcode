@@ -54,6 +54,7 @@
   --trace-context: #6f6f6f;
   --trace-context-soft: #3a3a3a80;
   --trace-memory: #b07a3a;
+  --trace-acp: #8a6fb0;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Consolas, "Liberation Mono", monospace;
 }
 
@@ -109,6 +110,7 @@
   --trace-context: #b0b0b0;
   --trace-context-soft: #d0d0d080;
   --trace-memory: #b07a3a;
+  --trace-acp: #8a6fb0;
 }
 
 * { box-sizing: border-box; }
@@ -655,6 +657,7 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .tl-seg.k-tool { background: var(--trace-tool); }
 .tl-seg.k-context { background: var(--trace-context-soft); }
 .tl-seg.k-memory { background: var(--trace-memory); }
+.tl-seg.k-acp { background: var(--trace-acp); }
 .tl-seg.err { background: var(--red); }
 .tl-seg.run { background: var(--amber); }
 
@@ -667,6 +670,7 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .tl-key i.k-tool { background: var(--trace-tool); }
 .tl-key i.k-context { background: var(--trace-context); }
 .tl-key i.k-memory { background: var(--trace-memory); }
+.tl-key i.k-acp { background: var(--trace-acp); }
 
 .tl-item {
   display: block; padding: 0; border-radius: 7px; margin-bottom: 2px;
@@ -679,6 +683,7 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .tl-item.k-tool { border-left-color: var(--trace-tool); }
 .tl-item.k-context { border-left-color: var(--border); }
 .tl-item.k-memory { border-left-color: var(--trace-memory); }
+.tl-item.k-acp { border-left-color: var(--trace-acp); }
 /* Collapsed rows hide their detail; clicking the row toggles it. */
 .tl-item .tl-body-detail { display: none; }
 .tl-item.open { background: var(--panel-2); border-color: var(--border-soft); }
@@ -689,6 +694,7 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .tl-item.k-user .tl-glyph { color: var(--accent-2); }
 .tl-item.k-assistant .tl-glyph { color: var(--accent); }
 .tl-item.k-tool .tl-glyph { font-weight: 600; }
+.tl-item.k-acp .tl-glyph { color: var(--trace-acp); }
 .tl-body { min-width: 0; flex: 1; }
 .tl-line { display: flex; align-items: baseline; gap: 8px; }
 .tl-kind { font-size: 10px; letter-spacing: .8px; text-transform: uppercase; color: var(--dim); flex: 0 0 auto; }

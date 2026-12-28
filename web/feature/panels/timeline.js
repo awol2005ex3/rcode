@@ -80,6 +80,7 @@ function traceGlyph(item) {
     case 'assistant': return '&#9679;';
     case 'thinking': return '&#9678;';
     case 'tool': return esc(glyph(item.name));
+    case 'acp': return '&#9670;';
     default: return '&#8943;';
   }
 }

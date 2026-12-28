@@ -191,6 +191,16 @@ pub struct AppConfig {
     pub subagent_timeout_secs: u64,
     /// Maximum number of children running at the same time (process-wide).
     pub subagent_max_concurrency: usize,
+    /// Master switch for the ACP takeover (external agent takes over this
+    /// session). Off by default; the user turns it on in settings.
+    pub acp_enabled: bool,
+    /// Command that starts the external ACP agent (stdio transport).
+    /// Empty disables the takeover even when `acp_enabled` is on.
+    pub acp_command: String,
+    /// Arguments for `acp_command` (e.g. `["--acp"]`).
+    pub acp_args: Vec<String>,
+    /// Hard timeout (seconds) for one ACP takeover round.
+    pub acp_timeout_secs: u64,
 }
 
 /// A single embedding backend. Different models may return different vector
@@ -323,6 +333,10 @@ impl Default for AppConfig {
             subagent_max_depth: DEFAULT_SUBAGENT_MAX_DEPTH,
             subagent_timeout_secs: DEFAULT_SUBAGENT_TIMEOUT_SECS,
             subagent_max_concurrency: DEFAULT_SUBAGENT_MAX_CONCURRENCY,
+            acp_enabled: false,
+            acp_command: String::new(),
+            acp_args: Vec::new(),
+            acp_timeout_secs: DEFAULT_ACP_TIMEOUT_SECS,
         }
     }
 }
@@ -345,6 +359,12 @@ pub const DEFAULT_SUBAGENT_MAX_CONCURRENCY: usize = 4;
 pub const MAX_SUBAGENT_MAX_DEPTH: u32 = 4;
 pub const MAX_SUBAGENT_TIMEOUT_SECS: u64 = 3600;
 pub const MAX_SUBAGENT_MAX_CONCURRENCY: usize = 16;
+
+/// Default hard timeout for one ACP takeover round (seconds).
+pub const DEFAULT_ACP_TIMEOUT_SECS: u64 = 900;
+/// Upper bound for the ACP takeover timeout: a takeover may legitimately run
+/// long, but it must not hang the session forever.
+pub const MAX_ACP_TIMEOUT_SECS: u64 = 7200;
 /// Model call throttling (`models.min_interval_ms` / `models.rpm_per_min`).
 /// `0` disables a limit; the ceiling keeps a typo from queueing a run for hours.
 pub const MAX_MODEL_MIN_INTERVAL_MS: u64 = 600_000;
@@ -431,6 +451,15 @@ pub fn clamp_subagent_concurrency(value: usize) -> usize {
         DEFAULT_SUBAGENT_MAX_CONCURRENCY
     } else {
         value.clamp(1, MAX_SUBAGENT_MAX_CONCURRENCY)
+    }
+}
+
+/// ACP takeover timeout. `0` means "use default".
+pub fn clamp_acp_timeout_secs(value: u64) -> u64 {
+    if value == 0 {
+        DEFAULT_ACP_TIMEOUT_SECS
+    } else {
+        value.clamp(30, MAX_ACP_TIMEOUT_SECS)
     }
 }
 
@@ -822,6 +851,18 @@ pub struct ConfigPatch {
     pub subagent_timeout_secs: Option<u64>,
     #[serde(default)]
     pub subagent_max_concurrency: Option<usize>,
+    /// ACP takeover settings (`None` keeps the current value).
+    #[serde(default)]
+    pub acp_enabled: Option<bool>,
+    /// Command that starts the external ACP agent (stdio transport).
+    #[serde(default)]
+    pub acp_command: Option<String>,
+    /// Arguments for `acp_command`.
+    #[serde(default)]
+    pub acp_args: Option<Vec<String>>,
+    /// Hard timeout (seconds) for one ACP takeover round.
+    #[serde(default)]
+    pub acp_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1262,6 +1303,12 @@ pub struct SettingsView {
     pub subagent_max_depth: u32,
     pub subagent_timeout_secs: u64,
     pub subagent_max_concurrency: usize,
+    /// ACP takeover: master switch, the external agent's start command and its
+    /// arguments, plus the per-round timeout.
+    pub acp_enabled: bool,
+    pub acp_command: String,
+    pub acp_args: Vec<String>,
+    pub acp_timeout_secs: u64,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -1327,4 +1374,25 @@ pub struct SettingsPatch {
     pub subagent_timeout_secs: Option<u64>,
     #[serde(default)]
     pub subagent_max_concurrency: Option<usize>,
+    /// ACP takeover settings (`None` keeps the current value).
+    #[serde(default)]
+    pub acp_enabled: Option<bool>,
+    /// Command that starts the external ACP agent (stdio transport).
+    #[serde(default)]
+    pub acp_command: Option<String>,
+    /// Arguments for `acp_command`.
+    #[serde(default)]
+    pub acp_args: Option<Vec<String>>,
+    /// Hard timeout (seconds) for one ACP takeover round.
+    #[serde(default)]
+    pub acp_timeout_secs: Option<u64>,
+}
+
+/// Request body for the ACP takeover endpoint: hand the current task to an
+/// external ACP agent. `task` may be empty — the session then hands over its
+/// last real user request.
+#[derive(Debug, Deserialize)]
+pub struct AcpTakeoverRequest {
+    #[serde(default)]
+    pub task: String,
 }

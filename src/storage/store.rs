@@ -720,6 +720,30 @@ fn upsert_kv(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parse the stored `acp_args` value into an argument list.
+///
+/// Stored as a JSON array when it came from the settings panel; a plain
+/// whitespace-separated string is accepted too so the value can be edited by
+/// hand in SQLite without breaking the parser.
+fn parse_acp_args(raw: Option<&String>) -> Vec<String> {
+    let Some(raw) = raw else { return Vec::new() };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+        return items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+    }
+    trimmed
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // global config database
 // ---------------------------------------------------------------------------
@@ -1135,6 +1159,24 @@ impl GlobalDb {
             "INSERT OR IGNORE INTO config (key,value) VALUES ('subagent_max_concurrency',?1)",
             params![crate::protocol::DEFAULT_SUBAGENT_MAX_CONCURRENCY.to_string()],
         )?;
+        // ACP takeover: off by default; an empty command keeps it inert even
+        // when the switch is flipped.
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('acp_enabled',?1)",
+            params!["false"],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('acp_command',?1)",
+            params![""],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('acp_args',?1)",
+            params![""],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO config (key,value) VALUES ('acp_timeout_secs',?1)",
+            params![crate::protocol::DEFAULT_ACP_TIMEOUT_SECS.to_string()],
+        )?;
         // Auth is off by default so existing installs keep working unchanged.
         let auth = AuthConfig::default();
         let auth_kvs: Vec<(&str, String)> = vec![
@@ -1549,6 +1591,17 @@ impl GlobalDb {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_MAX_CONCURRENCY),
         );
+        out.acp_enabled = kv
+            .get("acp_enabled")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        out.acp_command = kv.get("acp_command").cloned().unwrap_or_default();
+        out.acp_args = parse_acp_args(kv.get("acp_args"));
+        out.acp_timeout_secs = crate::protocol::clamp_acp_timeout_secs(
+            kv.get("acp_timeout_secs")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(crate::protocol::DEFAULT_ACP_TIMEOUT_SECS),
+        );
         Ok(out)
     }
 
@@ -1654,6 +1707,17 @@ impl GlobalDb {
                 kv.get("subagent_max_concurrency")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_MAX_CONCURRENCY),
+            ),
+            acp_enabled: kv
+                .get("acp_enabled")
+                .map(|v| v == "true")
+                .unwrap_or(false),
+            acp_command: kv.get("acp_command").cloned().unwrap_or_default(),
+            acp_args: parse_acp_args(kv.get("acp_args")),
+            acp_timeout_secs: crate::protocol::clamp_acp_timeout_secs(
+                kv.get("acp_timeout_secs")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(crate::protocol::DEFAULT_ACP_TIMEOUT_SECS),
             ),
         })
     }

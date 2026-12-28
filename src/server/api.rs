@@ -28,8 +28,8 @@ use crate::auth::{self, AuthConfig, AuthRuntime, AuthView, Principal};
 use crate::context_stats;
 use crate::events::EventBus;
 use crate::protocol::{
-    AnswerRequest, AppConfig, ApproveRequest, ConfigPatch, ConfigView, CreateSessionRequest,
-    ForkSessionRequest, ModelView,
+    AcpTakeoverRequest, AnswerRequest, AppConfig, ApproveRequest, ConfigPatch, ConfigView,
+    CreateSessionRequest, ForkSessionRequest, ModelView,
     DEFAULT_COMPACTION_RETAIN_RATIO, DEFAULT_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STREAM_IDLE_TIMEOUT_SECS, ChunkQuery,
     CapabilityImportBody, CapabilityImportOneBody, CapabilityToggleBody, GrantBody, McpUpsertBody,
@@ -320,6 +320,10 @@ pub fn router(state: SharedState) -> Router {
             )),
         )
         .route("/api/sessions/{id}/cancel", axum::routing::post(post_cancel))
+        .route(
+            "/api/sessions/{id}/acp/takeover",
+            axum::routing::post(post_acp_takeover),
+        )
         .route("/api/sessions/{id}/approve", axum::routing::post(post_approve))
         .route("/api/sessions/{id}/answer", axum::routing::post(post_answer))
         .route("/api/sessions/{id}/export", get(export_session))
@@ -1438,6 +1442,22 @@ async fn put_config(
             &crate::protocol::clamp_subagent_concurrency(count).to_string(),
         )?;
     }
+    if let Some(value) = patch.acp_enabled {
+        state.global.set_config("acp_enabled", &value.to_string())?;
+    }
+    if let Some(command) = patch.acp_command {
+        state.global.set_config("acp_command", command.trim())?;
+    }
+    if let Some(args) = patch.acp_args {
+        let encoded = serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_string());
+        state.global.set_config("acp_args", &encoded)?;
+    }
+    if let Some(secs) = patch.acp_timeout_secs {
+        state.global.set_config(
+            "acp_timeout_secs",
+            &crate::protocol::clamp_acp_timeout_secs(secs).to_string(),
+        )?;
+    }
     refresh_config(&state).await?;
     Ok(Json(config_view(&state, &user.0).await?))
 }
@@ -1584,6 +1604,24 @@ async fn put_settings(
         kv.insert(
             "subagent_max_concurrency".to_string(),
             crate::protocol::clamp_subagent_concurrency(count).to_string(),
+        );
+    }
+    if let Some(value) = patch.acp_enabled {
+        kv.insert("acp_enabled".to_string(), value.to_string());
+    }
+    if let Some(command) = patch.acp_command {
+        kv.insert("acp_command".to_string(), command.trim().to_string());
+    }
+    if let Some(args) = patch.acp_args {
+        kv.insert(
+            "acp_args".to_string(),
+            serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_string()),
+        );
+    }
+    if let Some(secs) = patch.acp_timeout_secs {
+        kv.insert(
+            "acp_timeout_secs".to_string(),
+            crate::protocol::clamp_acp_timeout_secs(secs).to_string(),
         );
     }
     if let Some(embedding) = patch.embedding {
@@ -3387,6 +3425,58 @@ async fn post_cancel(
 ) -> Result<Json<Value>, ApiError> {
     let session = find_session(&state, &id, &user.0).await?;
     session.cancel().await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Hand the current task to an external ACP agent.
+///
+/// The takeover runs as a background task: it has its own child process, its
+/// own permission round-trips and its own lifetime. The session's `running`
+/// flag is held by `Session::acp_takeover`, so a second prompt (or a second
+/// takeover) is rejected while the external agent works.
+async fn post_acp_takeover(
+    State(state): State<SharedState>, user: CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<AcpTakeoverRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let session = find_session(&state, &id, &user.0).await?;
+    // The takeover needs the effective config of THIS identity (the ACP
+    // command is an admin-level setting; a regular user must not be able to
+    // point it at an arbitrary binary).
+    let cfg = state.effective_config_for(&user.0).await?;
+    if !cfg.acp_enabled {
+        return Err(ApiError::bad(anyhow!(
+            "ACP 接管未启用：请在设置中打开「ACP 接管」开关"
+        )));
+    }
+    if cfg.acp_command.trim().is_empty() {
+        return Err(ApiError::bad(anyhow!(
+            "ACP 接管未配置：请在设置中填写外部 agent 的启动命令"
+        )));
+    }
+    if session.is_running() {
+        return Err(ApiError::bad(anyhow!("该会话正在运行中，请先等待或点击中断")));
+    }
+    let task = req.task.trim().to_string();
+    let command = cfg.acp_command.clone();
+    let args = cfg.acp_args.clone();
+    let timeout_secs = cfg.acp_timeout_secs;
+    let runner = session.clone();
+    let handle = tokio::spawn(async move {
+        if let Err(err) = runner
+            .acp_takeover(task, command, args, timeout_secs)
+            .await
+        {
+            runner
+                .bus
+                .emit("error", json!({ "message": format!("{err:#}") }));
+            runner
+                .bus
+                .emit("status", json!({ "state": "idle", "text": "空闲" }));
+        }
+    });
+    // Same contract as `post_prompt`: `cancel()` can force-abort the task.
+    session.set_run_handle(handle).await;
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -443,6 +443,57 @@ function applyEvent(event) {
     case 'subagent_finished':
       finishSubagent(p);
       break;
+    // ── ACP takeover ──
+    // An external agent took over this session. Its output goes into the
+    // timeline as a separate 'acp' lane so it never mixes with the built-in
+    // agent's steps, and the handoff note lands as a normal note.
+    case 'acp_started': {
+      endThinking();
+      const who = p.title || p.agent || '外部 agent';
+      const ver = p.version ? ` ${p.version}` : '';
+      appendNote(`外部 ACP agent「${who}」${ver} 已接管本会话`, 'info');
+      tracePush('acp', { text: `${who} 接管会话`, state: 'live' }, 'acp-session');
+      break;
+    }
+    case 'acp_prompt':
+      tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-prompt');
+      break;
+    case 'acp_message':
+      tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-message');
+      break;
+    case 'acp_thought':
+      tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-thought');
+      break;
+    case 'acp_tool_start':
+      tracePush('tool', {
+        name: p.name || 'ACP 工具', args: p.args || {}, state: 'run', id: `acp-${p.id || ''}`,
+      }, `acp-tool-${p.id || ''}`);
+      break;
+    case 'acp_tool_update': {
+      const state = p.status === 'completed' ? 'ok' : (p.status === 'failed' ? 'err' : 'run');
+      tracePush('tool', {
+        name: p.name || 'ACP 工具', text: p.text || '', state, id: `acp-${p.id || ''}`,
+      }, `acp-tool-${p.id || ''}`);
+      break;
+    }
+    case 'acp_plan':
+      tracePush('acp', { text: `计划：${(p.entries || []).length} 项`, state: 'live' }, 'acp-plan');
+      break;
+    case 'acp_mode':
+      tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live' }, 'acp-mode');
+      break;
+    case 'acp_finished': {
+      const who = p.agent || '外部 agent';
+      appendNote(`外部 ACP agent「${who}」已完成接管（${p.stop_reason || 'end_turn'}），结果已并入本会话上下文`);
+      tracePush('acp', {
+        text: p.text || p.handoff || '', state: 'done',
+      }, 'acp-session');
+      break;
+    }
+    case 'acp_failed':
+      appendNote(p.message || 'ACP 接管失败', 'error');
+      tracePush('acp', { text: p.message || 'ACP 接管失败', state: 'err' }, 'acp-session');
+      break;
     case 'agents_loaded': {
       const skills = (p.skills || []).length;
       const mcpTools = (p.mcp_tools || []).length;

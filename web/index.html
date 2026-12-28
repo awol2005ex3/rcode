@@ -66,6 +66,7 @@
         <div class="top-actions">
           <select id="model-select" class="model-select" title="切换模型（下一次提问生效）"></select>
           <button id="btn-export" class="btn ghost" title="导出当前会话为 Markdown" disabled>导出</button>
+          <button id="btn-acp" class="btn ghost" title="把当前任务交给外部 ACP agent 接管；它的过程记入本会话时间线，结论并入本会话上下文" disabled>ACP 接管</button>
           <select id="role-select" class="role-select" title="切换角色（系统提示词预设）"></select>
           <button id="toggle-inspector" class="panel-toggle" title="切换面板" aria-label="切换面板">&#9881;</button>
           <button id="btn-cancel" class="btn danger" disabled>中断</button>
@@ -491,6 +492,24 @@
               <label class="field">
                 <span>并发上限<em>同时运行的子 agent 数量（进程级）</em></span>
                 <input id="cfg-subagent-concurrency" type="number" min="1" max="16" step="1" />
+              </label>
+            </div>
+            <label class="switch-row">
+              <input id="cfg-acp" type="checkbox" />
+              <span><strong>ACP 接管</strong><em>允许外部 ACP agent（stdio 子进程）接管当前会话：它的过程记入本会话时间线，结论并入本会话上下文，之后本会话可继续任务</em></span>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>ACP agent 启动命令<em>例如 claude-code-acp 或 gemini；Windows 上的 .cmd / npm shim 会自动经 cmd.exe 启动</em></span>
+                <input id="cfg-acp-command" type="text" placeholder="claude-code-acp" />
+              </label>
+              <label class="field">
+                <span>启动参数<em>空格分隔，按顺序传给上面的命令</em></span>
+                <input id="cfg-acp-args" type="text" placeholder="--acp" />
+              </label>
+              <label class="field">
+                <span>接管超时（秒）<em>单轮接管的硬上限</em></span>
+                <input id="cfg-acp-timeout" type="number" min="30" max="7200" step="30" />
               </label>
             </div>
             <div class="field" id="embedding-section">

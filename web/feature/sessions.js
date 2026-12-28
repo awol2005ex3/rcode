@@ -151,6 +151,16 @@ function renderSessions() {
   const current = S.sessions.find((s) => s.id === S.currentId);
   if (current) $('#session-title').textContent = current.title;
   $('#btn-export').disabled = !current;
+  // The takeover button only makes sense with a session and a configured
+  // external agent; the server rejects the call otherwise.
+  const acpBtn = $('#btn-acp');
+  if (acpBtn) {
+    const acpReady = !!(S.settings && S.settings.acp_enabled && (S.settings.acp_command || '').trim());
+    acpBtn.disabled = !current || !acpReady;
+    acpBtn.title = acpReady
+      ? '把当前任务交给外部 ACP agent 接管；它的过程记入本会话时间线，结论并入本会话上下文'
+      : 'ACP 接管未启用：请在设置中打开开关并填写启动命令';
+  }
   if (!S.groups.length) {
     list.innerHTML = '<div class="pane-empty">暂无工作区，请在设置中添加</div>';
     return;
@@ -449,4 +459,22 @@ function exportSession() {
   a.click();
   a.remove();
   appendNote('已开始导出会话 Markdown');
+}
+
+// Hand the current task to an external ACP agent. The takeover runs on the
+// server (it owns the child process and the permission round-trips); its
+// process shows up in this session's timeline and its conclusion is merged
+// into the session context so the built-in agent can carry on afterwards.
+async function acpTakeover() {
+  if (!S.currentId) return;
+  const task = $('#prompt')?.value || '';
+  try {
+    await api(`/api/sessions/${encodeURIComponent(S.currentId)}/acp/takeover`, {
+      method: 'POST',
+      body: JSON.stringify({ task }),
+    });
+    appendNote('已把任务交给外部 ACP agent 接管');
+  } catch (err) {
+    appendNote(`ACP 接管失败：${err.message}`, 'error');
+  }
 }

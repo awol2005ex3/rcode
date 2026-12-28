@@ -1250,6 +1250,265 @@ impl Session {
         self.cancel_requested.load(Ordering::SeqCst)
     }
 
+    // ---- ACP takeover (external agent takes over this session) ----
+
+    /// Hand the current task to an external ACP agent, let it work, then feed
+    /// its conclusion back so this session can carry on.
+    ///
+    /// The takeover runs as its own task rather than inside `do_run`: the
+    /// built-in agent is aborted first (invariant: only one writer per
+    /// workspace at a time), and the ACP round-trip has its own lifecycle
+    /// (child process, permission requests, cancellation).
+    ///
+    /// Two data paths meet here, and they are deliberately kept apart
+    /// (invariant 13):
+    ///   * the ACP agent's *process* lands in the `events` table, so the Web UI
+    ///     shows it in the same timeline as the built-in agent;
+    ///   * the ACP agent's *conclusion* lands in the `messages` table, so the
+    ///     built-in agent's next turn actually knows what happened.
+    pub async fn acp_takeover(
+        self: &Arc<Self>,
+        task: String,
+        command: String,
+        args: Vec<String>,
+        timeout_secs: u64,
+    ) -> Result<()> {
+        if self.running.swap(true, Ordering::SeqCst) {
+            bail!("该会话正在运行中，请先等待或点击中断");
+        }
+        let _guard = RunGuard(self.clone());
+        self.cancel_requested.store(false, Ordering::SeqCst);
+
+        let result = self.acp_takeover_inner(task, command, args, timeout_secs).await;
+
+        // Whatever happened, the session must not stay "running": the built-in
+        // agent may continue afterwards, and the UI must be able to send again.
+        if !self.bus.is_deleted() {
+            self.bus.emit(
+                "status",
+                json!({ "state": "idle", "text": "ACP 接管结束" }),
+            );
+        }
+        result
+    }
+
+    /// The actual takeover round-trip.
+    async fn acp_takeover_inner(
+        self: &Arc<Self>,
+        task: String,
+        command: String,
+        args: Vec<String>,
+        timeout_secs: u64,
+    ) -> Result<()> {
+        // Stop the built-in agent first: two agents writing the same workspace
+        // would race on the diff snapshots and the approval gate.
+        {
+            let mut guard = self.agent.lock().await;
+            if let Some(agent) = guard.take() {
+                agent.abort();
+                let _ = self.store.save_messages(&self.meta.id, &agent.state().messages);
+            }
+        }
+
+        let workspace = self.workspace_path.clone();
+        let timeout = Duration::from_secs(timeout_secs.max(30));
+
+        self.bus.emit(
+            "status",
+            json!({
+                "state": "running",
+                "text": format!("正在启动外部 ACP agent（{command}）…"),
+            }),
+        );
+
+        let (client, agent_info) = crate::agent::acp::Client::start(
+            &command,
+            &args,
+            &workspace,
+            timeout,
+        )
+        .await
+        .map_err(|e| anyhow!("启动外部 ACP agent 失败：{e}"))?;
+
+        self.bus.emit(
+            "acp_started",
+            json!({
+                "agent": agent_info.name,
+                "title": agent_info.title,
+                "version": agent_info.version,
+                "command": command,
+            }),
+        );
+
+        let session_id = client
+            .new_session(&workspace, timeout)
+            .await
+            .map_err(|e| anyhow!("ACP session/new 失败：{e}"))?;
+
+        // The task handed over: the last real user request from this
+        // transcript, so the external agent continues the conversation rather
+        // than starting from scratch.
+        let task = if task.trim().is_empty() {
+            self.last_user_request().await.unwrap_or_else(|| {
+                "请接手当前会话未完成的任务，先了解现状再继续。".to_string()
+            })
+        } else {
+            task
+        };
+
+        self.bus.emit(
+            "acp_prompt",
+            json!({ "text": task }),
+        );
+
+        // Shared state for the callback closures: the external agent's streamed
+        // text is accumulated so the handoff can carry its conclusion. A plain
+        // std mutex: the callback is sync, and the critical section is a
+        // string append — never long enough to justify blocking the executor.
+        let collected = Arc::new(std::sync::Mutex::new(String::new()));
+        let collected_for_update = collected.clone();
+        // Each closure gets its own handle: `FnMut` closures are called more
+        // than once, so a captured `Arc` must not be moved into either.
+        let bus_for_update = self.bus.clone();
+        let bus_for_inbound = self.bus.clone();
+        let approvals = self.approvals.clone();
+        let ws = workspace.clone();
+
+        let outcome = client
+            .prompt(
+                &session_id,
+                &task,
+                timeout,
+                move |update| {
+                    // `session/update` → rcode events on the original bus.
+                    let update_obj = update.get("update").cloned().unwrap_or(update.clone());
+                    crate::agent::acp::translate_update(&bus_for_update, &update_obj);
+                    // Keep the agent's own words for the handoff summary.
+                    if let Some(text) = update_obj
+                        .get("content")
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(mut guard) = collected_for_update.lock() {
+                            guard.push_str(text);
+                            if guard.len() > 64 * 1024 {
+                                guard.truncate(64 * 1024);
+                            }
+                        }
+                    }
+                },
+                move |inbound| {
+                    let approvals = approvals.clone();
+                    let ws = ws.clone();
+                    let bus = bus_for_inbound.clone();
+                    Box::pin(async move {
+                        let id = match &inbound {
+                            crate::agent::acp::Inbound::Update(_) => Value::Null,
+                            crate::agent::acp::Inbound::Permission { id, .. }
+                            | crate::agent::acp::Inbound::ReadTextFile { id, .. }
+                            | crate::agent::acp::Inbound::WriteTextFile { id, .. }
+                            | crate::agent::acp::Inbound::Unsupported { id, .. } => id.clone(),
+                        };
+                        let result = match inbound {
+                            crate::agent::acp::Inbound::Update(_) => Value::Null,
+                            crate::agent::acp::Inbound::Permission { params, .. } => {
+                                crate::agent::acp::handle_permission(&params, &approvals, &bus).await
+                            }
+                            crate::agent::acp::Inbound::ReadTextFile { params, .. } => {
+                                crate::agent::acp::handle_read_text_file(&params, &ws).await
+                            }
+                            crate::agent::acp::Inbound::WriteTextFile { params, .. } => {
+                                crate::agent::acp::handle_write_text_file(&params, &ws).await
+                            }
+                            crate::agent::acp::Inbound::Unsupported { method, .. } => json!({
+                                "error": { "code": -32601, "message": format!("rcode 不支持 ACP 方法 {method}") }
+                            }),
+                        };
+                        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                    })
+                },
+            )
+            .await;
+
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.bus.emit(
+                    "acp_failed",
+                    json!({ "message": format!("ACP 接管失败：{err}") }),
+                );
+                return Err(anyhow!("ACP 接管失败：{err}"));
+            }
+        };
+
+        // Prefer the streamed text; fall back to the result payload.
+        let mut text = collected
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            text = outcome.text.clone();
+        }
+        let mut outcome = outcome;
+        outcome.text = text;
+
+        let handoff = crate::agent::acp::build_handoff(&agent_info, &outcome);
+
+        // Feed the conclusion into the model context: append it to the
+        // transcript so the next `build_agent()` picks it up (invariant 13 —
+        // the `messages` table is the model's context, the `events` table is
+        // only for replay).
+        self.append_handoff_to_context(&handoff).await?;
+
+        self.bus.emit(
+            "acp_finished",
+            json!({
+                "agent": agent_info.name,
+                "stop_reason": outcome.stop_reason,
+                "text": outcome.text,
+                "handoff": handoff,
+            }),
+        );
+        Ok(())
+    }
+
+    /// The last real user request in this transcript, used as the task handed
+    /// to the external agent when the caller did not supply one.
+    async fn last_user_request(&self) -> Option<String> {
+        let messages = self.store.read_messages(&self.meta.id).ok()?;
+        for message in messages.iter().rev() {
+            if let AgentMessage::User(user) = message {
+                if let Some(text) = user.content.as_text() {
+                    let trimmed = text.trim();
+                    // Skip the injected memory-recall reminder.
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("以下是与本次任务相关的历史记忆")
+                    {
+                        continue;
+                    }
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Append the ACP handoff note to the persisted transcript so the
+    /// built-in agent continues with knowledge of what the external agent did.
+    async fn append_handoff_to_context(&self, handoff: &str) -> Result<()> {
+        // Drop the cached Agent FIRST: `invalidate()` persists the Agent's
+        // in-memory transcript, which would overwrite the handoff row we are
+        // about to write. Invalidating first, then writing, keeps the order
+        // right (old transcript → handoff appended).
+        self.invalidate().await;
+        let mut messages = self.store.read_messages(&self.meta.id)?;
+        messages.push(AgentMessage::User(UserMessage::new(
+            UserContent::Text(handoff.to_string()),
+            now_ms(),
+        )));
+        self.store.save_messages(&self.meta.id, &messages)?;
+        Ok(())
+    }
 }
 
 /// Build the non-faux provider used both by `build_agent` and by the

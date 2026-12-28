@@ -22,6 +22,14 @@ const EVENT_KINDS = [
   // child session. Both kinds must be listed here or the SSE subscription
   // never forwards them.
   'subagent_started', 'subagent_finished',
+  // ACP takeover: an external agent works on this session. Its process lands
+  // in the same event stream, so the timeline shows it next to the built-in
+  // agent's steps. `acp_prompt` is the handed-over task, `acp_message` /
+  // `acp_thought` the agent's output, `acp_tool_*` its tool calls, and
+  // `acp_started` / `acp_finished` / `acp_failed` the boundaries.
+  'acp_started', 'acp_prompt', 'acp_message', 'acp_thought',
+  'acp_tool_start', 'acp_tool_update', 'acp_plan', 'acp_mode',
+  'acp_finished', 'acp_failed',
 ];
 
 const EMPTY_HTML = `
@@ -226,6 +234,9 @@ const TRACE_KIND = {
   tool:      { label: '工具',   cls: 'tool' },
   context:   { label: '上下文', cls: 'context' },
   memory:    { label: '记忆',   cls: 'memory' },
+  // An external ACP agent took over this session: its output and tool calls
+  // are shown as a separate lane so they never mix with the built-in agent.
+  acp:       { label: 'ACP',    cls: 'acp' },
 };
 
 /// Append a new trace entry (or update an existing one addressed by `key`).

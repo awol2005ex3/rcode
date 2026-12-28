@@ -228,6 +228,7 @@ function bindUI() {
   $('#btn-cancel').onclick = cancelRun;
   bindImageAttach();
   $('#btn-export').onclick = exportSession;
+  $('#btn-acp').onclick = acpTakeover;
   $('#btn-settings').onclick = openSettings;
   $('#btn-theme').onclick = toggleTheme;
   // Sync the toggle glyph/title with the theme the head script already applied.
@@ -531,6 +532,11 @@ async function init() {
   try { await loadPlugins(); } catch (err) { console.warn('插件初始化失败：', err); }
   try {
     await loadConfig();
+    // The ACP takeover button's enabled state depends on admin settings, so
+    // read them before the session list renders (renderSessions reads
+    // S.settings). The endpoint is readable by every identity; only writing
+    // is admin-only.
+    try { S.settings = await api('/api/settings'); } catch (_) { S.settings = null; }
     await loadSessions();
     // Every identity, including a first-time CAS user, gets a default session.
     // create_session pins regular users to their locked /tmp/<user>/workspace
