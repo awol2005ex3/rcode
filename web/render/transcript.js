@@ -451,7 +451,9 @@ function applyEvent(event) {
       endThinking();
       const who = p.title || p.agent || '外部 agent';
       const ver = p.version ? ` ${p.version}` : '';
-      appendNote(`外部 ACP agent「${who}」${ver} 已接管本会话`, 'info');
+      const detail = [p.model ? `模型 ${p.model}` : '', p.effort ? `思考 ${p.effort}` : '']
+        .filter(Boolean).join(' · ');
+      appendNote(`外部 ACP agent「${who}」${ver}${detail ? `（${detail}）` : ''} 已接管本会话`, 'info');
       tracePush('acp', { text: `${who} 接管会话`, state: 'live' }, 'acp-session');
       break;
     }
@@ -483,7 +485,7 @@ function applyEvent(event) {
       tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live' }, 'acp-mode');
       break;
     case 'acp_finished': {
-      const who = p.agent || '外部 agent';
+      const who = p.title || p.agent || '外部 agent';
       appendNote(`外部 ACP agent「${who}」已完成接管（${p.stop_reason || 'end_turn'}），结果已并入本会话上下文`);
       tracePush('acp', {
         text: p.text || p.handoff || '', state: 'done',

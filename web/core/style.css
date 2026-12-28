@@ -291,10 +291,11 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .top-actions .btn, .top-actions select { height: 28px; padding-top: 0; padding-bottom: 0; }
 /* Theme switch: ☀ in dark mode (go light), ☾ in light mode (go dark). */
 .theme-btn { width: 28px; padding: 0; display: grid; place-items: center; font-size: 13px; line-height: 1; }
-.model-select, .role-select { font: 11px var(--mono); color: var(--text); border: 1px solid var(--border); background: var(--panel-2); padding: 0 8px; border-radius: 6px; height: 28px; }
+.model-select, .role-select, .acp-select { font: 11px var(--mono); color: var(--text); border: 1px solid var(--border); background: var(--panel-2); padding: 0 8px; border-radius: 6px; height: 28px; }
 .model-select { max-width: 230px; }
 .role-select { max-width: 170px; }
-.model-select:focus, .role-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.acp-select { max-width: 160px; }
+.model-select:focus, .role-select:focus, .acp-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
 /* Mobile panel toggle buttons (hidden on desktop, shown on small screens). */
 .panel-toggle { display: none; width: 28px; height: 28px; padding: 0; border: 1px solid var(--border);

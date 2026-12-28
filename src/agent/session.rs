@@ -1269,9 +1269,7 @@ impl Session {
     pub async fn acp_takeover(
         self: &Arc<Self>,
         task: String,
-        command: String,
-        args: Vec<String>,
-        timeout_secs: u64,
+        agent: crate::protocol::AcpAgentConfig,
     ) -> Result<()> {
         if self.running.swap(true, Ordering::SeqCst) {
             bail!("该会话正在运行中，请先等待或点击中断");
@@ -1279,7 +1277,7 @@ impl Session {
         let _guard = RunGuard(self.clone());
         self.cancel_requested.store(false, Ordering::SeqCst);
 
-        let result = self.acp_takeover_inner(task, command, args, timeout_secs).await;
+        let result = self.acp_takeover_inner(task, agent).await;
 
         // Whatever happened, the session must not stay "running": the built-in
         // agent may continue afterwards, and the UI must be able to send again.
@@ -1296,9 +1294,7 @@ impl Session {
     async fn acp_takeover_inner(
         self: &Arc<Self>,
         task: String,
-        command: String,
-        args: Vec<String>,
-        timeout_secs: u64,
+        agent: crate::protocol::AcpAgentConfig,
     ) -> Result<()> {
         // Stop the built-in agent first: two agents writing the same workspace
         // would race on the diff snapshots and the approval gate.
@@ -1311,13 +1307,24 @@ impl Session {
         }
 
         let workspace = self.workspace_path.clone();
-        let timeout = Duration::from_secs(timeout_secs.max(30));
+        let command = agent.command.clone();
+        let args = crate::agent::acp::expand_agent_args(&agent);
+        let env = crate::agent::acp::expand_agent_env(&agent);
+        let mode = agent.mode.clone();
+        let timeout = Duration::from_secs(
+            crate::agent::acp::agent_timeout_secs(&agent).max(30),
+        );
 
+        let label = if agent.name.trim().is_empty() {
+            command.clone()
+        } else {
+            agent.name.clone()
+        };
         self.bus.emit(
             "status",
             json!({
                 "state": "running",
-                "text": format!("正在启动外部 ACP agent（{command}）…"),
+                "text": format!("正在启动外部 ACP agent「{label}」…"),
             }),
         );
 
@@ -1326,22 +1333,30 @@ impl Session {
             &args,
             &workspace,
             timeout,
+            &env,
         )
         .await
-        .map_err(|e| anyhow!("启动外部 ACP agent 失败：{e}"))?;
+        .map_err(|e| anyhow!("启动外部 ACP agent「{label}」失败：{e}"))?;
 
+        // Never echo env values (they can carry API keys); only the profile
+        // label and the non-secret model / effort / mode identifiers go into
+        // the event stream.
         self.bus.emit(
             "acp_started",
             json!({
                 "agent": agent_info.name,
-                "title": agent_info.title,
+                "title": label,
                 "version": agent_info.version,
                 "command": command,
+                "args": args,
+                "model": agent.model,
+                "effort": agent.effort,
+                "mode": mode,
             }),
         );
 
         let session_id = client
-            .new_session(&workspace, timeout)
+            .new_session(&workspace, timeout, &mode)
             .await
             .map_err(|e| anyhow!("ACP session/new 失败：{e}"))?;
 
@@ -1424,7 +1439,14 @@ impl Session {
                                 "error": { "code": -32601, "message": format!("rcode 不支持 ACP 方法 {method}") }
                             }),
                         };
-                        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                        // `result` carries either a JSON-RPC `error` object
+                        // (from fs path validation / unsupported methods) or
+                        // an ACP `result` payload — put it in the right slot.
+                        if let Some(err) = result.get("error") {
+                            json!({ "jsonrpc": "2.0", "id": id, "error": err })
+                        } else {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                        }
                     })
                 },
             )
@@ -1464,6 +1486,7 @@ impl Session {
             "acp_finished",
             json!({
                 "agent": agent_info.name,
+                "title": label,
                 "stop_reason": outcome.stop_reason,
                 "text": outcome.text,
                 "handoff": handoff,

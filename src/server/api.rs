@@ -1291,6 +1291,65 @@ async fn refresh_config(state: &SharedState) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Apply ACP switches / legacy single-agent fields to the multi-agent config.
+/// Used by `/api/config` (topbar switch) and by `/api/settings` when an older
+/// client sends only `acp_command` / `acp_args`.
+fn apply_acp_patch(
+    cfg: &mut crate::protocol::AcpConfig,
+    active_agent: Option<String>,
+    enabled: Option<bool>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    timeout_secs: Option<u64>,
+) -> Result<(), String> {
+    if let Some(id) = active_agent {
+        if !cfg.agents.iter().any(|a| a.id == id) {
+            return Err(format!("未知的 ACP agent：{id}"));
+        }
+        cfg.active_agent = id;
+    }
+    if let Some(value) = enabled {
+        cfg.enabled = value;
+    }
+    if command.is_some() || args.is_some() || timeout_secs.is_some() {
+        let agent = cfg.active_mut().ok_or_else(|| "ACP agent 列表为空".to_string())?;
+        if let Some(command) = command {
+            agent.command = command.trim().to_string();
+        }
+        if let Some(args) = args {
+            agent.args = args;
+        }
+        if let Some(secs) = timeout_secs {
+            agent.timeout_secs = crate::protocol::clamp_acp_timeout_secs(secs);
+        }
+    }
+    cfg.normalize();
+    Ok(())
+}
+
+/// KV entries for the whole ACP config, including the mirrored legacy keys.
+fn acp_kv_entries(cfg: &crate::protocol::AcpConfig) -> Result<Vec<(String, String)>, String> {
+    let mut out = vec![
+        (
+            "acp_config".to_string(),
+            serde_json::to_string(cfg).map_err(|e| e.to_string())?,
+        ),
+        ("acp_enabled".to_string(), cfg.enabled.to_string()),
+    ];
+    if let Some(active) = cfg.active() {
+        out.push(("acp_command".to_string(), active.command.trim().to_string()));
+        out.push((
+            "acp_args".to_string(),
+            serde_json::to_string(&active.args).unwrap_or_else(|_| "[]".to_string()),
+        ));
+        out.push((
+            "acp_timeout_secs".to_string(),
+            crate::protocol::clamp_acp_timeout_secs(active.timeout_secs).to_string(),
+        ));
+    }
+    Ok(out)
+}
+
 async fn config_view(state: &SharedState, user: &Principal) -> Result<ConfigView, ApiError> {
     let cfg = state.effective_config_for(user).await?;
     let (admin_model_id, _) = state.global.active_ids()?;
@@ -1442,21 +1501,23 @@ async fn put_config(
             &crate::protocol::clamp_subagent_concurrency(count).to_string(),
         )?;
     }
-    if let Some(value) = patch.acp_enabled {
-        state.global.set_config("acp_enabled", &value.to_string())?;
-    }
-    if let Some(command) = patch.acp_command {
-        state.global.set_config("acp_command", command.trim())?;
-    }
-    if let Some(args) = patch.acp_args {
-        let encoded = serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_string());
-        state.global.set_config("acp_args", &encoded)?;
-    }
-    if let Some(secs) = patch.acp_timeout_secs {
-        state.global.set_config(
-            "acp_timeout_secs",
-            &crate::protocol::clamp_acp_timeout_secs(secs).to_string(),
-        )?;
+    if patch.acp_enabled.is_some()
+        || patch.acp_command.is_some()
+        || patch.acp_args.is_some()
+        || patch.acp_timeout_secs.is_some()
+        || patch.acp_active_agent.is_some()
+    {
+        let mut acp = state.global.settings_view()?.acp_config;
+        apply_acp_patch(
+            &mut acp,
+            patch.acp_active_agent,
+            patch.acp_enabled,
+            patch.acp_command,
+            patch.acp_args,
+            patch.acp_timeout_secs,
+        )
+        .map_err(|e| ApiError::bad(anyhow!(e)))?;
+        state.global.set_acp_config(&acp)?;
     }
     refresh_config(&state).await?;
     Ok(Json(config_view(&state, &user.0).await?))
@@ -1606,23 +1667,39 @@ async fn put_settings(
             crate::protocol::clamp_subagent_concurrency(count).to_string(),
         );
     }
-    if let Some(value) = patch.acp_enabled {
-        kv.insert("acp_enabled".to_string(), value.to_string());
-    }
-    if let Some(command) = patch.acp_command {
-        kv.insert("acp_command".to_string(), command.trim().to_string());
-    }
-    if let Some(args) = patch.acp_args {
-        kv.insert(
-            "acp_args".to_string(),
-            serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_string()),
-        );
-    }
-    if let Some(secs) = patch.acp_timeout_secs {
-        kv.insert(
-            "acp_timeout_secs".to_string(),
-            crate::protocol::clamp_acp_timeout_secs(secs).to_string(),
-        );
+    // When `acp_config` is present it is authoritative: legacy `acp_*` fields
+    // from a GET→PUT round-trip must not clobber the active profile.
+    let acp = match patch.acp_config {
+        Some(mut acp) => {
+            if let Some(id) = patch.acp_active_agent {
+                if !acp.agents.iter().any(|a| a.id == id) {
+                    return Err(ApiError::bad(anyhow!("未知的 ACP agent：{id}")));
+                }
+                acp.active_agent = id;
+            }
+            acp.normalize();
+            acp
+        }
+        None => {
+            let mut acp = state
+                .global
+                .settings_view()
+                .map(|v| v.acp_config)
+                .unwrap_or_default();
+            apply_acp_patch(
+                &mut acp,
+                patch.acp_active_agent,
+                patch.acp_enabled,
+                patch.acp_command,
+                patch.acp_args,
+                patch.acp_timeout_secs,
+            )
+            .map_err(|e| ApiError::bad(anyhow!(e)))?;
+            acp
+        }
+    };
+    for (key, value) in acp_kv_entries(&acp).map_err(|e| ApiError::bad(anyhow!(e)))? {
+        kv.insert(key, value);
     }
     if let Some(embedding) = patch.embedding {
         match serde_json::to_string(&embedding) {
@@ -3444,29 +3521,24 @@ async fn post_acp_takeover(
     // command is an admin-level setting; a regular user must not be able to
     // point it at an arbitrary binary).
     let cfg = state.effective_config_for(&user.0).await?;
+    let agent = cfg.acp_config.active().cloned().unwrap_or_default();
     if !cfg.acp_enabled {
         return Err(ApiError::bad(anyhow!(
             "ACP 接管未启用：请在设置中打开「ACP 接管」开关"
         )));
     }
-    if cfg.acp_command.trim().is_empty() {
+    if agent.command.trim().is_empty() {
         return Err(ApiError::bad(anyhow!(
-            "ACP 接管未配置：请在设置中填写外部 agent 的启动命令"
+            "ACP 接管未配置：请为当前 ACP agent 填写启动命令"
         )));
     }
     if session.is_running() {
         return Err(ApiError::bad(anyhow!("该会话正在运行中，请先等待或点击中断")));
     }
     let task = req.task.trim().to_string();
-    let command = cfg.acp_command.clone();
-    let args = cfg.acp_args.clone();
-    let timeout_secs = cfg.acp_timeout_secs;
     let runner = session.clone();
     let handle = tokio::spawn(async move {
-        if let Err(err) = runner
-            .acp_takeover(task, command, args, timeout_secs)
-            .await
-        {
+        if let Err(err) = runner.acp_takeover(task, agent).await {
             runner
                 .bus
                 .emit("error", json!({ "message": format!("{err:#}") }));

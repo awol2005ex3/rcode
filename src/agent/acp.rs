@@ -31,7 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::events::{SharedApprovals, SharedBus};
-use crate::protocol::now_ms;
+use crate::protocol::{AcpAgentConfig, now_ms};
 
 /// ACP 协议版本（v1 稳定版）。
 const PROTOCOL_VERSION: u32 = 1;
@@ -110,17 +110,21 @@ pub struct TakeoverOutcome {
 
 impl Client {
     /// 启动外部 ACP agent 子进程并完成 `initialize` 握手。
+    ///
+    /// `env` 是附加到子进程的环境变量（如 `ANTHROPIC_MODEL` / 思考强度），
+    /// 顶层环境变量仍由子进程继承。
     pub async fn start(
         command: &str,
         args: &[String],
         cwd: &Path,
         timeout: Duration,
+        env: &[(String, String)],
     ) -> Result<(Arc<Self>, AgentInfo), String> {
         let command = command.trim();
         if command.is_empty() {
             return Err("ACP agent 启动命令为空".to_string());
         }
-        let mut child = build_process(command, args, cwd)
+        let mut child = build_process(command, args, cwd, env)
             .spawn()
             .map_err(|e| format!("启动 ACP agent `{command}` 失败：{e}"))?;
         let mut stdin = child
@@ -153,7 +157,9 @@ impl Client {
                 tokio::select! {
                     call = rx.recv() => {
                         let Some(call) = call else { break };
+                        // ACP stdio transport is newline-delimited JSON-RPC.
                         if stdin.write_all(call.payload.as_bytes()).await.is_err()
+                            || stdin.write_all(b"\n").await.is_err()
                             || stdin.flush().await.is_err()
                         {
                             break;
@@ -243,7 +249,15 @@ impl Client {
     }
 
     /// `session/new`：在给定工作目录开一个外部会话。
-    pub async fn new_session(&self, cwd: &Path, timeout: Duration) -> Result<String, String> {
+    ///
+    /// `mode` 非空时再调用协议标准的 `session/set_mode`；不支持该方法的
+    /// agent 只记警告，不中断接管。
+    pub async fn new_session(
+        &self,
+        cwd: &Path,
+        timeout: Duration,
+        mode: &str,
+    ) -> Result<String, String> {
         let result = self
             .request(
                 "session/new",
@@ -251,11 +265,25 @@ impl Client {
                 timeout,
             )
             .await?;
-        result
+        let session_id = result
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| "ACP agent 没有返回 sessionId".to_string())
+            .ok_or_else(|| "ACP agent 没有返回 sessionId".to_string())?;
+        let mode = mode.trim();
+        if !mode.is_empty() {
+            if let Err(err) = self
+                .request(
+                    "session/set_mode",
+                    json!({ "sessionId": session_id, "modeId": mode }),
+                    timeout,
+                )
+                .await
+            {
+                tracing::warn!("ACP session/set_mode({mode}) 失败（agent 可能不支持）：{err}");
+            }
+        }
+        Ok(session_id)
     }
 
     /// `session/prompt`：发一轮用户消息，等外部 agent 跑完这一轮。
@@ -438,9 +466,80 @@ fn dispatch_incoming(
     let _ = sender.send(answer);
 }
 
+/// 展开 `{model}` / `{effort}` 占位符。占位符对应的值为空时返回 `None`，
+/// 调用方据此丢弃该参数或环境变量，而不是给 agent 传一个空值。
+fn expand_placeholders(template: &str, agent: &AcpAgentConfig) -> Option<String> {
+    let model = agent.model.trim();
+    let effort = agent.effort.trim();
+    if template.contains("{model}") && model.is_empty() {
+        return None;
+    }
+    if template.contains("{effort}") && effort.is_empty() {
+        return None;
+    }
+    Some(template.replace("{model}", model).replace("{effort}", effort))
+}
+
+/// 按当前 profile 的 model / 思考程度展开启动参数。
+///
+/// 占位符为空时丢弃该项，并顺带丢弃它前面那个「等待取值的选项 flag」
+/// （如 `["--effort", "{effort}"]` → `[]`），避免给 agent 传悬空 flag。
+pub fn expand_agent_args(agent: &AcpAgentConfig) -> Vec<String> {
+    let mut out = Vec::with_capacity(agent.args.len());
+    for arg in &agent.args {
+        match expand_placeholders(arg, agent) {
+            Some(value) => out.push(value),
+            None => {
+                if let Some(prev) = out.last() {
+                    let is_flag = prev.starts_with('-')
+                        && !prev.contains('=')
+                        && !prev.contains("{model}")
+                        && !prev.contains("{effort}");
+                    if is_flag {
+                        out.pop();
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 按当前 profile 的 model / 思考程度展开额外环境变量（`KEY=VALUE` 行）。
+/// 空行与 `#` 注释行忽略；值里的 `=` 原样保留。
+pub fn expand_agent_env(agent: &AcpAgentConfig) -> Vec<(String, String)> {
+    agent
+        .env
+        .iter()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            let value = expand_placeholders(value.trim(), agent)?;
+            Some((key.to_string(), value))
+        })
+        .collect()
+}
+
+/// 当前 profile 的单轮超时：0 表示使用全局默认。
+pub fn agent_timeout_secs(agent: &AcpAgentConfig) -> u64 {
+    crate::protocol::clamp_acp_timeout_secs(agent.timeout_secs)
+}
+
 /// 启动外部 agent 进程。Windows 上的 `.cmd` / `.bat` shim（npm/npx/uvx）必须
 /// 经 `cmd.exe /C`，CreateProcess 不能直接执行它们——与 `agent/mcp.rs` 同理。
-fn build_process(command: &str, args: &[String], cwd: &Path) -> tokio::process::Command {
+fn build_process(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+) -> tokio::process::Command {
     #[cfg(windows)]
     let mut cmd = {
         let lower = command.to_ascii_lowercase();
@@ -465,6 +564,9 @@ fn build_process(command: &str, args: &[String], cwd: &Path) -> tokio::process::
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -812,4 +914,48 @@ pub fn build_handoff(agent: &AgentInfo, outcome: &TakeoverOutcome) -> String {
 /// 外部 agent 的工作目录：始终是会话自己的工作区（不变量 18）。
 pub fn session_workspace(session_workspace: &Path) -> PathBuf {
     session_workspace.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholders_expand_and_empty_values_drop_entries() {
+        let mut agent = AcpAgentConfig {
+            command: "claude-code-acp".into(),
+            args: vec!["--model".into(), "{model}".into(), "--effort".into(), "{effort}".into()],
+            model: "claude-sonnet-4-5".into(),
+            effort: "high".into(),
+            env: vec![
+                "ANTHROPIC_MODEL={model}".into(),
+                "CLAUDE_CODE_EFFORT_LEVEL={effort}".into(),
+                "# comment".into(),
+                "TOKEN=a=b".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            expand_agent_args(&agent),
+            vec!["--model", "claude-sonnet-4-5", "--effort", "high"]
+        );
+        assert_eq!(
+            expand_agent_env(&agent),
+            vec![
+                ("ANTHROPIC_MODEL".into(), "claude-sonnet-4-5".into()),
+                ("CLAUDE_CODE_EFFORT_LEVEL".into(), "high".into()),
+                ("TOKEN".into(), "a=b".into()),
+            ]
+        );
+        // No effort selected: drop the effort flag and env var, keep the rest.
+        agent.effort.clear();
+        assert_eq!(expand_agent_args(&agent), vec!["--model", "claude-sonnet-4-5"]);
+        assert_eq!(
+            expand_agent_env(&agent),
+            vec![
+                ("ANTHROPIC_MODEL".into(), "claude-sonnet-4-5".into()),
+                ("TOKEN".into(), "a=b".into()),
+            ]
+        );
+    }
 }

@@ -191,6 +191,35 @@ fn embedding_config_from_kv(kv: &HashMap<String, String>) -> crate::protocol::Em
     }
 }
 
+/// Read the multi-agent ACP config from the global `config` KV table.
+/// On a DB written by the old single-agent version, seed one profile from
+/// `acp_command` / `acp_args` / `acp_timeout_secs` so existing installs upgrade
+/// without losing their config.
+fn acp_config_from_kv(kv: &HashMap<String, String>) -> crate::protocol::AcpConfig {
+    let enabled = kv
+        .get("acp_enabled")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let mut cfg = match kv.get("acp_config") {
+        Some(raw) => serde_json::from_str::<crate::protocol::AcpConfig>(raw).unwrap_or_default(),
+        None => {
+            let mut cfg = crate::protocol::AcpConfig::default();
+            if let Some(agent) = cfg.agents.first_mut() {
+                agent.command = kv.get("acp_command").cloned().unwrap_or_default();
+                agent.args = parse_acp_args(kv.get("acp_args"));
+                agent.timeout_secs = kv
+                    .get("acp_timeout_secs")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+            }
+            cfg
+        }
+    };
+    cfg.enabled = enabled;
+    cfg.normalize();
+    cfg
+}
+
 /// Serialise an f32 slice to little-endian bytes for the `embedding` BLOB.
 fn f32s_to_blob(vec: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(vec.len() * 4);
@@ -1418,6 +1447,23 @@ impl GlobalDb {
         Ok(())
     }
 
+    /// Persist the whole ACP profile list and mirror the active profile into
+    /// the legacy `acp_*` keys so mixed-version readers stay consistent.
+    pub fn set_acp_config(&self, cfg: &crate::protocol::AcpConfig) -> Result<()> {
+        let encoded = serde_json::to_string(cfg)?;
+        self.set_config("acp_config", &encoded)?;
+        self.set_config("acp_enabled", &cfg.enabled.to_string())?;
+        if let Some(active) = cfg.active() {
+            self.set_config("acp_command", active.command.trim())?;
+            self.set_config("acp_args", &serde_json::to_string(&active.args)?)?;
+            self.set_config(
+                "acp_timeout_secs",
+                &crate::protocol::clamp_acp_timeout_secs(active.timeout_secs).to_string(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Validated model/role forced on regular CAS users. Deleted ids fall back
     /// to the admin's active ids so a settings edit can never leave a user
     /// with an unresolvable profile.
@@ -1591,17 +1637,17 @@ impl GlobalDb {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_MAX_CONCURRENCY),
         );
-        out.acp_enabled = kv
-            .get("acp_enabled")
-            .map(|v| v == "true")
-            .unwrap_or(false);
-        out.acp_command = kv.get("acp_command").cloned().unwrap_or_default();
-        out.acp_args = parse_acp_args(kv.get("acp_args"));
+        let acp = acp_config_from_kv(&kv);
+        out.acp_enabled = acp.enabled;
+        out.acp_command = acp.active().map(|a| a.command.clone()).unwrap_or_default();
+        out.acp_args = acp
+            .active()
+            .map(|a| a.args.clone())
+            .unwrap_or_default();
         out.acp_timeout_secs = crate::protocol::clamp_acp_timeout_secs(
-            kv.get("acp_timeout_secs")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(crate::protocol::DEFAULT_ACP_TIMEOUT_SECS),
+            acp.active().map(|a| a.timeout_secs).unwrap_or(0),
         );
+        out.acp_config = acp;
         Ok(out)
     }
 
@@ -1629,6 +1675,7 @@ impl GlobalDb {
         let (active_model_id, active_workspace_id) = self.active_ids()?;
         let (user_model_id, user_role_id) = self.user_default_ids()?;
         let tiered = tiered_compaction_from_kv(&kv);
+        let acp = acp_config_from_kv(&kv);
         Ok(crate::protocol::SettingsView {
             models: self.models()?.iter().map(ModelView::from_config).collect(),
             workspaces: self.workspaces()?,
@@ -1708,17 +1755,13 @@ impl GlobalDb {
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(crate::protocol::DEFAULT_SUBAGENT_MAX_CONCURRENCY),
             ),
-            acp_enabled: kv
-                .get("acp_enabled")
-                .map(|v| v == "true")
-                .unwrap_or(false),
-            acp_command: kv.get("acp_command").cloned().unwrap_or_default(),
-            acp_args: parse_acp_args(kv.get("acp_args")),
+            acp_enabled: acp.enabled,
+            acp_command: acp.active().map(|a| a.command.clone()).unwrap_or_default(),
+            acp_args: acp.active().map(|a| a.args.clone()).unwrap_or_default(),
             acp_timeout_secs: crate::protocol::clamp_acp_timeout_secs(
-                kv.get("acp_timeout_secs")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(crate::protocol::DEFAULT_ACP_TIMEOUT_SECS),
+                acp.active().map(|a| a.timeout_secs).unwrap_or(0),
             ),
+            acp_config: acp,
         })
     }
 
@@ -4456,5 +4499,78 @@ mod tiered_compaction_config_tests {
         // A stale / hand-edited value must not switch the engine silently.
         db.set_config("compaction_mode", "typo").unwrap();
         assert_eq!(db.effective_config().unwrap().compaction_mode, "mask_summary");
+    }
+}
+
+#[cfg(test)]
+mod acp_config_tests {
+    use super::*;
+    use crate::protocol::{AcpAgentConfig, AcpConfig};
+
+    fn db() -> GlobalDb {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_GLOBAL).unwrap();
+        GlobalDb {
+            conn: Arc::new(Mutex::new(conn)),
+            path: std::env::temp_dir().join("rcode-test-acp-config.sqlite"),
+        }
+    }
+
+    #[test]
+    fn legacy_single_agent_config_migrates_to_one_profile() {
+        let db = db();
+        db.set_config("acp_enabled", "true").unwrap();
+        db.set_config("acp_command", "claude-code-acp").unwrap();
+        db.set_config("acp_args", r#"["--acp"]"#).unwrap();
+        db.set_config("acp_timeout_secs", "600").unwrap();
+        let cfg = db.effective_config().unwrap();
+        assert!(cfg.acp_enabled);
+        assert_eq!(cfg.acp_config.agents.len(), 1);
+        let agent = cfg.acp_config.active().unwrap();
+        assert_eq!(agent.command, "claude-code-acp");
+        assert_eq!(agent.args, vec!["--acp"]);
+        assert_eq!(agent.timeout_secs, 600);
+        assert_eq!(cfg.acp_command, "claude-code-acp");
+    }
+
+    #[test]
+    fn multi_agent_profiles_round_trip_and_active_switch_persists() {
+        let db = db();
+        let mut acp = AcpConfig {
+            enabled: true,
+            active_agent: "a1".into(),
+            agents: vec![
+                AcpAgentConfig {
+                    id: "a1".into(),
+                    name: "Claude".into(),
+                    command: "claude-code-acp".into(),
+                    model: "claude-sonnet-4-5".into(),
+                    effort: "high".into(),
+                    env: vec!["ANTHROPIC_MODEL={model}".into()],
+                    ..Default::default()
+                },
+                AcpAgentConfig {
+                    id: "a2".into(),
+                    name: "Gemini".into(),
+                    command: "npx @google/gemini-cli".into(),
+                    args: vec!["--acp".into()],
+                    ..Default::default()
+                },
+            ],
+        };
+        db.set_acp_config(&acp).unwrap();
+        assert_eq!(db.settings_view().unwrap().acp_config, acp);
+        assert_eq!(db.effective_config().unwrap().acp_command, "claude-code-acp");
+
+        acp.active_agent = "a2".into();
+        db.set_acp_config(&acp).unwrap();
+        let view = db.settings_view().unwrap();
+        assert_eq!(view.acp_config.active().unwrap().name, "Gemini");
+        assert_eq!(view.acp_command, "npx @google/gemini-cli");
+
+        // A stale active id falls back to the first profile.
+        acp.active_agent = "missing".into();
+        db.set_acp_config(&acp).unwrap();
+        assert_eq!(db.settings_view().unwrap().acp_config.active_agent, "a1");
     }
 }

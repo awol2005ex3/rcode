@@ -66,6 +66,7 @@
         <div class="top-actions">
           <select id="model-select" class="model-select" title="切换模型（下一次提问生效）"></select>
           <button id="btn-export" class="btn ghost" title="导出当前会话为 Markdown" disabled>导出</button>
+          <select id="acp-select" class="acp-select" title="切换外部 ACP agent（下一次接管生效）" disabled></select>
           <button id="btn-acp" class="btn ghost" title="把当前任务交给外部 ACP agent 接管；它的过程记入本会话时间线，结论并入本会话上下文" disabled>ACP 接管</button>
           <select id="role-select" class="role-select" title="切换角色（系统提示词预设）"></select>
           <button id="toggle-inspector" class="panel-toggle" title="切换面板" aria-label="切换面板">&#9881;</button>
@@ -160,6 +161,7 @@
         <button class="settings-tab" data-stab="skills" data-admin-only>技能</button>
         <button class="settings-tab" data-stab="grants" data-admin-only>授权</button>
         <button class="settings-tab" data-stab="login" data-admin-only>登录</button>
+        <button class="settings-tab" data-stab="acp" data-admin-only>ACP</button>
         <button class="settings-tab" data-stab="misc">其他</button>
       </div>
       <div class="modal-body">
@@ -374,6 +376,19 @@
           </div>
             <p class="login-note">保存后：普通用户访问根页面会看到「统一身份认证登录」（CAS 模式）、「目录登录」（LDAP 模式）或「单点登录」（OAuth2 模式）；管理员使用同一登录页下方的账号密码入口。每种模式互斥，保存时只能启用一种。每个用户（含管理员）只能看到自己创建的会话。</p>
           </div>
+        <div class="settings-pane" data-pane="acp">
+          <div class="settings-section">
+            <div class="settings-head">
+              <div><strong>ACP 接管</strong><em>外部 agent 通过 stdio 子进程接管当前会话：过程记入本会话时间线，结论并入本会话上下文；点「设为当前」或顶栏下拉切换，下一次接管生效</em></div>
+              <button id="add-acp" class="btn ghost small">＋ 新增 ACP</button>
+            </div>
+            <label class="switch-row">
+              <input id="cfg-acp" type="checkbox" />
+              <span><strong>启用 ACP 接管</strong><em>关闭后顶栏的 ACP 接管按钮不可用</em></span>
+            </label>
+            <div id="acp-list" class="settings-list"></div>
+          </div>
+        </div>
         <div class="settings-pane" data-pane="misc">
           <div class="settings-section">
             <div class="settings-head"><div><strong>其他配置</strong></div></div>
@@ -492,24 +507,6 @@
               <label class="field">
                 <span>并发上限<em>同时运行的子 agent 数量（进程级）</em></span>
                 <input id="cfg-subagent-concurrency" type="number" min="1" max="16" step="1" />
-              </label>
-            </div>
-            <label class="switch-row">
-              <input id="cfg-acp" type="checkbox" />
-              <span><strong>ACP 接管</strong><em>允许外部 ACP agent（stdio 子进程）接管当前会话：它的过程记入本会话时间线，结论并入本会话上下文，之后本会话可继续任务</em></span>
-            </label>
-            <div class="field-row">
-              <label class="field">
-                <span>ACP agent 启动命令<em>例如 claude-code-acp 或 gemini；Windows 上的 .cmd / npm shim 会自动经 cmd.exe 启动</em></span>
-                <input id="cfg-acp-command" type="text" placeholder="claude-code-acp" />
-              </label>
-              <label class="field">
-                <span>启动参数<em>空格分隔，按顺序传给上面的命令</em></span>
-                <input id="cfg-acp-args" type="text" placeholder="--acp" />
-              </label>
-              <label class="field">
-                <span>接管超时（秒）<em>单轮接管的硬上限</em></span>
-                <input id="cfg-acp-timeout" type="number" min="30" max="7200" step="30" />
               </label>
             </div>
             <div class="field" id="embedding-section">

@@ -119,6 +119,17 @@ function bindUI() {
     renderSettingsList();
     openSettingsEditor('role', S.settings.roles.length - 1);
   };
+  $('#add-acp').onclick = () => {
+    if (!S.settings) return;
+    const acp = normalizeAcpSettings();
+    const id = `acp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    acp.agents.push({
+      id, name: '新 ACP agent', command: '', args: [], model: '', models: [],
+      effort: '', env: [], mode: '', timeout_secs: 0,
+    });
+    renderAcpList();
+    openSettingsEditor('acp', acp.agents.length - 1);
+  };
   // Managed-capability add buttons: append a blank item and open the editor,
   // which saves via the dedicated endpoint (not the whole-settings footer).
   $('#add-mcp').onclick = () => {

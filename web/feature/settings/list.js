@@ -80,6 +80,19 @@ function rowActions(kind, idx, isCurrent, hideDelete) {
   return `${clone}<button class="sc-edit" data-act="edit" data-kind="${kind}" data-idx="${idx}">编辑</button>${del}`;
 }
 
+/// Resolve the list and active-id field for one settings table kind.
+function activeTarget(kind) {
+  const st = S.settings;
+  if (kind === 'model') return { list: st.models, key: 'active_model_id', container: st };
+  if (kind === 'workspace') return { list: st.workspaces, key: 'active_workspace_id', container: st };
+  if (kind === 'role') return { list: st.roles, key: 'active_role_id', container: st };
+  if (kind === 'acp') {
+    const acp = normalizeAcpSettings();
+    return { list: acp.agents, key: 'active_agent', container: acp };
+  }
+  return null;
+}
+
 /// Compact marker for a model with a call throttle, e.g. "≤12/分 · ≥5s".
 function rateLimitBadge(m) {
   const parts = [];
@@ -128,26 +141,30 @@ function bindSettingsRows(rootSel, kind) {
     btn.onclick = (e) => {
       e.stopPropagation();
       const k = btn.dataset.kind;
-      let list, key;
-      if (k === 'model') { list = S.settings.models; key = 'active_model_id'; }
-      else if (k === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
-      else { list = S.settings.roles; key = 'active_role_id'; }
-      const item = list[Number(btn.dataset.idx)];
-      if (item) S.settings[key] = item.id;
+      const target = activeTarget(k);
+      if (!target) return;
+      const item = target.list[Number(btn.dataset.idx)];
+      if (item) target.container[target.key] = item.id;
       renderSettingsList();
+      if (k === 'acp') renderAcpList();
     };
   });
   root.querySelectorAll('.sc-del').forEach((btn) => {
     btn.onclick = async (e) => {
       e.stopPropagation();
       const k = btn.dataset.kind;
-      let list, key;
-      if (k === 'model') { list = S.settings.models; key = 'active_model_id'; }
-      else if (k === 'workspace') { list = S.settings.workspaces; key = 'active_workspace_id'; }
-      else { list = S.settings.roles; key = 'active_role_id'; }
-      const [gone] = list.splice(Number(btn.dataset.idx), 1);
-      if (gone && S.settings[key] === gone.id) S.settings[key] = list[0]?.id || '';
+      const target = activeTarget(k);
+      if (!target) return;
+      if (k === 'acp' && target.list.length <= 1) {
+        appendNote('至少保留一个 ACP agent', 'error');
+        return;
+      }
+      const [gone] = target.list.splice(Number(btn.dataset.idx), 1);
+      if (gone && target.container[target.key] === gone.id) {
+        target.container[target.key] = target.list[0]?.id || '';
+      }
       renderSettingsList();
+      if (k === 'acp') renderAcpList();
     };
   });
 }
@@ -225,6 +242,42 @@ function editorFieldsHtml(kind, item) {
       f('role', 0, 'prompt', '系统提示词', item.prompt, { wide: true, textarea: true, rows: 12, placeholder: '该角色的系统提示词' }),
     ].join('');
   }
+  if (kind === 'acp') {
+    const modelChoices = Array.from(new Set([...(item.models || []), item.model].filter(Boolean)));
+    return [
+      f('acp', 0, 'name', '名称', item.name, { placeholder: '例如 Claude Code' }),
+      f('acp', 0, 'command', '启动命令', item.command, {
+        placeholder: 'claude-code-acp / npx @google/gemini-cli',
+      }),
+      f('acp', 0, 'args', '启动参数', (item.args || []).join(' '), {
+        placeholder: '--acp --model {model}',
+      }),
+      `<label class="field"><span>模型选择<em>从下方可选模型中挑选</em></span>
+         <select data-kind="acp" data-idx="0" data-field="model-pick">
+           <option value="">（使用 agent 默认）</option>
+           ${modelChoices.map((m) => `<option value="${esc(m)}" ${m === item.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+         </select>
+       </label>`,
+      f('acp', 0, 'model', '当前模型 ID', item.model, { placeholder: 'claude-sonnet-4-5' }),
+      f('acp', 0, 'models', '可选模型', (item.models || []).join('\n'), {
+        wide: true, textarea: true, rows: 2, placeholder: '每行一个，供上面的下拉选择',
+      }),
+      f('acp', 0, 'effort', '思考程度', item.effort || '', {
+        options: ACP_EFFORT_OPTIONS,
+      }),
+      f('acp', 0, 'mode', 'ACP 模式（可选）', item.mode, {
+        placeholder: '通过 session/set_mode 设置',
+      }),
+      f('acp', 0, 'timeout_secs', '接管超时（秒）', item.timeout_secs || 0, {
+        type: 'number', placeholder: '0 = 默认 900',
+      }),
+      f('acp', 0, 'env', '环境变量', (item.env || []).join('\n'), {
+        wide: true, textarea: true, rows: 3,
+        placeholder: '每行 KEY=VALUE，例如 ANTHROPIC_MODEL={model}',
+      }),
+      `<div class="field wide" style="grid-column:1 / -1;"><span>模型与思考程度如何传递<em>ACP v1 没有标准字段，启动参数与环境变量支持 {model} / {effort} 占位符；值为空时自动丢弃对应项（含悬空的选项 flag）。环境变量常用于 ANTHROPIC_MODEL={model}、CLAUDE_CODE_EFFORT_LEVEL={effort}。</em></span></div>`,
+    ].join('');
+  }
   return '';
 }
 
@@ -232,12 +285,10 @@ function editorFieldsHtml(kind, item) {
 // everything typed survives tab switches until 保存配置.
 function openSettingsEditor(kind, idx) {
   if (!S.settings) return;
-  const list = kind === 'model' ? S.settings.models
-    : kind === 'workspace' ? S.settings.workspaces
-    : S.settings.roles;
-  const item = list[idx];
+  const target = activeTarget(kind);
+  const item = target?.list[idx];
   if (!item) return;
-  const titles = { model: '编辑模型', workspace: '编辑工作区', role: '编辑角色' };
+  const titles = { model: '编辑模型', workspace: '编辑工作区', role: '编辑角色', acp: '编辑 ACP agent' };
   S.editing = { kind, idx };
   const ed = $('#settings-editor');
   if (!ed) return;
@@ -264,10 +315,8 @@ function closeSettingsEditor() {
 function bindEditorInputs(rootSel, kind, idx) {
   const root = $(rootSel);
   if (!root) return;
-  const list = kind === 'model' ? S.settings.models
-    : kind === 'workspace' ? S.settings.workspaces
-    : S.settings.roles;
-  const item = list[idx];
+  const target = activeTarget(kind);
+  const item = target?.list[idx];
   if (!item) return;
   root.querySelectorAll('[data-field]').forEach((el) => {
     const apply = () => {
@@ -278,6 +327,25 @@ function bindEditorInputs(rootSel, kind, idx) {
         const v = Number(el.value);
         item[field] = el.value === '' || !Number.isFinite(v) || v <= 0 ? 0 : v;
         return;
+      }
+      if (kind === 'acp') {
+        if (field === 'model-pick') {
+          item.model = el.value;
+          const modelInput = root.querySelector('[data-field="model"]');
+          if (modelInput) modelInput.value = el.value;
+          return;
+        }
+        if (field === 'args' || field === 'models' || field === 'env') {
+          item[field] = field === 'args'
+            ? (el.value || '').split(/\s+/).filter(Boolean)
+            : (el.value || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+          return;
+        }
+        if (field === 'timeout_secs') {
+          const v = Number(el.value);
+          item[field] = Number.isFinite(v) ? Math.max(0, Math.min(7200, v)) : 0;
+          return;
+        }
       }
       item[field] = el.type === 'checkbox' ? el.checked : el.value;
     };
@@ -295,4 +363,5 @@ function saveSettingsEditor() {
   closeSettingsEditor();
   renderSettingsList();
   renderUserDefaults(S.settings);
+  if (ed.kind === 'acp') renderAcpList();
 }

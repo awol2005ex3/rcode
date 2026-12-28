@@ -155,6 +155,89 @@ function collectEmbeddingConfig() {
   };
 }
 
+// ---- Multi-ACP agent profiles ----
+// ACP v1 has no standard "model" or "reasoning effort" field, so each profile
+// supplies a model id + effort level and injects them into its start args and
+// environment via `{model}` / `{effort}` placeholders. Profiles are stored as
+// one JSON blob in the global config table (same pattern as embedding_config).
+
+const ACP_EFFORT_OPTIONS = [
+  ['', '默认（不传）'],
+  ['off', '关闭思考 (off)'],
+  ['low', '低 (low)'],
+  ['medium', '中 (medium)'],
+  ['high', '高 (high)'],
+  ['xhigh', '极高 (xhigh)'],
+];
+
+// Older configs have only `acp_command` / `acp_args`; seed one profile so the
+// UI always has something to edit and save.
+function normalizeAcpSettings() {
+  const s = S.settings;
+  if (!s.acp_config || !Array.isArray(s.acp_config.agents) || !s.acp_config.agents.length) {
+    s.acp_config = {
+      enabled: !!s.acp_enabled,
+      active_agent: 'default',
+      agents: [{
+        id: 'default', name: '默认 ACP', command: s.acp_command || '',
+        args: Array.isArray(s.acp_args) ? s.acp_args.slice() : [],
+        model: '', models: [], effort: '', env: [], mode: '',
+        timeout_secs: Number(s.acp_timeout_secs) || 0,
+      }],
+    };
+  }
+  return s.acp_config;
+}
+
+// Compact master table for ACP profiles, same pattern as models/workspaces:
+// one row per agent, details live in the shared #settings-editor popup.
+function renderAcpList() {
+  const acp = normalizeAcpSettings();
+  $('#cfg-acp').checked = !!acp.enabled;
+  const wrap = $('#acp-list');
+  if (!wrap) return;
+  wrap.innerHTML = acp.agents.length ? `
+    <table class="settings-table">
+      <thead><tr><th class="st-current"></th><th>名称</th><th>启动命令</th><th>模型</th><th>思考程度</th><th class="st-actions"></th></tr></thead>
+      <tbody>${acp.agents.map((a, i) => {
+        const isActive = a.id === acp.active_agent;
+        return `
+        <tr class="settings-row ${isActive ? 'active' : ''}" data-kind="acp" data-idx="${i}">
+          <td class="st-current"><button class="sc-current" data-kind="acp" data-idx="${i}"
+            title="${isActive ? '当前使用' : '设为当前'}">${isActive ? '● 当前' : '○ 设为当前'}</button></td>
+          <td>${esc(a.name || '')}</td>
+          <td class="st-mono st-ellipsis" title="${esc(a.command || '')}">${esc(a.command || '—')}</td>
+          <td class="st-mono st-ellipsis" title="${esc(a.model || '')}">${esc(a.model || '默认')}</td>
+          <td>${esc(a.effort || '默认')}</td>
+          <td class="st-actions">${rowActions('acp', i, isActive)}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>` : '<div class="pane-empty">暂无 ACP agent，点右上角新增</div>';
+  bindSettingsRows('#acp-list', 'acp');
+  // Reflect edits (add/delete/rename/active) in the topbar switcher right away.
+  renderAcpSelect(acp, acp.agents.find((a) => a.id === acp.active_agent) || acp.agents[0]);
+}
+
+function collectAcpConfig() {
+  const acp = normalizeAcpSettings();
+  return {
+    enabled: !!acp.enabled,
+    active_agent: acp.active_agent || acp.agents[0]?.id || '',
+    agents: acp.agents.map((a) => ({
+      id: a.id,
+      name: a.name || '',
+      command: (a.command || '').trim(),
+      args: (a.args || []).map((x) => String(x).trim()).filter(Boolean),
+      model: (a.model || '').trim(),
+      models: (a.models || []).map((x) => String(x).trim()).filter(Boolean),
+      effort: a.effort || '',
+      env: (a.env || []).map((x) => String(x).trim()).filter(Boolean),
+      mode: (a.mode || '').trim(),
+      timeout_secs: Math.max(0, Math.min(7200, Number(a.timeout_secs) || 0)),
+    })),
+  };
+}
+
 // Load the whole settings payload once, then fill every control from it. The
 // compaction mode is applied last inside the pair so the conditional rows match
 // the selected mode on first paint.
@@ -186,10 +269,10 @@ async function openSettings() {
     $('#cfg-subagent-depth').value = S.settings.subagent_max_depth ?? 1;
     $('#cfg-subagent-timeout').value = S.settings.subagent_timeout_secs ?? 600;
     $('#cfg-subagent-concurrency').value = S.settings.subagent_max_concurrency ?? 4;
-    $('#cfg-acp').checked = !!S.settings.acp_enabled;
-    $('#cfg-acp-command').value = S.settings.acp_command || '';
-    $('#cfg-acp-args').value = (S.settings.acp_args || []).join(' ');
-    $('#cfg-acp-timeout').value = S.settings.acp_timeout_secs ?? 900;
+    renderAcpList();
+    $('#cfg-acp').onchange = () => {
+      normalizeAcpSettings().enabled = $('#cfg-acp').checked;
+    };
     renderEmbeddingConfig();
     $('#cfg-site-title').value = S.settings.site_title || 'rcode';
     $('#cfg-site-icon').value = S.settings.site_icon && S.settings.site_icon.startsWith('data:') ? '' : (S.settings.site_icon || 'r');
@@ -256,10 +339,7 @@ async function saveSettings() {
     subagent_max_depth: Number($('#cfg-subagent-depth').value) || 0,
     subagent_timeout_secs: Number($('#cfg-subagent-timeout').value) || 600,
     subagent_max_concurrency: Number($('#cfg-subagent-concurrency').value) || 4,
-    acp_enabled: $('#cfg-acp').checked,
-    acp_command: ($('#cfg-acp-command').value || '').trim(),
-    acp_args: ($('#cfg-acp-args').value || '').split(/\s+/).filter(Boolean),
-    acp_timeout_secs: Number($('#cfg-acp-timeout').value) || 900,
+    acp_config: collectAcpConfig(),
     embedding: collectEmbeddingConfig(),
     site_title: $('#cfg-site-title').value.trim() || 'rcode',
     site_icon: S.settings.site_icon || 'r',

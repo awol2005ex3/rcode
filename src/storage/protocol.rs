@@ -194,13 +194,15 @@ pub struct AppConfig {
     /// Master switch for the ACP takeover (external agent takes over this
     /// session). Off by default; the user turns it on in settings.
     pub acp_enabled: bool,
-    /// Command that starts the external ACP agent (stdio transport).
-    /// Empty disables the takeover even when `acp_enabled` is on.
+    /// Command that starts the active external ACP agent (stdio transport).
+    /// Mirrors `acp_config.active()` for legacy consumers.
     pub acp_command: String,
     /// Arguments for `acp_command` (e.g. `["--acp"]`).
     pub acp_args: Vec<String>,
     /// Hard timeout (seconds) for one ACP takeover round.
     pub acp_timeout_secs: u64,
+    /// Multi-agent ACP configuration: profiles + active switch.
+    pub acp_config: AcpConfig,
 }
 
 /// A single embedding backend. Different models may return different vector
@@ -257,6 +259,124 @@ impl EmbeddingConfig {
     /// The active model, if it exists in the list.
     pub fn active(&self) -> Option<&EmbeddingModelConfig> {
         self.models.iter().find(|m| m.id == self.active_model)
+    }
+}
+
+/// Reasoning-effort levels exposed by the ACP settings. The empty string means
+/// "leave the agent's own default"; the other values are substituted verbatim
+/// into `{effort}` placeholders in `args` / `env`.
+pub const ACP_EFFORT_LEVELS: [&str; 6] = ["", "off", "low", "medium", "high", "xhigh"];
+
+/// `Some(level)` for a known reasoning-effort value (empty = default).
+pub fn normalize_acp_effort(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    ACP_EFFORT_LEVELS
+        .iter()
+        .find(|level| **level == value)
+        .map(|level| (*level).to_string())
+}
+
+/// One configured external ACP agent (stdio subprocess).
+///
+/// ACP v1 has no standard field for model selection or reasoning effort, so
+/// those are passed through placeholders `{model}` and `{effort}` in `args`
+/// and `env` (e.g. `ANTHROPIC_MODEL={model}` / `CLAUDE_CODE_EFFORT_LEVEL={effort}`).
+/// Entries whose placeholders have no value are dropped rather than passed as
+/// empty flags. `mode` uses the standard `session/set_mode` call when the agent
+/// supports it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AcpAgentConfig {
+    /// Stable id used by the switcher and `active_agent`.
+    pub id: String,
+    /// Human label shown in the settings and topbar switcher.
+    pub name: String,
+    /// Command that starts the external agent.
+    pub command: String,
+    /// Start arguments; `{model}` / `{effort}` placeholders are expanded.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Selected model id (empty = the agent's own default).
+    #[serde(default)]
+    pub model: String,
+    /// Model choices offered in the settings dropdown.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Reasoning effort (`""` = default, or one of `ACP_EFFORT_LEVELS`).
+    #[serde(default)]
+    pub effort: String,
+    /// Extra environment variables as `KEY=VALUE` lines; values support
+    /// `{model}` / `{effort}` placeholders.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Optional ACP mode id sent via `session/set_mode` after `session/new`.
+    #[serde(default)]
+    pub mode: String,
+    /// Per-agent timeout override (seconds); `0` = use global `acp_timeout_secs`.
+    #[serde(default)]
+    pub timeout_secs: u64,
+}
+
+/// Whole ACP subsystem config: master switch, active agent id, profile list.
+/// Stored as JSON in the global `config` KV table under `acp_config`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AcpConfig {
+    pub enabled: bool,
+    /// Id of the currently selected profile; falls back to the first profile.
+    pub active_agent: String,
+    pub agents: Vec<AcpAgentConfig>,
+}
+
+impl Default for AcpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active_agent: "default".into(),
+            agents: vec![AcpAgentConfig {
+                id: "default".into(),
+                name: "默认 ACP".into(),
+                command: String::new(),
+                args: Vec::new(),
+                model: String::new(),
+                models: Vec::new(),
+                effort: String::new(),
+                env: Vec::new(),
+                mode: String::new(),
+                timeout_secs: 0,
+            }],
+        }
+    }
+}
+
+impl AcpConfig {
+    /// The active profile, falling back to the first one when the id is stale.
+    pub fn active(&self) -> Option<&AcpAgentConfig> {
+        self.agents
+            .iter()
+            .find(|a| a.id == self.active_agent)
+            .or_else(|| self.agents.first())
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut AcpAgentConfig> {
+        let idx = self
+            .agents
+            .iter()
+            .position(|a| a.id == self.active_agent)
+            .or_else(|| (!self.agents.is_empty()).then_some(0))?;
+        self.agents.get_mut(idx)
+    }
+
+    /// Repair `active_agent` after edits/deletions; keep at least one profile.
+    pub fn normalize(&mut self) {
+        if self.agents.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        if !self.agents.iter().any(|a| a.id == self.active_agent) {
+            self.active_agent = self.agents[0].id.clone();
+        }
+        for agent in &mut self.agents {
+            agent.effort = normalize_acp_effort(&agent.effort).unwrap_or_default();
+        }
     }
 }
 
@@ -337,6 +457,7 @@ impl Default for AppConfig {
             acp_command: String::new(),
             acp_args: Vec::new(),
             acp_timeout_secs: DEFAULT_ACP_TIMEOUT_SECS,
+            acp_config: AcpConfig::default(),
         }
     }
 }
@@ -863,6 +984,9 @@ pub struct ConfigPatch {
     /// Hard timeout (seconds) for one ACP takeover round.
     #[serde(default)]
     pub acp_timeout_secs: Option<u64>,
+    /// Switch the active ACP agent (topbar dropdown); the id must exist.
+    #[serde(default)]
+    pub acp_active_agent: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1309,6 +1433,8 @@ pub struct SettingsView {
     pub acp_command: String,
     pub acp_args: Vec<String>,
     pub acp_timeout_secs: u64,
+    /// Multi-agent ACP config (profiles, model/effort, active switch).
+    pub acp_config: AcpConfig,
 }
 
 /// Whole-settings replacement: the browser sends the complete lists back.
@@ -1386,6 +1512,14 @@ pub struct SettingsPatch {
     /// Hard timeout (seconds) for one ACP takeover round.
     #[serde(default)]
     pub acp_timeout_secs: Option<u64>,
+    /// Id of the active ACP agent; kept alongside `acp_config` for topbar
+    /// switching and legacy clients.
+    #[serde(default)]
+    pub acp_active_agent: Option<String>,
+    /// `None` keeps the existing multi-agent config; `Some` replaces it
+    /// wholesale (same pattern as `embedding`).
+    #[serde(default)]
+    pub acp_config: Option<AcpConfig>,
 }
 
 /// Request body for the ACP takeover endpoint: hand the current task to an

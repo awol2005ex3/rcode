@@ -146,6 +146,43 @@ function syncSessionRunning(id, running) {
   if (icon) icon.innerHTML = running ? RUN_ICON : FILE_ICON;
 }
 
+// Populate the topbar ACP switcher from the admin-configured profiles. The
+// activation endpoint only accepts an existing profile id, so regular users
+// can never point the takeover at an arbitrary binary.
+function renderAcpSelect(acp, active) {
+  const sel = $('#acp-select');
+  if (!sel) return;
+  const agents = acp?.agents || [];
+  const ready = !!(S.settings?.acp_enabled && agents.length);
+  sel.innerHTML = '';
+  agents.forEach((a) => {
+    const opt = document.createElement('option');
+    opt.value = a.id;
+    opt.textContent = a.name || a.command || a.id;
+    sel.appendChild(opt);
+  });
+  if (active) sel.value = active.id;
+  sel.disabled = !ready || !isAdmin();
+  sel.title = ready
+    ? '切换外部 ACP agent（下一次接管生效）'
+    : 'ACP 接管未启用：请在设置中打开开关并配置 agent';
+  if (!sel.dataset.acpWired) {
+    sel.dataset.acpWired = '1';
+    sel.onchange = async () => {
+      const id = sel.value;
+      try {
+        await api('/api/config', { method: 'PUT', body: JSON.stringify({ acp_active_agent: id }) });
+        if (S.settings?.acp_config) S.settings.acp_config.active_agent = id;
+        renderSessions();
+        appendNote('已切换 ACP agent，下一次接管生效');
+      } catch (err) {
+        appendNote(`切换 ACP agent 失败：${err.message}`, 'error');
+        renderSessions();
+      }
+    };
+  }
+}
+
 function renderSessions() {
   const list = $('#session-list');
   const current = S.sessions.find((s) => s.id === S.currentId);
@@ -153,12 +190,15 @@ function renderSessions() {
   $('#btn-export').disabled = !current;
   // The takeover button only makes sense with a session and a configured
   // external agent; the server rejects the call otherwise.
+  const acp = S.settings?.acp_config;
+  const active = (acp?.agents || []).find((a) => a.id === acp.active_agent) || acp?.agents?.[0];
+  renderAcpSelect(acp, active);
   const acpBtn = $('#btn-acp');
   if (acpBtn) {
-    const acpReady = !!(S.settings && S.settings.acp_enabled && (S.settings.acp_command || '').trim());
+    const acpReady = !!(S.settings && S.settings.acp_enabled && active && (active.command || '').trim());
     acpBtn.disabled = !current || !acpReady;
     acpBtn.title = acpReady
-      ? '把当前任务交给外部 ACP agent 接管；它的过程记入本会话时间线，结论并入本会话上下文'
+      ? `把当前任务交给「${active.name || active.command}」接管；过程记入本会话时间线，结论并入本会话上下文`
       : 'ACP 接管未启用：请在设置中打开开关并填写启动命令';
   }
   if (!S.groups.length) {
@@ -473,7 +513,9 @@ async function acpTakeover() {
       method: 'POST',
       body: JSON.stringify({ task }),
     });
-    appendNote('已把任务交给外部 ACP agent 接管');
+    const acp = S.settings?.acp_config;
+    const active = (acp?.agents || []).find((a) => a.id === acp.active_agent) || acp?.agents?.[0];
+    appendNote(`已把任务交给「${active?.name || active?.command || '外部 ACP agent'}」接管`);
   } catch (err) {
     appendNote(`ACP 接管失败：${err.message}`, 'error');
   }
