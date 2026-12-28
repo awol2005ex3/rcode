@@ -12,6 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rpi_agent::{AgentError, AgentTool, AgentToolResult, ToolExecutionMode, ToolResultPartial};
 use rpi_ai::Tool;
+use rpi_ai::types::Schema;
 use rpi_tools::{
     ExecutionEnv, ExecutionToolContext, MutatingEnv, OsExecutionEnv, create_read_tool,
     create_write_tool,
@@ -360,6 +361,7 @@ pub fn wrap_tool(
     force_approval: bool,
 ) -> Arc<dyn AgentTool> {
     Arc::new(GuardedTool {
+        exposed_schema: schema_with_reason(inner.schema()),
         inner,
         runtime: runtime.clone(),
         force_approval,
@@ -1430,8 +1432,73 @@ impl AgentTool for TimeCalcTool {
     }
 }
 
+/// Every guarded tool carries an optional `reason` argument: the model fills
+/// in one short sentence saying why it calls the tool, and the UI shows it on
+/// the tool card. It is display-only and never reaches the inner tool.
+const TOOL_REASON_KEY: &str = "reason";
+const TOOL_REASON_DESC: &str =
+    "用一句简短中文说明本次调用工具的目的（如：为了查找项目中所有工具注册的位置），仅用于界面展示，不会传给工具实现";
+
+/// Build the provider-facing schema for `GuardedTool`: the inner schema with a
+/// top-level optional `reason` property added. Returns `None` when the schema
+/// cannot safely take the extra property (non-object, no `properties`, `$ref`,
+/// `oneOf`/`anyOf`/`allOf` combinators, a closed `additionalProperties`, or a
+/// tool that already defines its own `reason` parameter) — such tools are
+/// exposed unchanged.
+fn schema_with_reason(inner: &Tool) -> Option<Tool> {
+    let root = inner.parameters.as_value();
+    let object = root.as_object()?;
+    if object.contains_key("$ref")
+        || object.contains_key("oneOf")
+        || object.contains_key("anyOf")
+        || object.contains_key("allOf")
+    {
+        return None;
+    }
+    let properties = object.get("properties")?.as_object()?;
+    if properties.is_empty() || properties.contains_key(TOOL_REASON_KEY) {
+        return None;
+    }
+    if matches!(
+        object.get("additionalProperties"),
+        Some(Value::Bool(false)) | Some(Value::Object(_))
+    ) {
+        return None;
+    }
+    let mut parameters = root.clone();
+    if let Some(obj) = parameters.as_object_mut() {
+        if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+            props.insert(
+                TOOL_REASON_KEY.into(),
+                json!({ "type": "string", "description": TOOL_REASON_DESC }),
+            );
+        }
+    }
+    Some(Tool {
+        name: inner.name.clone(),
+        description: inner.description.clone(),
+        parameters: Schema::new(parameters),
+        constrained_sampling: inner.constrained_sampling.clone(),
+    })
+}
+
+/// Pull the display-only `reason` out of the model's arguments. Trims it and
+/// caps it at 200 chars so a verbose model cannot blow up the card header.
+fn take_reason(params: &mut Value) -> Option<String> {
+    let raw = params.as_object_mut()?.remove(TOOL_REASON_KEY)?;
+    let text = raw.as_str().unwrap_or("").trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(200).collect())
+}
+
 pub struct GuardedTool {
     inner: Arc<dyn AgentTool>,
+    /// Provider-facing schema (inner schema + optional `reason`). `None` when
+    /// the inner schema cannot take the extra property; `schema()` then
+    /// returns the inner schema unchanged.
+    exposed_schema: Option<Tool>,
     runtime: ToolRuntime,
     /// External tools (MCP) always require human confirmation by default.
     force_approval: bool,
@@ -1502,7 +1569,7 @@ impl GuardedTool {
 #[async_trait]
 impl AgentTool for GuardedTool {
     fn schema(&self) -> &Tool {
-        self.inner.schema()
+        self.exposed_schema.as_ref().unwrap_or_else(|| self.inner.schema())
     }
 
     fn label(&self) -> &str {
@@ -1513,18 +1580,26 @@ impl AgentTool for GuardedTool {
         self.inner.execution_mode()
     }
 
-    fn prepare_arguments(&self, args: Value) -> Result<Value, AgentError> {
+    fn prepare_arguments(&self, mut args: Value) -> Result<Value, AgentError> {
+        // Strip the display-only purpose before the inner compatibility shim
+        // (e.g. edit_tool's argument normalization) looks at the arguments.
+        take_reason(&mut args);
         self.inner.prepare_arguments(args)
     }
 
     async fn execute(
         &self,
         tool_call_id: &str,
-        params: Value,
+        mut params: Value,
         signal: CancellationToken,
         _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
         let name = self.inner.schema().name.clone();
+
+        // The model's stated purpose is display-only: take it out before the
+        // approval gate, the path check, snapshots and the inner tool see the
+        // arguments (MCP servers would otherwise receive an unknown field).
+        let reason_purpose = take_reason(&mut params);
 
         // ---- approval gate ----
         if (needs_approval(&name) || self.force_approval)
@@ -1543,6 +1618,7 @@ impl AgentTool for GuardedTool {
                     "tool_call_id": tool_call_id,
                     "tool_name": name,
                     "reason": reason,
+                    "purpose": reason_purpose.as_deref(),
                     "args": params,
                 }),
             );
@@ -1875,5 +1951,67 @@ mod tests {
             TextContentOrImage::Text(t) => assert_eq!(t.text, "echo hi"),
             _ => panic!("expected text result"),
         }
+    }
+
+    fn tool_with_parameters(parameters: Value) -> Tool {
+        Tool {
+            name: "t".into(),
+            description: "d".into(),
+            parameters: rpi_ai::types::Schema::new(parameters),
+            constrained_sampling: None,
+        }
+    }
+
+    #[test]
+    fn schema_with_reason_adds_optional_property() {
+        let inner = tool_with_parameters(json!({
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        }));
+        let exposed = schema_with_reason(&inner).expect("plain object schema takes reason");
+        let props = &exposed.parameters.as_value()["properties"];
+        assert_eq!(props["reason"]["type"], "string");
+        assert!(props["command"].is_object());
+        // `reason` must stay optional: the required list is untouched.
+        assert_eq!(exposed.parameters.as_value()["required"], json!(["command"]));
+        // The inner schema is not mutated.
+        assert!(inner.parameters.as_value()["properties"].get("reason").is_none());
+    }
+
+    #[test]
+    fn schema_with_reason_skips_incompatible_schemas() {
+        // No parameters.
+        assert!(schema_with_reason(&tool_with_parameters(json!({ "type": "object", "properties": {} }))).is_none());
+        // No properties at all.
+        assert!(schema_with_reason(&tool_with_parameters(json!({ "type": "object" }))).is_none());
+        // Already has its own `reason` business parameter.
+        assert!(schema_with_reason(&tool_with_parameters(json!({
+            "type": "object", "properties": { "reason": { "type": "string" } }
+        }))).is_none());
+        // Closed MCP schema would reject the extra field.
+        assert!(schema_with_reason(&tool_with_parameters(json!({
+            "type": "object", "properties": { "x": { "type": "string" } },
+            "additionalProperties": false
+        }))).is_none());
+        // Combinators cannot carry a top-level property.
+        assert!(schema_with_reason(&tool_with_parameters(json!({
+            "oneOf": [{ "type": "object", "properties": { "x": {} } }]
+        }))).is_none());
+    }
+
+    #[test]
+    fn take_reason_strips_trims_and_caps() {
+        let mut params = json!({ "command": "ls", "reason": "  查看目录  " });
+        assert_eq!(take_reason(&mut params).as_deref(), Some("查看目录"));
+        assert_eq!(params, json!({ "command": "ls" }));
+
+        let mut blank = json!({ "command": "ls", "reason": "   " });
+        assert_eq!(take_reason(&mut blank), None);
+        assert_eq!(blank, json!({ "command": "ls" }));
+
+        let long = "长".repeat(500);
+        let mut big = json!({ "reason": long });
+        assert_eq!(take_reason(&mut big).unwrap().chars().count(), 200);
     }
 }

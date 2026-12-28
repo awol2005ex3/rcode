@@ -129,6 +129,14 @@ function argSummary(name, args) {
   return JSON.stringify(args).slice(0, 90);
 }
 
+/// The model's stated purpose for a tool call (`reason` argument, injected by
+/// the guarded tool wrapper). Display-only: it is stripped before execution
+/// but stays in the recorded args, so replay and history show it too.
+function toolReason(args) {
+  if (!args || typeof args !== 'object') return '';
+  return typeof args.reason === 'string' ? args.reason.trim() : '';
+}
+
 function fmtMs(ms) { return Number(ms) < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`; }
 function fmtTime(ts) {
   try { return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }); }

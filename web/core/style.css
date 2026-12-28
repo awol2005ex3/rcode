@@ -449,6 +449,10 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .tool-body { border-top: 1px solid var(--border-soft); padding: 9px 11px; display: none; }
 .tool-card.open .tool-body { display: block; }
 .tool-label { font-size: 10px; color: var(--dim); text-transform: uppercase; letter-spacing: .9px; margin-bottom: 5px; }
+/* Model-stated purpose of the tool call (display-only `reason` argument). */
+.tool-reason { flex: 0 1 auto; max-width: 45%; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--accent-contrast); background: var(--accent-soft); border: 1px solid var(--accent-line); border-radius: 10px; padding: 1px 8px; }
+.tool-reason::before { content: "原因："; opacity: .7; }
+.tool-reason-line { margin: 0 0 9px; font-size: 12px; line-height: 1.5; color: var(--text-body); }
 .tool-body pre { margin: 0 0 9px; padding: 9px 10px; background: var(--code-bg); border: 1px solid var(--border-soft); border-radius: 6px; font: 11px/1.6 var(--mono); color: var(--code-text-soft); white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; }
 
 /* approval */
@@ -456,6 +460,7 @@ body.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none
 .approval-head { display: flex; align-items: center; gap: 8px; color: var(--amber); font-size: 12px; font-weight: 600; margin-bottom: 7px; }
 .approval-head .pill { margin-left: auto; font: 10px var(--mono); color: var(--dim); font-weight: 400; }
 .approval-card p { margin: 0 0 8px; font-size: 12px; color: var(--muted); }
+.approval-purpose { margin: 0 0 8px; font-size: 12px; color: var(--text-body); }
 .approval-card pre { margin: 0 0 10px; padding: 8px 10px; background: var(--code-bg); border-radius: 6px; border: 1px solid var(--border-soft); font: 11px/1.6 var(--mono); color: var(--code-text); white-space: pre-wrap; max-height: 150px; overflow: auto; }
 .approval-actions { display: flex; gap: 8px; align-items: center; }
 .approval-actions .spacer { flex: 1; }

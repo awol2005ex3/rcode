@@ -9,7 +9,11 @@ function traceSub(item) {
     case 'user': return (item.text || '').replace(/\s+/g, ' ').slice(0, 120);
     case 'assistant': return (item.text || '').replace(/\s+/g, ' ').slice(0, 120) || '（生成中…）';
     case 'thinking': return (item.text || '').replace(/\s+/g, ' ').slice(0, 120) || '（思考中…）';
-    case 'tool': return argSummary(item.name, item.args);
+    case 'tool': {
+      const why = toolReason(item.args);
+      const summary = argSummary(item.name, item.args);
+      return why ? `${summary}${summary ? ' · ' : ''}${why}`.slice(0, 120) : summary;
+    }
     default: return item.text || '';
   }
 }
@@ -30,7 +34,9 @@ function traceDetailInner(item) {
   const t = traceTimes(item);
   let content = '';
   if (item.kind === 'tool') {
-    content = `<div class="tl-label">参数</div><pre>${esc(JSON.stringify(item.args ?? {}, null, 2))}</pre>` +
+    const why = toolReason(item.args);
+    content = (why ? `<div class="tl-label">调用原因</div><pre>${esc(why)}</pre>` : '') +
+      `<div class="tl-label">参数</div><pre>${esc(JSON.stringify(item.args ?? {}, null, 2))}</pre>` +
       `<div class="tl-label">输出</div><pre>${esc(item.text || '（暂无输出）')}</pre>`;
   } else if (item.text) {
     content = `<div class="tl-text">${item.kind === 'assistant' ? md(item.text) : esc(item.text)}</div>`;

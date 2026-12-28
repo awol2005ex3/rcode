@@ -507,10 +507,12 @@ function updateToolCard(item) {
     head.className = 'tool-head';
     item.el.appendChild(head);
   }
+  const reason = toolReason(item.args);
   head.innerHTML = `
     <span class="tool-glyph">${glyph(item.name)}</span>
     <span class="tool-name">${esc(item.name)}</span>
     <span class="tool-summary">${esc(argSummary(item.name, item.args))}</span>
+    ${reason ? `<span class="tool-reason" title="${esc(reason)}">${esc(reason)}</span>` : ''}
     ${item.state === 'ok' || item.state === 'err' ? `<span class="tool-ms">${fmtMs(item.duration)}</span>` : ''}
     <span class="tool-status ${stateCls}">${stateText}</span>`;
   head.onclick = () => { item.el.classList.toggle('open'); ensureToolBody(item); };
@@ -536,7 +538,9 @@ function refreshToolBody(item) {
     : `<pre>${esc(item.text || '（暂无输出）')}</pre>`;
   const body = document.createElement('div');
   body.className = 'tool-body';
+  const reason = toolReason(item.args);
   body.innerHTML = `
+    ${reason ? `<div class="tool-label">调用原因</div><div class="tool-reason-line">${esc(reason)}</div>` : ''}
     <div class="tool-label">参数</div>
     <pre>${esc(JSON.stringify(item.args, null, 2))}</pre>
     <div class="tool-label">输出</div>
@@ -567,6 +571,7 @@ function showApproval(p) {
     <div class="approval-head">&#9888; 需要批准：${esc(p.reason || '敏感操作')}
       <span class="pill">${esc(p.tool_name || '')}</span></div>
     <p>Agent 请求执行 <strong>${esc(p.tool_name)}</strong>，确认后才会在工作区实际运行。</p>
+    ${p.purpose ? `<div class="approval-purpose">调用原因：${esc(p.purpose)}</div>` : ''}
     <pre>${esc(JSON.stringify(p.args || {}, null, 2))}</pre>
     <div class="approval-actions">
       <button class="btn small allow" data-allow="1">允许执行</button>
