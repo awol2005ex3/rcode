@@ -14,6 +14,27 @@
 let scrollScheduled = false;
 let stuck = true;
 let lastTop = 0;
+// Streaming ACP message chunks accumulate into one bubble in the main chat,
+// closed whenever a new turn starts or the transcript is replaced.
+let acpBubble = null;
+let acpBubbleText = '';
+
+function closeAcpBubble() {
+  acpBubble = null;
+  acpBubbleText = '';
+}
+
+function appendAcpMessage(text) {
+  if (!text) return;
+  if (!acpBubble || !acpBubble.isConnected) {
+    acpBubble = appendHtml('<div class="who">ACP</div><div class="md"></div>', 'msg msg-assistant');
+    acpBubbleText = '';
+  }
+  acpBubbleText += text;
+  const target = acpBubble.querySelector('.md');
+  if (target) target.innerHTML = md(acpBubbleText);
+  scrollToBottom();
+}
 
 function nearBottom(t, slack = 60) {
   return t.scrollHeight - t.scrollTop - t.clientHeight <= slack;
@@ -114,6 +135,7 @@ function showThinking(delta) {
 /// at every turn boundary so neither is left showing "进行中" after the run
 /// moves on. Null-safe: replay may switch sessions between any two events.
 function endThinking() {
+  closeAcpBubble();
   if (S.thinkingEntry) {
     traceEnd(S.thinkingEntry);
     S.thinkingEntry = null;
@@ -128,6 +150,7 @@ function endThinking() {
 }
 
 function resetTranscript() {
+  closeAcpBubble();
   $('#transcript').innerHTML = EMPTY_HTML;
   S.subagents.clear();
   stuck = true; // a fresh transcript starts pinned to the bottom
@@ -472,23 +495,41 @@ function applyEvent(event) {
       tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-prompt');
       break;
     case 'acp_message':
+      appendAcpMessage(p.text || '');
       tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-message');
       break;
     case 'acp_thought':
       tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-thought');
       break;
-    case 'acp_tool_start':
-      tracePush('tool', {
-        name: p.name || 'ACP 工具', args: p.args || {}, state: 'run', id: `acp-${p.id || ''}`,
-      }, `acp-tool-${p.id || ''}`);
-      break;
-    case 'acp_tool_update': {
-      const state = p.status === 'completed' ? 'ok' : (p.status === 'failed' ? 'err' : 'run');
-      tracePush('tool', {
-        name: p.name || 'ACP 工具', text: p.text || '', state, id: `acp-${p.id || ''}`,
-      }, `acp-tool-${p.id || ''}`);
+    case 'acp_tool_start': {
+      const key = `acp-${p.id || ''}`;
+      let item = S.toolIndex.get(key);
+      if (!item) item = startTool({ id: key, name: p.name || 'ACP 工具', args: p.args || {} });
+      if (p.args && Object.keys(p.args).length) item.args = { ...(item.args || {}), ...p.args };
+      updateToolCard(item);
       break;
     }
+    case 'acp_tool_update': {
+      const key = `acp-${p.id || ''}`;
+      let item = S.toolIndex.get(key);
+      if (!item) item = startTool({ id: key, name: p.name || 'ACP 工具', args: p.args || {} });
+      // Later updates often omit the title/input; keep the first known values.
+      if (p.name && p.name !== 'ACP 工具') item.name = p.name;
+      if (p.args && Object.keys(p.args).length) item.args = { ...(item.args || {}), ...p.args };
+      const state = p.status === 'completed' ? 'ok'
+        : (p.status === 'failed' || p.status === 'cancelled' ? 'err' : 'run');
+      item.state = state;
+      if (p.text) item.text = (item.text || '') + p.text;
+      updateToolCard(item);
+      const entry = tracePush('tool', {
+        name: item.name, args: item.args, text: item.text, state, id: p.id || '',
+      }, `tool-${key}`);
+      if (state !== 'run') traceEnd(entry);
+      break;
+    }
+    case 'acp_usage':
+      if (S.tab === 'context') loadContextStats();
+      break;
     case 'acp_plan':
       tracePush('acp', { text: `计划：${(p.entries || []).length} 项`, state: 'live' }, 'acp-plan');
       break;
@@ -496,6 +537,7 @@ function applyEvent(event) {
       tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live' }, 'acp-mode');
       break;
     case 'acp_finished': {
+      endThinking();
       const who = p.title || p.agent || '外部 agent';
       appendNote(`外部 ACP agent「${who}」已完成接管（${p.stop_reason || 'end_turn'}），结果已并入本会话上下文`);
       tracePush('acp', {
@@ -504,6 +546,7 @@ function applyEvent(event) {
       break;
     }
     case 'acp_failed':
+      endThinking();
       appendNote(p.message || 'ACP 接管失败', 'error');
       tracePush('acp', { text: p.message || 'ACP 接管失败', state: 'err' }, 'acp-session');
       break;

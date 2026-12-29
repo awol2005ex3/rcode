@@ -251,6 +251,17 @@ pub fn compute(
     // line. Collected in the same walk; structured fields are read directly,
     // no text parsing needed.
     let mut compactions: Vec<Value> = Vec::new();
+    // External ACP takeover activity, from the same persisted event log.
+    let mut acp_takeovers: u64 = 0;
+    let mut acp_messages: u64 = 0;
+    let mut acp_thoughts: u64 = 0;
+    let mut acp_tools: u64 = 0;
+    let mut acp_tools_completed: u64 = 0;
+    let mut acp_usage_reports: u64 = 0;
+    let mut acp_used_tokens: u64 = 0;
+    let mut acp_context_size: u64 = 0;
+    let mut acp_cost: f64 = 0.0;
+    let mut acp_by_tool: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
 
     for event in bus.history_since(0) {
         match event.kind.as_str() {
@@ -346,6 +357,37 @@ pub fn compute(
                 first_delta_ms = None;
                 thinking_first_ms = None;
                 thinking_last_ms = None;
+            }
+            "acp_started" => acp_takeovers += 1,
+            "acp_message" => acp_messages += 1,
+            "acp_thought" => acp_thoughts += 1,
+            "acp_tool_start" => {
+                acp_tools += 1;
+                if let Some(name) = event.payload.get("name").and_then(Value::as_str) {
+                    *acp_by_tool.entry(name.to_string()).or_insert(0) += 1;
+                }
+            }
+            "acp_tool_update" => {
+                if event.payload.get("status").and_then(Value::as_str) == Some("completed") {
+                    acp_tools_completed += 1;
+                }
+            }
+            "acp_usage" => {
+                acp_usage_reports += 1;
+                if let Some(used) = event.payload.get("used").and_then(Value::as_u64) {
+                    acp_used_tokens = acp_used_tokens.max(used);
+                }
+                if let Some(size) = event.payload.get("size").and_then(Value::as_u64) {
+                    acp_context_size = acp_context_size.max(size);
+                }
+                if let Some(amount) = event
+                    .payload
+                    .get("cost")
+                    .and_then(|c| c.get("amount"))
+                    .and_then(Value::as_f64)
+                {
+                    acp_cost = acp_cost.max(amount);
+                }
             }
             _ => {}
         }
@@ -490,6 +532,19 @@ pub fn compute(
     } else {
         0.0
     };
+    let mut acp_by_tool_rank: Vec<Value> = acp_by_tool
+        .into_iter()
+        .map(|(name, count)| json!({ "name": name, "count": count }))
+        .collect();
+    acp_by_tool_rank.sort_by(|a, b| {
+        let ac = a.get("count").and_then(Value::as_u64).unwrap_or(0);
+        let bc = b.get("count").and_then(Value::as_u64).unwrap_or(0);
+        bc.cmp(&ac).then_with(|| {
+            a.get("name").and_then(Value::as_str).unwrap_or("")
+                .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+    acp_by_tool_rank.truncate(8);
     let model_ms = model_wait_ms + model_think_ms;
     let tok_per_s = if model_wait_ms > 0 {
         stats.output_tokens as f64 / (model_wait_ms as f64 / 1000.0)
@@ -562,6 +617,21 @@ pub fn compute(
         },
         // Tool-result token ranking (descending).
         "tool_rank": tool_rank,
+        // External ACP agent activity. Its usage_update tokens are the external
+        // agent's own reported context window, kept separate from the built-in
+        // agent's cumulative provider_tokens.
+        "acp": {
+            "takeovers": acp_takeovers,
+            "messages": acp_messages,
+            "thoughts": acp_thoughts,
+            "tools": acp_tools,
+            "tools_completed": acp_tools_completed,
+            "usage_reports": acp_usage_reports,
+            "used_tokens": acp_used_tokens,
+            "context_size": acp_context_size,
+            "cost": acp_cost,
+            "by_tool": acp_by_tool_rank,
+        },
         // Tiered compaction: what unloading / fold blocks hold back, and how
         // much the raw transcript would cost without them.
         "tiered": {

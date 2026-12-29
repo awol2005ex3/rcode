@@ -803,51 +803,43 @@ pub fn translate_update(bus: &SharedBus, update: &Value) {
             }
         }
         Some("tool_call") | Some("tool_call_update") => {
-            let tool_call_id = update
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let tool_call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+            // `tool_call_update` often omits title on later updates; only send
+            // `name` when present so the UI keeps the first known title.
             let title = update
                 .get("title")
                 .and_then(Value::as_str)
-                .unwrap_or("ACP 工具")
-                .to_string();
-            let status = update
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .to_string();
+                .or_else(|| update.get("name").and_then(Value::as_str));
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("pending");
+            let mut payload = serde_json::Map::new();
+            payload.insert("id".into(), json!(tool_call_id));
+            if let Some(name) = title {
+                payload.insert("name".into(), json!(name));
+            }
+            if let Some(args) = update.get("rawInput") {
+                payload.insert("args".into(), args.clone());
+            }
             // 第一次见到这个工具调用 → tool_start；之后 → tool_update。
             if status == "pending" {
-                bus.emit(
-                    "acp_tool_start",
-                    json!({
-                        "id": tool_call_id,
-                        "name": title,
-                        "args": update.get("rawInput").cloned().unwrap_or(Value::Null),
-                        "kind": update.get("kind").cloned().unwrap_or(Value::Null),
-                    }),
-                );
-            } else {
-                let mut output = String::new();
-                if let Some(blocks) = update.get("content").and_then(Value::as_array) {
-                    for block in blocks {
-                        if let Some(t) = block.get("text").and_then(Value::as_str) {
-                            output.push_str(t);
-                        }
-                    }
+                if let Some(kind) = update.get("kind") {
+                    payload.insert("kind".into(), kind.clone());
                 }
-                bus.emit(
-                    "acp_tool_update",
-                    json!({
-                        "id": tool_call_id,
-                        "name": title,
-                        "status": status,
-                        "text": output,
-                    }),
-                );
+                bus.emit("acp_tool_start", Value::Object(payload));
+            } else {
+                payload.insert("status".into(), json!(status));
+                let output = tool_output_text(&content);
+                if !output.is_empty() {
+                    payload.insert("text".into(), json!(output));
+                }
+                bus.emit("acp_tool_update", Value::Object(payload));
             }
+        }
+        Some("usage_update") => {
+            bus.emit("acp_usage", json!({
+                "used": update.get("used"),
+                "size": update.get("size"),
+                "cost": update.get("cost"),
+            }));
         }
         Some("plan") => {
             let entries = update
@@ -870,6 +862,31 @@ pub fn translate_update(bus: &SharedBus, update: &Value) {
             // 在 rcode 的界面里没有对应呈现，静默忽略即可。
         }
     }
+}
+
+/// 从 `tool_call_update.content` 里取工具输出纯文本。
+/// ACP agent 可能发数组或单个 block，文本可能嵌在 `content.content.text`
+/// （如 OpenCode），也可能直接是 `content.text`。
+fn tool_output_text(content: &Value) -> String {
+    fn push_block(out: &mut String, block: &Value) {
+        for candidate in [block, block.get("content").unwrap_or(&Value::Null)] {
+            if let Some(text) = candidate.get("text").and_then(Value::as_str) {
+                out.push_str(text);
+                return;
+            }
+        }
+    }
+    let mut out = String::new();
+    match content {
+        Value::Array(blocks) => {
+            for block in blocks {
+                push_block(&mut out, block);
+            }
+        }
+        Value::Object(_) => push_block(&mut out, content),
+        _ => {}
+    }
+    out
 }
 
 /// 从一个 content block 数组或单个 block 里取纯文本。
@@ -956,6 +973,14 @@ mod tests {
                 ("TOKEN".into(), "a=b".into()),
             ]
         );
+        // OpenCode nests the text block under `content.content.text`.
+        let nested = json!([{ "type": "content", "content": { "type": "text", "text": "line 1\n" } }]);
+        assert_eq!(tool_output_text(&nested), "line 1\n");
+        let plain = json!({ "type": "text", "text": "hello" });
+        assert_eq!(tool_output_text(&plain), "hello");
+        let plain_array = json!([{ "text": "a" }, { "text": "b" }]);
+        assert_eq!(tool_output_text(&plain_array), "ab");
+
         // No effort selected: drop the effort flag and env var, keep the rest.
         agent.effort.clear();
         assert_eq!(expand_agent_args(&agent), vec!["--model", "claude-sonnet-4-5"]);

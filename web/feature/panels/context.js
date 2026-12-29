@@ -538,6 +538,24 @@ function renderContext(stats) {
       <div class="ctx-row"><span>上下文检查点</span><code>${msg.checkpoints ?? 0} 个压缩摘要</code></div>
     </div>`;
 
+  // ── 6b. ACP takeover activity (external agent) ───────────────────────
+  const acp = stats.acp || {};
+  const acpHtml = (acp.takeovers || acp.tools || acp.messages)
+    ? `<div class="ctx-card">
+        <div class="ctx-card-head"><strong>ACP 接管统计</strong><span class="ctx-badge dim">外部 agent</span></div>
+        <div class="ctx-grid">
+          <div class="ctx-metric"><div class="ctx-metric-val">${acp.takeovers ?? 0}</div><div class="ctx-metric-lab">接管次数</div></div>
+          <div class="ctx-metric"><div class="ctx-metric-val">${acp.tools ?? 0}</div><div class="ctx-metric-lab">工具调用</div></div>
+          <div class="ctx-metric"><div class="ctx-metric-val">${acp.messages ?? 0}</div><div class="ctx-metric-lab">正文块</div></div>
+          <div class="ctx-metric"><div class="ctx-metric-val">${acp.thoughts ?? 0}</div><div class="ctx-metric-lab">思考块</div></div>
+        </div>
+        <div class="ctx-row"><span>外部报告用量</span><code>${fmtNum(acp.used_tokens ?? 0)} tokens${acp.context_size ? ` / ${fmtNum(acp.context_size)}` : ''}</code></div>
+        ${acp.cost ? `<div class="ctx-row"><span>外部报告费用</span><code>$${Number(acp.cost).toFixed(4)}</code></div>` : ''}
+        ${(acp.by_tool || []).length ? `<div class="ctx-foot">工具排行：${acp.by_tool.map((t) => `${esc(t.name)} ×${t.count}`).join(' · ')}</div>` : ''}
+        <div class="ctx-foot">来自外部 ACP agent 的事件与 usage_update，与内置 agent 的 token 累计分开统计。</div>
+      </div>`
+    : '';
+
   // ── 7. compaction history ─────────────────────────────────────────────
   const compHtmlHist = compactions.length
     ? `<div class="ctx-card">
@@ -566,6 +584,7 @@ function renderContext(stats) {
     ${usageHtml}
     ${toolHtml}
     ${msgHtml}
+    ${acpHtml}
     ${compHtmlHist}`;
   const btn = $('#btn-reload-context');
   if (btn) btn.onclick = loadContextStats;

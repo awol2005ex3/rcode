@@ -28,7 +28,7 @@ const EVENT_KINDS = [
   // `acp_thought` the agent's output, `acp_tool_*` its tool calls, and
   // `acp_started` / `acp_finished` / `acp_failed` the boundaries.
   'acp_started', 'acp_prompt', 'acp_message', 'acp_thought',
-  'acp_tool_start', 'acp_tool_update', 'acp_plan', 'acp_mode',
+  'acp_tool_start', 'acp_tool_update', 'acp_usage', 'acp_plan', 'acp_mode',
   'acp_finished', 'acp_failed',
 ];
 
