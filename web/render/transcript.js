@@ -210,6 +210,13 @@ function applyEvent(event) {
       S.questions.clear();
     }
     S.replaying = false;
+    // A sidebar search hit opened this session: the transcript only exists once
+    // the replay landed, so scroll to the matched event now (search.js).
+    if (S.pendingJump && S.pendingJump.sessionId === S.currentId) {
+      const seq = Number(S.pendingJump.seq) || 0;
+      S.pendingJump = null;
+      setTimeout(() => { if (typeof revealSearchHit === 'function') revealSearchHit(seq); }, 80);
+    }
     setState(event.payload && event.payload.running ? 'running' : 'idle',
       event.payload && event.payload.running ? '运行中（已恢复）' : '空闲');
     // Keep the sidebar dot in step with the recovered run state.
@@ -252,6 +259,9 @@ function applyEvent(event) {
         const entry = tracePush('user', { text: p.text || '' });
         entry.dom = `trace-${entry.order}`;
         node.id = entry.dom;
+        // Event seq stamped for the sidebar full-text search: a hit carries the
+        // seq of the event its text came from, so a click can scroll here.
+        node.dataset.seq = String(event.seq);
         S.streaming = null;
         // A new user turn starts a fresh checklist (dsh todo semantics).
         S.todos = [];
@@ -311,6 +321,9 @@ function applyEvent(event) {
         }
         const target = streamingMd();
         if (target) { target.innerHTML = md(p.text || S.streaming.text); renderDiagrams(target).catch(() => {}); }
+        // One seq for the whole assistant bubble: a `response` or `thinking`
+        // hit both come from this message_end event.
+        if (S.streaming && S.streaming.el) S.streaming.el.dataset.seq = String(event.seq);
         if (S.streaming.traceEntry) {
           S.streaming.traceEntry.text = p.text || S.streaming.text;
           traceEnd(S.streaming.traceEntry);
@@ -351,6 +364,9 @@ function applyEvent(event) {
       item.result = p.result;
       item.text = resultText(p.result);
       updateToolCard(item);
+      // A `tool_result` hit carries this event's seq, so the card is stamped
+      // here (not at tool_start) to keep search jumps aligned with the output.
+      if (item.el) item.el.dataset.seq = String(event.seq);
       renderTimeline();
       // Reflect the settled state on the trajectory row; its duration comes
       // from startedAt/endedAt (set by traceEnd), matching the other rows.

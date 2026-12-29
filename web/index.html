@@ -43,6 +43,10 @@
           <span>会话</span>
           <button id="new-session" class="icon-btn" title="新建会话"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
         </div>
+        <div class="session-search">
+          <input id="session-search" type="search" placeholder="搜索会话全文（标题 / 提问 / 回答 / 思考 / 工具）" autocomplete="off" spellcheck="false" />
+        </div>
+        <div id="search-results" class="search-results hidden"></div>
         <div id="session-list" class="session-list"></div>
       </div>
 
@@ -609,6 +613,7 @@
   <script src="/panels-git-dialogs.js?v=__ASSET_V__"></script>
   <script src="/panels-bench.js?v=__ASSET_V__"></script>
   <script src="/sessions.js?v=__ASSET_V__"></script>
+  <script src="/search.js?v=__ASSET_V__"></script>
   <script src="/settings.js?v=__ASSET_V__"></script>
   <script src="/settings-list.js?v=__ASSET_V__"></script>
   <script src="/settings-auth.js?v=__ASSET_V__"></script>

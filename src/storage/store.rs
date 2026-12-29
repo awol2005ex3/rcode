@@ -2935,6 +2935,8 @@ impl WorkspaceDb {
         let conn = Connection::open(&db_path)
             .with_context(|| format!("open {}", db_path.display()))?;
         conn.execute_batch(SCHEMA_WORKSPACE)?;
+        conn.execute_batch(crate::storage::search::SCHEMA)?;
+        crate::storage::search::ensure_index(&conn)?;
         ensure_workspace_capability_columns(&conn)?;
         ensure_memory_embedding_columns(&conn)?;
         ensure_bench_usage_columns(&conn)?;
@@ -2959,6 +2961,8 @@ impl WorkspaceDb {
         // of "no such table" (still no filesystem side effects).
         let conn = Connection::open_in_memory().expect("open inert sqlite");
         let _ = conn.execute_batch(SCHEMA_WORKSPACE);
+        let _ = conn.execute_batch(crate::storage::search::SCHEMA);
+        let _ = crate::storage::search::ensure_index(&conn);
         Self {
             conn: Arc::new(Mutex::new(conn)),
             root: std::env::temp_dir().join("rcode-inert"),
@@ -3351,10 +3355,13 @@ impl WorkspaceDb {
 
     pub fn rename(&self, id: &str, title: &str) -> Result<()> {
         let conn = lock(&self.conn);
+        let now = now_ms();
         conn.execute(
             "UPDATE session SET title=?2, updated_at=?3 WHERE id=?1",
-            params![id, title, now_ms()],
+            params![id, title, now],
         )?;
+        // The title is a searchable field, so the index row follows the rename.
+        crate::storage::search::sync_title(&conn, id, title, now)?;
         Ok(())
     }
 
@@ -3370,6 +3377,9 @@ impl WorkspaceDb {
         tx.execute("DELETE FROM message_blob WHERE session_id=?1", params![id])?;
         tx.execute("DELETE FROM compaction_block WHERE session_id=?1", params![id])?;
                 tx.execute("DELETE FROM compaction_ref WHERE session_id=?1", params![id])?;
+        // The search index is a derivation of `events`: dropping its rows in the
+        // same transaction keeps a deleted session's text searchable.
+        crate::storage::search::forget(&tx, id)?;
         tx.commit()?;
         Ok(())
     }
@@ -3503,6 +3513,37 @@ impl WorkspaceDb {
             |r| r.get(0),
         )?;
         Ok(seq.max(0) as u64)
+    }
+
+    // ---- full-text search (derived from `events`, see storage/search.rs) ----
+
+    /// Catch the derived index up to the append-only event log, then search
+    /// every session in this workspace. Best hit per session, ranked.
+    pub fn search_sessions(
+        &self,
+        query: &str,
+        filter: &crate::storage::search::Filter<'_>,
+    ) -> Result<crate::storage::search::Answer> {
+        let mut conn = lock(&self.conn);
+        crate::storage::search::search(&mut conn, query, filter)
+    }
+
+    /// Catch the index up without answering (startup backfill).
+    pub fn search_index_pending(&self, max_rows: usize) -> Result<crate::storage::search::Coverage> {
+        let mut conn = lock(&self.conn);
+        crate::storage::search::index_pending(&mut conn, max_rows)
+    }
+
+    /// Every ranked match of one session, for in-session jump navigation.
+    pub fn search_session(
+        &self,
+        session_id: &str,
+        query: &str,
+        fields: Option<&[i64]>,
+        limit: usize,
+    ) -> Result<crate::storage::search::Answer> {
+        let mut conn = lock(&self.conn);
+        crate::storage::search::search_within(&mut conn, session_id, query, fields, limit)
     }
 
     // ---- rpi message transcript ----

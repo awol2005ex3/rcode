@@ -3,4 +3,5 @@
 
 pub mod events;
 pub mod protocol;
+pub mod search;
 pub mod store;

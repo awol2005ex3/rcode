@@ -99,6 +99,9 @@ async fn async_main() -> Result<()> {
     let state = build_app_state()?;
     let (cli_host, cli_port) = parse_bind_args();
     let addr = resolve_addr(cli_host, cli_port);
+    // Background catch-up for the session full-text index (see api.rs).
+    // DIAG: temporarily disabled
+    // api::warm_search_index(state.clone()).await;
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("rcode web  ->  http://{addr}");

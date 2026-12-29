@@ -52,6 +52,8 @@ pub fn run() -> Result<()> {
             let port = tauri::async_runtime::block_on(async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
                 let port = listener.local_addr()?.port();
+                // Background catch-up for the session full-text index.
+                crate::api::warm_search_index(state.clone()).await;
                 // Spawn the axum server in the background; it lives for the
                 // lifetime of the Tauri app process.
                 tauri::async_runtime::spawn(async move {

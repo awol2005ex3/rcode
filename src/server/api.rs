@@ -250,6 +250,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/panels-git-dialogs.js", get(panels_git_dialogs_js))
         .route("/panels-bench.js", get(panels_bench_js))
         .route("/sessions.js", get(sessions_js))
+        .route("/search.js", get(search_js))
         .route("/settings.js", get(settings_js))
         .route("/settings-list.js", get(settings_list_js))
         .route("/settings-auth.js", get(settings_auth_js))
@@ -329,6 +330,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/{id}/export", get(export_session))
         .route("/api/sessions/{id}/diffs", get(get_diffs))
         .route("/api/sessions/{id}/context-stats", get(get_context_stats))
+        .route("/api/search/sessions", get(search_sessions))
+        .route("/api/sessions/{id}/search", get(search_one_session))
         .route("/api/memory", get(get_memory))
         .route("/api/memory/promote", axum::routing::post(promote_memory))
         .route("/api/memory/{id}", axum::routing::delete(delete_memory))
@@ -1091,7 +1094,7 @@ fn redirect_with(location: &str, cookies: Vec<String>) -> Response {
 fn asset_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-    let assets: [&[u8]; 23] = [
+    let assets: [&[u8]; 24] = [
         include_str!("../../web/index.html").as_bytes(),
         include_str!("../../web/core/app.js").as_bytes(),
         include_str!("../../web/core/core.js").as_bytes(),
@@ -1107,6 +1110,7 @@ fn asset_version() -> &'static str {
         include_str!("../../web/feature/panels/git-dialogs.js").as_bytes(),
         include_str!("../../web/feature/panels/bench.js").as_bytes(),
         include_str!("../../web/feature/sessions.js").as_bytes(),
+        include_str!("../../web/feature/search.js").as_bytes(),
         include_str!("../../web/feature/settings.js").as_bytes(),
         include_str!("../../web/feature/settings/list.js").as_bytes(),
         include_str!("../../web/feature/settings/auth.js").as_bytes(),
@@ -1223,6 +1227,10 @@ async fn panels_bench_js() -> Response {
 
 async fn sessions_js() -> Response {
     js_response(include_str!("../../web/feature/sessions.js"))
+}
+
+async fn search_js() -> Response {
+    js_response(include_str!("../../web/feature/search.js"))
 }
 
 async fn settings_js() -> Response {
@@ -3111,6 +3119,30 @@ async fn load_persisted_session(state: &SharedState, id: &str) -> Option<Arc<Ses
     None
 }
 
+/// Warm the session full-text index in the background at startup, so the first
+/// search answers from a caught-up derivation instead of a partial one. Bounded
+/// and best-effort: every search still catches the index up on its own, and the
+/// rows are a derivation of `events` (never a second source of truth).
+pub async fn warm_search_index(state: SharedState) {
+    let dbs: Vec<Arc<WorkspaceDb>> = state.workspaces.read().await.values().cloned().collect();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            for db in dbs {
+                match db.search_index_pending(20_000) {
+                    Ok(coverage) if !coverage.complete => tracing::info!(
+                        "search index: {} docs so far, backlog remains in {}",
+                        coverage.docs,
+                        db.data_root().display()
+                    ),
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!("search index: {err:#}"),
+                }
+            }
+        })
+        .await;
+    });
+}
+
 /// Sessions are grouped by workspace. With auth on, each user sees only the
 /// sessions they own (admin included); regular users additionally see only
 /// their single locked workspace group. With auth off behaviour is unchanged.
@@ -3632,6 +3664,176 @@ async fn get_context_stats(
     let cfg = state.config.read().await.clone();
     let stats = context_stats::compute(&session.store, &session.bus, &cfg)?;
     Ok(Json(stats))
+}
+
+// ---------------------------------------------------------------------------
+// session full-text search (derived index over `events`, see storage/search.rs)
+// ---------------------------------------------------------------------------
+
+/// Query params for both search endpoints. `fields` is a comma-separated subset
+/// of `title,prompt,response,thinking,tool_call,tool_result`; `limit` is clamped
+/// server-side; `workspace` / `exclude` only mean something cross-session.
+#[derive(Debug, Deserialize)]
+struct SessionSearchQuery {
+    q: Option<String>,
+    fields: Option<String>,
+    limit: Option<usize>,
+    workspace: Option<String>,
+    exclude: Option<String>,
+}
+
+fn search_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(crate::storage::search::DEFAULT_LIMIT)
+        .clamp(1, crate::storage::search::MAX_LIMIT)
+}
+
+fn search_fields(raw: Option<&str>) -> Option<Vec<i64>> {
+    let names: Vec<String> = raw?
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    crate::storage::search::field_ids(&names)
+}
+
+/// Cross-session search over every workspace the caller may see: admin gets all
+/// configured workspaces (optionally narrowed by `workspace`), a regular user
+/// only their locked one. Ownership is applied here — the index itself stays
+/// ownership-agnostic (invariant 35).
+async fn search_sessions(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Query(query): Query<SessionSearchQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let q = query.q.unwrap_or_default().trim().to_string();
+    if q.is_empty() {
+        return Ok(Json(
+            json!({ "query": "", "items": [], "docs": 0, "complete": true }),
+        ));
+    }
+    // Resolve the locked workspace before touching the shared DB map, so no
+    // await happens while the read guard is held (same order as `list_sessions`).
+    let enforced = state.auth.read().await.enabled;
+    let locked_id = if enforced && !user.0.is_admin() {
+        let root = state.workspace_for(&user.0).await?;
+        state.global.ensure_workspace(&root, "workspace")?.id
+    } else {
+        String::new()
+    };
+    let limit = search_limit(query.limit);
+    let fields = search_fields(query.fields.as_deref());
+    let exclude: Vec<String> = query
+        .exclude
+        .iter()
+        .flat_map(|id| id.split(','))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+    let dbs = state.workspaces.read().await;
+    // Narrow the target list here (async, cheap), then do every SQLite step off
+    // the runtime: catching the derived index up writes up to
+    // `INDEX_BATCH_ROWS` rows, which must not sit on a tokio worker.
+    let mut targets: Vec<(String, Arc<WorkspaceDb>)> = Vec::new();
+    for (id, db) in dbs.iter() {
+        if !locked_id.is_empty() {
+            if *id != locked_id {
+                continue;
+            }
+        } else if let Some(want) = query.workspace.as_deref() {
+            if want != *id {
+                continue;
+            }
+        }
+        targets.push((id.clone(), db.clone()));
+    }
+    drop(dbs);
+    let global = state.global.clone();
+    let username = user.0.username.clone();
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let mut items: Vec<crate::storage::search::Hit> = Vec::new();
+        let mut docs = 0usize;
+        let mut complete = true;
+        for (_id, db) in &targets {
+            // Visible sessions of this workspace: with auth on, only the caller's
+            // own (unowned pre-auth sessions stay hidden from everyone, as in the
+            // session list).
+            let only: Option<Vec<String>> = if enforced {
+                let mut allowed = Vec::new();
+                for meta in db.list_sessions()? {
+                    if global.session_owner(&meta.id)? == Some(username.clone()) {
+                        allowed.push(meta.id);
+                    }
+                }
+                Some(allowed)
+            } else {
+                None
+            };
+            let filter = crate::storage::search::Filter {
+                only: only.as_deref(),
+                exclude: &exclude,
+                fields: fields.as_deref(),
+                limit,
+            };
+            let answer = db.search_sessions(&q, &filter)?;
+            docs += answer.docs;
+            complete &= answer.complete;
+            items.extend(answer.items);
+        }
+        // Re-rank across workspaces: score first, then recency.
+        items.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.time.cmp(&a.time))
+        });
+        items.truncate(limit);
+        Ok(json!({
+            "query": q,
+            "items": items,
+            "docs": docs,
+            "complete": complete,
+        }))
+    })
+    .await
+    .map_err(|err| ApiError::bad(anyhow!("会话搜索任务失败：{err}")))??;
+    Ok(Json(payload))
+}
+
+/// Every match inside one session, ranked, so the browser can jump between them.
+async fn search_one_session(
+    State(state): State<SharedState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    Query(query): Query<SessionSearchQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let q = query.q.unwrap_or_default().trim().to_string();
+    if q.is_empty() {
+        return Ok(Json(
+            json!({ "query": "", "items": [], "docs": 0, "complete": true }),
+        ));
+    }
+    // `find_session` enforces ownership (invariant 35) and binds the store that
+    // holds this session's derived index rows.
+    let session = find_session(&state, &id, &user.0).await?;
+    let store = session.store.clone();
+    let fields = search_fields(query.fields.as_deref());
+    let limit = search_limit(query.limit);
+    // Same rule as the cross-session endpoint: index catch-up is blocking work.
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let answer = store.search_session(&id, &q, fields.as_deref(), limit)?;
+        Ok(json!({
+            "query": answer.query,
+            "items": answer.items,
+            "docs": answer.docs,
+            "complete": answer.complete,
+        }))
+    })
+    .await
+    .map_err(|err| ApiError::bad(anyhow!("会话搜索任务失败：{err}")))??;
+    Ok(Json(payload))
 }
 
 // ---------------------------------------------------------------------------

@@ -1075,6 +1075,14 @@ impl Session {
             };
             tools.extend(crate::agent::memory::build_memory_tools(mt));
         }
+        // Session full-text search (see `agent/session_search.rs`): the model can
+        // recover what an earlier session decided instead of re-reading the
+        // timeline. Data-only read over this session's own workspace DB, so it
+        // needs no approval gate.
+        tools.push(Arc::new(crate::agent::session_search::SessionSearchTool::new(
+            &self.store,
+            self.meta.id.clone(),
+        )));
         tools.extend(caps.extra_tools);
         // Sub-agent delegation (see `agent/subagent.rs`): the agent can hand an
         // independent sub-task to a child agent. The child runs in its own

@@ -46,6 +46,9 @@ const EMPTY_HTML = `
 
 const S = {
   sessions: [], groups: [], activeWorkspaceId: '', currentId: null,
+  // Sidebar search jump: { sessionId, seq } set when a hit opens another
+  // session, consumed by transcript.js at `replay_end`.
+  pendingJump: null,
   es: null, lastSeq: 0, config: null, settings: null,
   busy: false, tab: 'files', streaming: null, replaying: true,
   settingsTab: 'models',
