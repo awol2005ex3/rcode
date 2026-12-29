@@ -39,11 +39,11 @@ const PROTOCOL_VERSION: u32 = 1;
 /// 等待外部 agent 响应单个 JSON-RPC 请求的上限。
 const REQUEST_TIMEOUT_SECS: u64 = 120;
 
-/// 单个 `session/update` 文本块的长度上限，防止外部 agent 灌爆事件表。
-const MAX_TEXT_CHARS: usize = 64 * 1024;
+/// 单个 `session/update` 文本块的字节上限，防止外部 agent 灌爆事件表。
+const MAX_TEXT_BYTES: usize = 64 * 1024;
 
-/// 外部 agent 结论回灌进 `messages` 表时的长度上限。
-const MAX_HANDOFF_CHARS: usize = 12_000;
+/// 外部 agent 结论回灌进 `messages` 表时的字节上限。
+const MAX_HANDOFF_BYTES: usize = 12_000;
 
 /// 授权请求等待用户响应的上限（秒）。与内置审批门一致。
 const PERMISSION_TIMEOUT_SECS: u64 = 300;
@@ -909,11 +909,21 @@ fn content_text(content: &Value) -> Option<String> {
     if out.trim().is_empty() {
         return None;
     }
-    if out.len() > MAX_TEXT_CHARS {
-        out.truncate(MAX_TEXT_CHARS);
+    if out.len() > MAX_TEXT_BYTES {
+        truncate_utf8(&mut out, MAX_TEXT_BYTES);
         out.push_str("…（已截断）");
     }
     Some(out)
+}
+
+/// 按 UTF-8 字符边界把字符串截断到不超过 `max_bytes` 字节。
+/// `String::truncate` 要求参数是字符边界，直接传字节上限会在中文等
+/// 多字节字符中间 panic。
+pub(crate) fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let cut = s.floor_char_boundary(max_bytes);
+        s.truncate(cut);
+    }
 }
 
 /// 拼出回灌给原会话模型的交接说明。
@@ -930,8 +940,8 @@ pub fn build_handoff(agent: &AgentInfo, outcome: &TakeoverOutcome) -> String {
         handoff.push('\n');
     }
     handoff.push_str("\n请基于以上结果继续原任务；外部 agent 已经完成的部分不要重复做。");
-    if handoff.len() > MAX_HANDOFF_CHARS {
-        handoff.truncate(MAX_HANDOFF_CHARS);
+    if handoff.len() > MAX_HANDOFF_BYTES {
+        truncate_utf8(&mut handoff, MAX_HANDOFF_BYTES);
         handoff.push_str("\n…（交接说明已截断）");
     }
     handoff
@@ -991,5 +1001,39 @@ mod tests {
                 ("TOKEN".into(), "a=b".into()),
             ]
         );
+    }
+
+    #[test]
+    fn utf8_truncation_never_panics_on_multibyte_text() {
+        let agent = AgentInfo {
+            name: "acp".into(),
+            title: Some("测试代理".into()),
+            version: "1.0".into(),
+        };
+        let outcome = TakeoverOutcome {
+            stop_reason: "end_turn".into(),
+            text: "中文结论".repeat(MAX_HANDOFF_BYTES),
+            handoff: String::new(),
+        };
+        let handoff = build_handoff(&agent, &outcome);
+        assert!(handoff.ends_with("\n…（交接说明已截断）"));
+        assert!(handoff.len() <= MAX_HANDOFF_BYTES + "\n…（交接说明已截断）".len());
+
+        let block = json!({ "type": "text", "text": "中文输出".repeat(MAX_TEXT_BYTES) });
+        let text = content_text(&block).expect("non-empty text");
+        assert!(text.ends_with("…（已截断）"));
+        assert!(!text.contains('\u{FFFD}'));
+
+        let mut s = "a中b文".to_string();
+        truncate_utf8(&mut s, 2);
+        assert_eq!(s, "a");
+        let mut s = "a中b文".to_string();
+        truncate_utf8(&mut s, 4);
+        assert_eq!(s, "a中");
+        let mut s = "a中b文".to_string();
+        truncate_utf8(&mut s, 5);
+        assert_eq!(s, "a中b");
+        truncate_utf8(&mut s, 100);
+        assert_eq!(s, "a中b");
     }
 }

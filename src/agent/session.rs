@@ -1433,9 +1433,7 @@ impl Session {
                     {
                         if let Ok(mut guard) = collected_for_update.lock() {
                             guard.push_str(text);
-                            if guard.len() > 64 * 1024 {
-                                guard.truncate(64 * 1024);
-                            }
+                            crate::agent::acp::truncate_utf8(&mut guard, 64 * 1024);
                         }
                     }
                 },
