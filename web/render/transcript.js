@@ -453,8 +453,19 @@ function applyEvent(event) {
       const ver = p.version ? ` ${p.version}` : '';
       const detail = [p.model ? `模型 ${p.model}` : '', p.effort ? `思考 ${p.effort}` : '']
         .filter(Boolean).join(' · ');
-      appendNote(`外部 ACP agent「${who}」${ver}${detail ? `（${detail}）` : ''} 已接管本会话`, 'info');
+      appendNote(`外部 ACP agent「${who}」${ver}${detail ? `（${detail}）` : ''} 已接管本会话，运行过程见右侧「时间线」`, 'info');
       tracePush('acp', { text: `${who} 接管会话`, state: 'live' }, 'acp-session');
+      if (!S.replaying) {
+        // ACP output goes to the inspector timeline, not the main transcript.
+        // Surface it on live takeover so the session never looks silently stuck.
+        if (typeof layout !== 'undefined' && layout.inspFolded) {
+          layout.inspFolded = false;
+          applyLayout();
+          saveLayout();
+        }
+        switchTab('timeline');
+        applyTabVisibility();
+      }
       break;
     }
     case 'acp_prompt':

@@ -216,7 +216,7 @@ impl Client {
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }),
-                timeout,
+                Some(timeout),
             )
             .await?;
         // 协议版本不匹配时明确报错，避免后续字段错位带来的怪异行为。
@@ -261,8 +261,10 @@ impl Client {
         let result = self
             .request(
                 "session/new",
-                json!({ "cwd": cwd.to_string_lossy() }),
-                timeout,
+                // ACP v1 requires `mcpServers` (an array, may be empty). External
+                // agents using strict schema validation reject the request without it.
+                json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
+                Some(timeout),
             )
             .await?;
         let session_id = result
@@ -276,7 +278,7 @@ impl Client {
                 .request(
                     "session/set_mode",
                     json!({ "sessionId": session_id, "modeId": mode }),
-                    timeout,
+                    Some(timeout),
                 )
                 .await
             {
@@ -288,9 +290,11 @@ impl Client {
 
     /// `session/prompt`：发一轮用户消息，等外部 agent 跑完这一轮。
     ///
+    /// `timeout` 是**空闲超时**：每次 `session/update` 或反向请求都会重置，
+    /// 因此持续有进展的长任务不会被固定的总时长掐断；真正卡住不动才报错。
     /// `on_update` 收到每条 `session/update` 的 `params`，由调用方翻译成
     /// rcode 的事件；期间外部 agent 反向发来的授权 / 文件请求由
-    /// `serve_inbound` 处理并回��。
+    /// `serve_inbound` 处理并回应。
     pub async fn prompt(
         &self,
         session_id: &str,
@@ -299,37 +303,39 @@ impl Client {
         mut on_update: impl FnMut(Value),
         mut serve_inbound: impl FnMut(Inbound) -> futures_util::future::BoxFuture<'static, Value>,
     ) -> Result<TakeoverOutcome, String> {
+        enum Step {
+            Done(Result<Value, String>),
+            Inbound(Option<Inbound>),
+        }
         let params = json!({
             "sessionId": session_id,
             "prompt": [{ "type": "text", "text": text }]
         });
-        let result = tokio::time::timeout(timeout, async {
-            // inbound 与 prompt 应答并行：外部 agent 可能在跑的过程中请求授权。
-            let request = self.request("session/prompt", params.clone(), timeout);
-            tokio::pin!(request);
-            loop {
+        // inbound 与 prompt 应答并行：外部 agent 可能在跑的过程中请求授权。
+        let request = self.request("session/prompt", params, None);
+        tokio::pin!(request);
+        let result = loop {
+            let step = tokio::time::timeout(timeout, async {
                 tokio::select! {
-                    res = &mut request => return res,
-                    inbound = self.next_inbound() => {
-                        let Some(inbound) = inbound else {
-                            // 通道关闭：外部 agent 进程已退出，请求会自行失败。
-                            continue;
-                        };
-                        match inbound {
-                            Inbound::Update(update) => {
-                                on_update(update);
-                            }
-                            other => {
-                                let answer = serve_inbound(other).await;
-                                self.reply(answer).await;
-                            }
-                        }
-                    }
+                    res = &mut request => Step::Done(res),
+                    inbound = self.next_inbound() => Step::Inbound(inbound),
                 }
+            })
+            .await
+            .map_err(|_| format!("ACP 接管超时（{}s 无进展）", timeout.as_secs()))?;
+            match step {
+                Step::Done(res) => break res?,
+                Step::Inbound(Some(inbound)) => match inbound {
+                    Inbound::Update(update) => on_update(update),
+                    other => {
+                        let answer = serve_inbound(other).await;
+                        self.reply(answer).await;
+                    }
+                },
+                // 通道关闭：外部 agent 进程已退出，request 会自行失败。
+                Step::Inbound(None) => continue,
             }
-        })
-        .await
-        .map_err(|_| format!("ACP 接管超时（{}s）", timeout.as_secs()))??;
+        };
 
         let stop_reason = result
             .get("stopReason")
@@ -359,12 +365,12 @@ impl Client {
             .await;
     }
 
-    /// 发一个 JSON-RPC 请求并等应答。
+    /// 发一个 JSON-RPC 请求并等应答。`None` 表示由调用方自己管超时。
     async fn request(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let payload = serde_json::to_string(&json!({
@@ -381,10 +387,13 @@ impl Client {
                 reply: Some((id, sender)),
             })
             .map_err(|_| "ACP agent 进程已退出".to_string())?;
-        tokio::time::timeout(timeout, receiver)
-            .await
-            .map_err(|_| format!("ACP `{method}` 超时（{}s）", timeout.as_secs()))?
-            .map_err(|_| "ACP agent 进程已退出".to_string())?
+        let answer = match timeout {
+            Some(duration) => tokio::time::timeout(duration, receiver)
+                .await
+                .map_err(|_| format!("ACP `{method}` 超时（{}s）", duration.as_secs()))?,
+            None => receiver.await,
+        };
+        answer.map_err(|_| "ACP agent 进程已退出".to_string())?
     }
 
     /// 发一个 JSON-RPC 通知（无 id，不等应答）。

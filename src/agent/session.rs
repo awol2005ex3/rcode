@@ -1296,6 +1296,17 @@ impl Session {
         task: String,
         agent: crate::protocol::AcpAgentConfig,
     ) -> Result<()> {
+        let task = if task.trim().is_empty() {
+            self.last_user_request().await
+                .ok_or_else(|| anyhow!("ACP 接管需要具体任务：请先描述要交给外部 agent 的任务"))?
+        } else {
+            task
+        };
+        // Show the handed-over task in the main transcript and timeline (and on
+        // replay), just like a normal user turn — otherwise ACP takeover looks
+        // like it silently swallowed the prompt.
+        self.bus.emit("user_message", json!({ "text": task, "image_count": 0 }));
+
         // Stop the built-in agent first: two agents writing the same workspace
         // would race on the diff snapshots and the approval gate.
         {
@@ -1314,6 +1325,9 @@ impl Session {
         let timeout = Duration::from_secs(
             crate::agent::acp::agent_timeout_secs(&agent).max(30),
         );
+        // Handshake / session creation should fail fast rather than inheriting
+        // a multi-hour prompt timeout and leaving the UI stuck on "starting".
+        let handshake_timeout = timeout.min(Duration::from_secs(60));
 
         let label = if agent.name.trim().is_empty() {
             command.clone()
@@ -1332,7 +1346,7 @@ impl Session {
             &command,
             &args,
             &workspace,
-            timeout,
+            handshake_timeout,
             &env,
         )
         .await
@@ -1355,21 +1369,26 @@ impl Session {
             }),
         );
 
+        self.bus.emit(
+            "status",
+            json!({
+                "state": "running",
+                "text": format!("外部 ACP agent「{label}」已连接，正在创建会话…"),
+            }),
+        );
+
         let session_id = client
-            .new_session(&workspace, timeout, &mode)
+            .new_session(&workspace, handshake_timeout, &mode)
             .await
             .map_err(|e| anyhow!("ACP session/new 失败：{e}"))?;
 
-        // The task handed over: the last real user request from this
-        // transcript, so the external agent continues the conversation rather
-        // than starting from scratch.
-        let task = if task.trim().is_empty() {
-            self.last_user_request().await.unwrap_or_else(|| {
-                "请接手当前会话未完成的任务，先了解现状再继续。".to_string()
-            })
-        } else {
-            task
-        };
+        self.bus.emit(
+            "status",
+            json!({
+                "state": "running",
+                "text": format!("外部 ACP agent「{label}」执行任务中（{}s 无进展超时）…", timeout.as_secs()),
+            }),
+        );
 
         self.bus.emit(
             "acp_prompt",
@@ -1476,6 +1495,11 @@ impl Session {
 
         let handoff = crate::agent::acp::build_handoff(&agent_info, &outcome);
 
+        self.bus.emit(
+            "status",
+            json!({ "state": "running", "text": "ACP 接管完成，正在并入本会话上下文…" }),
+        );
+
         // Feed the conclusion into the model context: append it to the
         // transcript so the next `build_agent()` picks it up (invariant 13 —
         // the `messages` table is the model's context, the `events` table is
@@ -1497,7 +1521,7 @@ impl Session {
 
     /// The last real user request in this transcript, used as the task handed
     /// to the external agent when the caller did not supply one.
-    async fn last_user_request(&self) -> Option<String> {
+    pub async fn last_user_request(&self) -> Option<String> {
         let messages = self.store.read_messages(&self.meta.id).ok()?;
         for message in messages.iter().rev() {
             if let AgentMessage::User(user) = message {

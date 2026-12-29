@@ -3535,7 +3535,16 @@ async fn post_acp_takeover(
     if session.is_running() {
         return Err(ApiError::bad(anyhow!("该会话正在运行中，请先等待或点击中断")));
     }
-    let task = req.task.trim().to_string();
+    let task = if req.task.trim().is_empty() {
+        session.last_user_request().await.unwrap_or_default()
+    } else {
+        req.task.trim().to_string()
+    };
+    if task.trim().is_empty() {
+        return Err(ApiError::bad(anyhow!(
+            "ACP 接管需要具体任务：请先在输入框描述任务，再点「ACP 接管」"
+        )));
+    }
     let runner = session.clone();
     let handle = tokio::spawn(async move {
         if let Err(err) = runner.acp_takeover(task, agent).await {
