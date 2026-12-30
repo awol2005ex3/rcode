@@ -1277,6 +1277,7 @@ impl Session {
     pub async fn acp_takeover(
         self: &Arc<Self>,
         task: String,
+        images: Vec<PromptImage>,
         agent: crate::protocol::AcpAgentConfig,
     ) -> Result<()> {
         if self.running.swap(true, Ordering::SeqCst) {
@@ -1285,7 +1286,7 @@ impl Session {
         let _guard = RunGuard(self.clone());
         self.cancel_requested.store(false, Ordering::SeqCst);
 
-        let result = self.acp_takeover_inner(task, agent).await;
+        let result = self.acp_takeover_inner(task, images, agent).await;
 
         // Whatever happened, the session must not stay "running": the built-in
         // agent may continue afterwards, and the UI must be able to send again.
@@ -1302,6 +1303,7 @@ impl Session {
     async fn acp_takeover_inner(
         self: &Arc<Self>,
         task: String,
+        images: Vec<PromptImage>,
         agent: crate::protocol::AcpAgentConfig,
     ) -> Result<()> {
         let task = if task.trim().is_empty() {
@@ -1313,7 +1315,7 @@ impl Session {
         // Show the handed-over task in the main transcript and timeline (and on
         // replay), just like a normal user turn — otherwise ACP takeover looks
         // like it silently swallowed the prompt.
-        self.bus.emit("user_message", json!({ "text": task, "image_count": 0 }));
+        self.bus.emit("user_message", json!({ "text": task, "image_count": images.len() }));
 
         // Stop the built-in agent first: two agents writing the same workspace
         // would race on the diff snapshots and the approval gate.
@@ -1360,6 +1362,26 @@ impl Session {
         .await
         .map_err(|e| anyhow!("启动外部 ACP agent「{label}」失败：{e}"))?;
 
+        // ACP v1 gates image prompt blocks behind `promptCapabilities.image`.
+        // Drop them with a visible warning when the agent didn't advertise it.
+        let images_for_acp: &[PromptImage] = if agent_info.supports_image {
+            &images
+        } else {
+            if !images.is_empty() {
+                self.bus.emit(
+                    "status",
+                    json!({
+                        "state": "running",
+                        "text": format!(
+                            "外部 ACP agent「{label}」不支持图片输入，已忽略 {} 张图片，继续按文字处理",
+                            images.len()
+                        ),
+                    }),
+                );
+            }
+            &[]
+        };
+
         // Never echo env values (they can carry API keys); only the profile
         // label and the non-secret model / effort / mode identifiers go into
         // the event stream.
@@ -1400,7 +1422,7 @@ impl Session {
 
         self.bus.emit(
             "acp_prompt",
-            json!({ "text": task }),
+            json!({ "text": task, "image_count": images.len() }),
         );
 
         // Shared state for the callback closures: the external agent's streamed
@@ -1420,6 +1442,7 @@ impl Session {
             .prompt(
                 &session_id,
                 &task,
+                images_for_acp,
                 timeout,
                 move |update| {
                     // `session/update` → rcode events on the original bus.

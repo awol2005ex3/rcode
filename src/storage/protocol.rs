@@ -1524,9 +1524,11 @@ pub struct SettingsPatch {
 
 /// Request body for the ACP takeover endpoint: hand the current task to an
 /// external ACP agent. `task` may be empty — the session then hands over its
-/// last real user request.
+/// last real user request, or uses a default caption if `images` are attached.
 #[derive(Debug, Deserialize)]
 pub struct AcpTakeoverRequest {
     #[serde(default)]
     pub task: String,
+    #[serde(default)]
+    pub images: Vec<PromptImage>,
 }

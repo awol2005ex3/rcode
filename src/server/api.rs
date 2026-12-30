@@ -48,6 +48,8 @@ const MAX_PROMPT_IMAGES: usize = 8;
 /// A single inline image (base64) is capped so one request cannot carry an
 /// unbounded payload; ~4 MiB of raw bytes ≈ 5.6 MiB base64.
 const MAX_PROMPT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// JSON body cap for routes carrying inline base64 images (prompt / ACP takeover).
+const PROMPT_BODY_LIMIT: usize = MAX_PROMPT_IMAGE_BYTES * MAX_PROMPT_IMAGES + 256 * 1024;
 
 pub struct AppState {
     pub global: Arc<GlobalDb>,
@@ -316,17 +318,16 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions/{id}/fork", axum::routing::post(fork_session))
         .route("/api/sessions/{id}/events", get(sse_events))
         // Inline base64 images ride the JSON body; the 2 MiB default would
-        // reject a single image, so raise the cap for this route only.
+        // reject a single image, so raise the cap for these routes only.
         .route(
             "/api/sessions/{id}/prompt",
-            axum::routing::post(post_prompt).layer(DefaultBodyLimit::max(
-                MAX_PROMPT_IMAGE_BYTES * MAX_PROMPT_IMAGES + 256 * 1024,
-            )),
+            axum::routing::post(post_prompt).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT)),
         )
         .route("/api/sessions/{id}/cancel", axum::routing::post(post_cancel))
         .route(
             "/api/sessions/{id}/acp/takeover",
-            axum::routing::post(post_acp_takeover),
+            axum::routing::post(post_acp_takeover)
+                .layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT)),
         )
         .route("/api/sessions/{id}/approve", axum::routing::post(post_approve))
         .route("/api/sessions/{id}/answer", axum::routing::post(post_answer))
@@ -3632,10 +3633,20 @@ async fn post_acp_takeover(
     if session.is_running() {
         return Err(ApiError::bad(anyhow!("该会话正在运行中，请先等待或点击中断")));
     }
-    let task = if req.task.trim().is_empty() {
-        session.last_user_request().await.unwrap_or_default()
-    } else {
+    let mut images = req.images;
+    if images.len() > MAX_PROMPT_IMAGES {
+        images.truncate(MAX_PROMPT_IMAGES);
+    }
+    for image in &images {
+        validate_prompt_image(image)?;
+    }
+    let task = if !req.task.trim().is_empty() {
         req.task.trim().to_string()
+    } else if !images.is_empty() {
+        // Image-only takeover: same default caption as a normal prompt.
+        "请分析这张（些）图片。".to_string()
+    } else {
+        session.last_user_request().await.unwrap_or_default()
     };
     if task.trim().is_empty() {
         return Err(ApiError::bad(anyhow!(
@@ -3644,7 +3655,7 @@ async fn post_acp_takeover(
     }
     let runner = session.clone();
     let handle = tokio::spawn(async move {
-        if let Err(err) = runner.acp_takeover(task, agent).await {
+        if let Err(err) = runner.acp_takeover(task, images, agent).await {
             runner
                 .bus
                 .emit("error", json!({ "message": format!("{err:#}") }));

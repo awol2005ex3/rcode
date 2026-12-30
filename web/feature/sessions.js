@@ -509,20 +509,30 @@ function exportSession() {
 async function acpTakeover() {
   if (!S.currentId) return;
   const input = $('#prompt');
-  const task = input?.value.trim() || '';
+  const rawText = input?.value || '';
+  const task = rawText.trim();
+  const images = (S.pendingImages || []).slice();
   try {
     await api(`/api/sessions/${encodeURIComponent(S.currentId)}/acp/takeover`, {
       method: 'POST',
-      body: JSON.stringify({ task }),
+      body: JSON.stringify({
+        task,
+        images: images.map((im) => ({ data: im.data, mime_type: im.mime })),
+      }),
     });
     // The server echoes the task back as a user_message event; clear the
-    // composer only after the takeover was accepted.
+    // composer (including staged images) only after the takeover was accepted.
     if (input) input.value = '';
+    S.pendingImages = [];
+    renderImagePreview();
     syncSessionRunning(S.currentId, true);
     const acp = S.settings?.acp_config;
     const active = (acp?.agents || []).find((a) => a.id === acp.active_agent) || acp?.agents?.[0];
     appendNote(`已把任务交给「${active?.name || active?.command || '外部 ACP agent'}」接管`);
   } catch (err) {
     appendNote(`ACP 接管失败：${err.message}`, 'error');
+    if (input) input.value = rawText;
+    S.pendingImages = images;
+    renderImagePreview();
   }
 }

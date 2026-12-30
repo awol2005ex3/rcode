@@ -31,7 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::events::{SharedApprovals, SharedBus};
-use crate::protocol::{AcpAgentConfig, now_ms};
+use crate::protocol::{AcpAgentConfig, PromptImage, now_ms};
 
 /// ACP 协议版本（v1 稳定版）。
 const PROTOCOL_VERSION: u32 = 1;
@@ -95,6 +95,8 @@ pub struct AgentInfo {
     pub name: String,
     pub title: Option<String>,
     pub version: String,
+    /// `agentCapabilities.promptCapabilities.image`：是否接受图片内容块。
+    pub supports_image: bool,
 }
 
 /// 一次接管的结果。
@@ -230,6 +232,14 @@ impl Client {
             ));
         }
         let agent_info = result.get("agentInfo");
+        // ACP v1: image prompt blocks are opt-in via `promptCapabilities.image`
+        // (defaults to false). Only send images when the agent advertised it.
+        let supports_image = result
+            .get("agentCapabilities")
+            .and_then(|v| v.get("promptCapabilities"))
+            .and_then(|v| v.get("image"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Ok(AgentInfo {
             name: agent_info
                 .and_then(|v| v.get("name"))
@@ -245,6 +255,7 @@ impl Client {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            supports_image,
         })
     }
 
@@ -288,7 +299,10 @@ impl Client {
         Ok(session_id)
     }
 
-    /// `session/prompt`：发一轮用户消息，等外部 agent 跑完这一轮。
+    /// `session/prompt`：发一轮用户消息（可带图片），等外部 agent 跑完这一轮。
+    ///
+    /// 调用方应先用 `AgentInfo::supports_image` 判断 agent 是否声明了
+    /// `promptCapabilities.image`，不支持时传空 `images`。
     ///
     /// `timeout` 是**空闲超时**：每次 `session/update` 或反向请求都会重置，
     /// 因此持续有进展的长任务不会被固定的总时长掐断；真正卡住不动才报错。
@@ -299,6 +313,7 @@ impl Client {
         &self,
         session_id: &str,
         text: &str,
+        images: &[PromptImage],
         timeout: Duration,
         mut on_update: impl FnMut(Value),
         mut serve_inbound: impl FnMut(Inbound) -> futures_util::future::BoxFuture<'static, Value>,
@@ -309,7 +324,7 @@ impl Client {
         }
         let params = json!({
             "sessionId": session_id,
-            "prompt": [{ "type": "text", "text": text }]
+            "prompt": build_prompt_blocks(text, images)
         });
         // inbound 与 prompt 应答并行：外部 agent 可能在跑的过程中请求授权。
         let request = self.request("session/prompt", params, None);
@@ -473,6 +488,20 @@ fn dispatch_incoming(
         None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
     };
     let _ = sender.send(answer);
+}
+
+/// 构造 `session/prompt` 的 `ContentBlock[]`：文本块在前，图片块用 ACP v1
+/// 的 `image` 变体（`data` 为 base64，`mimeType` 为 MIME 类型）。
+fn build_prompt_blocks(text: &str, images: &[PromptImage]) -> Vec<Value> {
+    let mut blocks = vec![json!({ "type": "text", "text": text })];
+    for image in images {
+        blocks.push(json!({
+            "type": "image",
+            "data": image.data,
+            "mimeType": image.mime_type,
+        }));
+    }
+    blocks
 }
 
 /// 展开 `{model}` / `{effort}` 占位符。占位符对应的值为空时返回 `None`，
@@ -1009,6 +1038,7 @@ mod tests {
             name: "acp".into(),
             title: Some("测试代理".into()),
             version: "1.0".into(),
+            supports_image: false,
         };
         let outcome = TakeoverOutcome {
             stop_reason: "end_turn".into(),
@@ -1035,5 +1065,24 @@ mod tests {
         assert_eq!(s, "a中b");
         truncate_utf8(&mut s, 100);
         assert_eq!(s, "a中b");
+    }
+
+    #[test]
+    fn prompt_blocks_include_acp_image_variant() {
+        let images = vec![PromptImage {
+            data: "iVBORw0KGgo=".into(),
+            mime_type: "image/png".into(),
+        }];
+        assert_eq!(
+            build_prompt_blocks("看这张图", &images),
+            vec![
+                json!({ "type": "text", "text": "看这张图" }),
+                json!({ "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }),
+            ]
+        );
+        assert_eq!(
+            build_prompt_blocks("只看文字", &[]),
+            vec![json!({ "type": "text", "text": "只看文字" })]
+        );
     }
 }

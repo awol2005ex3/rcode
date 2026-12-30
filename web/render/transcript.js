@@ -517,7 +517,11 @@ function applyEvent(event) {
       break;
     }
     case 'acp_prompt':
-      tracePush('acp', { text: p.text || '', state: 'live', model: S.traceModel || '' }, 'acp-prompt');
+      {
+        const imgs = Number(p.image_count) || 0;
+        const suffix = imgs > 0 ? `（含 ${imgs} 张图片）` : '';
+        tracePush('acp', { text: `${p.text || ''}${suffix}`, state: 'live', model: S.traceModel || '' }, 'acp-prompt');
+      }
       break;
     case 'acp_message':
       appendAcpMessage(p.text || '');
