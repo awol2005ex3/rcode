@@ -726,7 +726,7 @@ flowchart LR
 | `user_message` | session | `text`, `provider`, `model` |
 | `status` | session | `state` (`running`/`idle`/`retry`), `text` |
 | `agent_start` / `turn_start` / `turn_end` | AgentEvent | — / — / `pending` |
-| `message_start` / `message_end` | AgentEvent | `kind`, `text`, `json` |
+| `message_start` / `message_end` | AgentEvent | `kind`, `text`, `json`, `model`（助手消息的生成模型，其余为 null） |
 | `message_delta` / `thinking_delta` | AgentEvent | `delta`, `index` |
 | `tool_start` | AgentEvent | `id`, `name`, `args` |
 | `tool_update` | AgentEvent / GuardedTool | `id`, `partial` |

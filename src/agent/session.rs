@@ -1989,6 +1989,18 @@ fn message_kind(message: &AgentMessage) -> &'static str {
     }
 }
 
+/// The model that actually produced this message, for the timeline. Only an
+/// assistant message carries one; tool results / custom notes are attributed
+/// to the model that requested them via the surrounding assistant turn.
+fn message_model(message: &AgentMessage) -> Option<&str> {
+    match message {
+        AgentMessage::Assistant(assistant) if !assistant.model.is_empty() => {
+            Some(assistant.model.as_str())
+        }
+        _ => None,
+    }
+}
+
 fn message_text(message: &AgentMessage) -> String {
     match message {
         AgentMessage::User(user) => match &user.content {
@@ -2030,6 +2042,7 @@ pub(crate) fn map_agent_event(
                 json!({
                     "kind": message_kind(&message),
                     "text": message_text(&message),
+                    "model": message_model(&message),
                     "json": serde_json::to_value(&message).unwrap_or(Value::Null),
                 }),
             );
@@ -2041,8 +2054,12 @@ pub(crate) fn map_agent_event(
             AssistantMessageEvent::TextDelta { delta, content_index, .. } => {
                 bus.emit("message_delta", json!({ "delta": delta, "index": content_index }));
             }
-            AssistantMessageEvent::ThinkingDelta { delta, content_index, .. } => {
-                bus.emit("thinking_delta", json!({ "delta": delta, "index": content_index }));
+            AssistantMessageEvent::ThinkingDelta { delta, content_index, partial } => {
+                // `partial` carries the model that is actually streaming, so the
+                // timeline can attribute the reasoning row (the event itself is
+                // otherwise model-agnostic).
+                let model = if partial.model.is_empty() { None } else { Some(partial.model.clone()) };
+                bus.emit("thinking_delta", json!({ "delta": delta, "index": content_index, "model": model }));
             }
             AssistantMessageEvent::Error { error, .. } => {
                 bus.emit(
@@ -2061,6 +2078,7 @@ pub(crate) fn map_agent_event(
                 json!({
                     "kind": message_kind(&message),
                     "text": message_text(&message),
+                    "model": message_model(&message),
                     "json": serde_json::to_value(&message).unwrap_or(Value::Null),
                 }),
             );

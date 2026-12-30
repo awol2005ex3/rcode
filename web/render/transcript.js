@@ -112,13 +112,14 @@ function streamingMd() {
 /// current assistant reply (`S.streaming.el`); only when nothing is streaming
 /// yet do we append at the end. Reusing a connected card keeps one thinking
 /// segment growing in place instead of stacking duplicates.
-function showThinking(delta) {
+function showThinking(delta, model) {
   let card = S.thinkingCard;
   if (!(card && card.isConnected)) {
     card = document.createElement('div');
     card.className = 'msg msg-thinking';
+    const who = model ? `RCODE · 思考过程 · ${esc(model)}` : 'RCODE · 思考过程';
     card.innerHTML = `<details class="think-card" open>
-        <summary><span class="think-who">RCODE · 思考过程</span><span class="think-state">进行中…</span></summary>
+        <summary><span class="think-who">${who}</span><span class="think-state">进行中…</span></summary>
         <div class="think-body"><pre></pre></div>
       </details>`;
     const proseEl = S.streaming && S.streaming.el;
@@ -256,7 +257,7 @@ function applyEvent(event) {
         // A new question always jumps to the bottom, even if the user had
         // scrolled up to read history before typing.
         scrollToBottom(true);
-        const entry = tracePush('user', { text: p.text || '' });
+        const entry = tracePush('user', { text: p.text || '', model: p.model || '' });
         entry.dom = `trace-${entry.order}`;
         node.id = entry.dom;
         // Event seq stamped for the sidebar full-text search: a hit carries the
@@ -291,7 +292,8 @@ function applyEvent(event) {
           'msg msg-assistant');
         S.streaming = { el: node, text: '' };
         // Register the assistant reply on the trajectory; deltas update it in place.
-        const entry = tracePush('assistant', { text: '' });
+        if (p.model) S.traceModel = p.model;
+        const entry = tracePush('assistant', { text: '', model: p.model || '' });
         entry.dom = `trace-${entry.order}`;
         node.id = entry.dom;
         S.streaming.traceEntry = entry;
@@ -314,7 +316,8 @@ function applyEvent(event) {
         if (!S.streaming) {
           const node = appendHtml(`<div class="who">rcode</div><div class="md"></div>`, 'msg msg-assistant');
           S.streaming = { el: node, text: '' };
-          const entry = tracePush('assistant', { text: '' });
+          if (p.model) S.traceModel = p.model;
+          const entry = tracePush('assistant', { text: '', model: p.model || '' });
           entry.dom = `trace-${entry.order}`;
           node.id = entry.dom;
           S.streaming.traceEntry = entry;
@@ -326,6 +329,7 @@ function applyEvent(event) {
         if (S.streaming && S.streaming.el) S.streaming.el.dataset.seq = String(event.seq);
         if (S.streaming.traceEntry) {
           S.streaming.traceEntry.text = p.text || S.streaming.text;
+          if (p.model) S.streaming.traceEntry.model = p.model;
           traceEnd(S.streaming.traceEntry);
         }
         S.streaming = null;
@@ -336,12 +340,13 @@ function applyEvent(event) {
       // Reasoning stream — one trajectory row that grows in place, plus a live
       // block in the chat so the thinking is readable where the user is looking.
       if (!S.thinkingEntry) {
-        const entry = tracePush('thinking', { text: '' });
+        if (p.model) S.traceModel = p.model;
+        const entry = tracePush('thinking', { text: '', model: p.model || '' });
         S.thinkingEntry = entry;
       }
       S.thinkingEntry.text = (S.thinkingEntry.text || '') + (p.delta || '');
       refreshTraceRow(S.thinkingEntry);
-      showThinking(p.delta || '');
+      showThinking(p.delta || '', p.model || '');
       break;
     }
     case 'tool_start':
@@ -373,7 +378,7 @@ function applyEvent(event) {
       if (item.traceEntry) {
         const entry = tracePush('tool', {
           name: item.name, args: item.args, state: item.state,
-          text: item.text,
+          text: item.text, model: item.traceEntry.model || S.traceModel || '',
         }, `tool-${item.id}`);
         traceEnd(entry);
       }
@@ -493,7 +498,11 @@ function applyEvent(event) {
       const detail = [p.model ? `模型 ${p.model}` : '', p.effort ? `思考 ${p.effort}` : '']
         .filter(Boolean).join(' · ');
       appendNote(`外部 ACP agent「${who}」${ver}${detail ? `（${detail}）` : ''} 已接管本会话，运行过程见右侧「时间线」`, 'info');
-      tracePush('acp', { text: `${who} 接管会话`, state: 'live' }, 'acp-session');
+      // The ACP profile's model is only carried by `acp_started`; the later
+      // acp_* events (message / thought / tool) don't repeat it, so remember it
+      // and stamp every ACP lane row with the same model.
+      S.traceModel = p.model || '';
+      tracePush('acp', { text: `${who} 接管会话`, state: 'live', model: p.model || '' }, 'acp-session');
       if (!S.replaying) {
         // ACP output goes to the inspector timeline, not the main transcript.
         // Surface it on live takeover so the session never looks silently stuck.
@@ -508,14 +517,14 @@ function applyEvent(event) {
       break;
     }
     case 'acp_prompt':
-      tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-prompt');
+      tracePush('acp', { text: p.text || '', state: 'live', model: S.traceModel || '' }, 'acp-prompt');
       break;
     case 'acp_message':
       appendAcpMessage(p.text || '');
-      tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-message');
+      tracePush('acp', { text: p.text || '', state: 'live', model: S.traceModel || '' }, 'acp-message');
       break;
     case 'acp_thought':
-      tracePush('acp', { text: p.text || '', state: 'live' }, 'acp-thought');
+      tracePush('acp', { text: p.text || '', state: 'live', model: S.traceModel || '' }, 'acp-thought');
       break;
     case 'acp_tool_start': {
       const key = `acp-${p.id || ''}`;
@@ -539,6 +548,7 @@ function applyEvent(event) {
       updateToolCard(item);
       const entry = tracePush('tool', {
         name: item.name, args: item.args, text: item.text, state, id: p.id || '',
+        model: item.traceEntry?.model || S.traceModel || '',
       }, `tool-${key}`);
       if (state !== 'run') traceEnd(entry);
       break;
@@ -547,24 +557,24 @@ function applyEvent(event) {
       if (S.tab === 'context') loadContextStats();
       break;
     case 'acp_plan':
-      tracePush('acp', { text: `计划：${(p.entries || []).length} 项`, state: 'live' }, 'acp-plan');
+      tracePush('acp', { text: `计划：${(p.entries || []).length} 项`, state: 'live', model: S.traceModel || '' }, 'acp-plan');
       break;
     case 'acp_mode':
-      tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live' }, 'acp-mode');
+      tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live', model: S.traceModel || '' }, 'acp-mode');
       break;
     case 'acp_finished': {
       endThinking();
       const who = p.title || p.agent || '外部 agent';
       appendNote(`外部 ACP agent「${who}」已完成接管（${p.stop_reason || 'end_turn'}），结果已并入本会话上下文`);
       tracePush('acp', {
-        text: p.text || p.handoff || '', state: 'done',
+        text: p.text || p.handoff || '', state: 'done', model: S.traceModel || '',
       }, 'acp-session');
       break;
     }
     case 'acp_failed':
       endThinking();
       appendNote(p.message || 'ACP 接管失败', 'error');
-      tracePush('acp', { text: p.message || 'ACP 接管失败', state: 'err' }, 'acp-session');
+      tracePush('acp', { text: p.message || 'ACP 接管失败', state: 'err', model: S.traceModel || '' }, 'acp-session');
       break;
     case 'agents_loaded': {
       const skills = (p.skills || []).length;
@@ -602,7 +612,7 @@ function startTool(p) {
   // Mirror the tool call onto the trajectory as a kind='tool' entry.
   const entry = tracePush('tool', {
     name: item.name, args: item.args, state: 'run',
-    id: item.id,
+    id: item.id, model: S.traceModel || '',
   }, `tool-${item.id}`);
   item.traceEntry = entry;
   entry.dom = item.dom;

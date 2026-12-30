@@ -47,6 +47,7 @@ function traceDetailInner(item) {
     ${t.start ? `<span>开始 ${t.start}</span>` : ''}
     ${t.end ? `<span>结束 ${t.end}</span>` : ''}
     ${t.dur ? `<span>${t.dur}</span>` : ''}
+    ${item.model ? `<span>模型 ${esc(item.model)}</span>` : ''}
   </div>${content}`;
 }
 
@@ -70,6 +71,8 @@ function refreshTraceRow(entry) {
   if (sub) sub.textContent = traceSub(entry);
   const kind = row.querySelector('.tl-kind');
   if (kind) kind.textContent = meta.label;
+  const model = row.querySelector('.tl-model');
+  if (model) model.textContent = entry.model || '';
   const detail = row.querySelector('.tl-body-detail');
   if (detail) detail.innerHTML = traceDetailInner(entry);
 }
@@ -189,6 +192,7 @@ function traceRow(item, open) {
           <span class="tl-line">
             <span class="tl-kind">${meta.label}</span>
             ${item.kind === 'tool' ? `<span class="tl-name">${esc(item.name || '')}</span>` : ''}
+            ${item.model ? `<span class="tl-model">${esc(item.model)}</span>` : ''}
             ${dur ? `<span class="tl-ms">${dur}</span>` : ''}
           </span>
           <span class="tl-sub">${esc(traceSub(item))}</span>

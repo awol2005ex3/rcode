@@ -200,7 +200,10 @@ fn parse_bind_args() -> (Option<String>, Option<u16>) {
                 i += 2;
             }
             "--port" if i + 1 < args.len() => match args[i + 1].parse::<u16>() {
-                Ok(p) if p > 0 => port = Some(p),
+                Ok(p) if p > 0 => {
+                    port = Some(p);
+                    i += 2;
+                }
                 Ok(_) => {
                     eprintln!("rcode: --port 必须是 1-65535 的整数（0 无效）");
                     std::process::exit(2);

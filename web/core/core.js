@@ -63,6 +63,10 @@ const S = {
   // / tool / context) in order, plus a seq -> trace-index map for in-place updates.
   // Kept separate from S.tools (which stays tool-only, feeding the badge).
   trace: [], traceIndex: new Map(), thinkingEntry: null, thinkingCard: null,
+  // Model that produced the latest assistant / thinking step. Tool rows have no
+  // model in their own payload (the call is attributed to the model that
+  // requested it), so they inherit this value.
+  traceModel: '',
   // How many trace rows the timeline pane currently has appended. Lets
   // renderTimeline() append only the new rows during replay instead of
   // rebuilding the whole list per event. Reset on session switch (sessions.js).
