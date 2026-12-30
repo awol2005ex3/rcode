@@ -257,6 +257,9 @@ function tracePush(kind, data = {}, key = null) {
   if (key && S.traceIndex.has(key)) {
     entry = S.trace[S.traceIndex.get(key)];
     Object.assign(entry, { kind }, data);
+    // Streaming/tool updates mutate an already-rendered row; the timeline's
+    // incremental append path only adds new rows, so patch this one in place.
+    if (typeof refreshTraceRow === 'function') refreshTraceRow(entry);
     scheduleTimeline();
     return entry;
   }
@@ -284,6 +287,7 @@ function traceEnd(entry, ts = Date.now()) {
   entry.endedAt = ts;
   if (!entry.startedAt || entry.startedAt > ts) entry.startedAt = ts;
   entry.duration = Math.max(0, ts - entry.startedAt);
+  if (typeof refreshTraceRow === 'function') refreshTraceRow(entry);
   scheduleTimeline();
 }
 

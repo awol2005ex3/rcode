@@ -64,17 +64,43 @@ function refreshTraceRow(entry) {
   if (!entry) return;
   const pane = $('#pane-timeline');
   if (!pane) return;
-  const row = pane.querySelector(`.tl-item[data-i="${entry.order - 1}"]`);
+  const idx = entry.order - 1;
+  const row = pane.querySelector(`.tl-item[data-i="${idx}"]`);
   if (!row) return;
   const meta = TRACE_KIND[entry.kind] || TRACE_KIND.context;
   const sub = row.querySelector('.tl-sub');
   if (sub) sub.textContent = traceSub(entry);
   const kind = row.querySelector('.tl-kind');
   if (kind) kind.textContent = meta.label;
+  const name = row.querySelector('.tl-name');
+  if (name) name.textContent = entry.name || '';
   const model = row.querySelector('.tl-model');
   if (model) model.textContent = entry.model || '';
+  const dur = entry.duration > 0 ? fmtMs(entry.duration) : '';
+  const ms = row.querySelector('.tl-ms');
+  if (dur) {
+    if (ms) ms.textContent = dur;
+    else if (row.querySelector('.tl-line')) {
+      const el = document.createElement('span');
+      el.className = 'tl-ms';
+      el.textContent = dur;
+      row.querySelector('.tl-line').appendChild(el);
+    }
+  } else if (ms) ms.remove();
+  const state = entry.kind === 'tool' ? (entry.state || 'run') : (entry.endedAt ? 'done' : 'live');
+  const stateGlyph = entry.kind === 'tool'
+    ? ({ run: '◌', ok: '✓', err: '✕', wait: '⏸' }[state] || '◌')
+    : (state === 'live' ? '●' : '');
+  const st = row.querySelector('.tl-state');
+  if (st) { st.className = `tl-state ${state}`; st.textContent = stateGlyph; }
   const detail = row.querySelector('.tl-body-detail');
   if (detail) detail.innerHTML = traceDetailInner(entry);
+  const seg = pane.querySelector(`.tl-seg[data-i="${idx}"]`);
+  if (seg) {
+    const err = entry.kind === 'tool' && state === 'err';
+    const busy = entry.kind === 'tool' && (state === 'wait' || state === 'run');
+    seg.className = `tl-seg k-${meta.cls}${err ? ' err' : busy ? ' run' : ''}`;
+  }
 }
 
 function traceGlyph(item) {
