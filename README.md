@@ -40,6 +40,7 @@ flowchart TB
         API["REST + SSE 路由<br/>src/server/api.rs"]
         Bus["EventBus · ApprovalBroker · QuestionBroker<br/>SSE broadcast / ?since 增量回放"]
         Sess["Session 编排<br/>取消 · watchdog · 失败分类与重试 · 按模型限流"]
+        ACP["ACP 接管<br/>外部 agent stdio 子进程 · session/update → acp_* 事件"]
         Agent["rpi-agent 循环 + GuardedTool<br/>审批门 · diff 快照 · 卸载钩子"]
         Caps["能力装配<br/>Skills · MCP · 子 Agent · 记忆 · 内置工具"]
         Comp["上下文压缩<br/>mask_summary / tiered 双模式"]
@@ -54,6 +55,7 @@ flowchart TB
         LLM["OpenAI 兼容端点 / faux 离线演示"]
         FS["工作区文件系统 + Git"]
         MCP["MCP Server<br/>stdio / Streamable HTTP"]
+        ACPx["外部 ACP Agent<br/>Claude Code / Gemini CLI …（stdio JSON-RPC）"]
         Net["免密钥联网搜索<br/>Bing · DDG · SearXNG"]
     end
 
@@ -62,6 +64,10 @@ flowchart TB
     API --> Sess
     Sess --> Agent
     Sess --> Comp
+    Sess --> ACP
+    ACP --> ACPx
+    ACP <--> Bus
+    ACP <--> FS
     Agent --> Caps
     Agent --> Bus
     API <--> Bus
@@ -137,7 +143,7 @@ flowchart LR
 | --- | --- | --- |
 | 入口 | `src/main.rs`、`src/desktop.rs` | 配置装配、会话恢复、axum 绑定 / Tauri 桌面壳 |
 | 服务 | `src/server/` | REST + SSE、鉴权与 CAS/LDAP/OAuth2、前端插件发现 |
-| Agent | `src/agent/` | 会话编排、压缩、卸载、工具、能力、记忆、MCP、子 Agent |
+| Agent | `src/agent/` | 会话编排、压缩、卸载、工具、能力、记忆、MCP、子 Agent、会话全文检索、ACP 接管 |
 | 存储 | `src/storage/` | WireEvent 协议、两个 SQLite 库、EventBus 与审批/提问 Broker |
 | 周边 | `src/bench/`、`src/context_stats/`、`src/workspace/`、`src/export/`、`src/sandbox/` | 评测、统计、文件树与 Git、会话导出、Linux Landlock 沙箱 |
 
@@ -150,6 +156,7 @@ mindmap
   root((rcode))
     会话与回放
       事件流 SSE
+      会话全文搜索
       分支 fork
       导出 Markdown
     Agent 内核
@@ -157,6 +164,8 @@ mindmap
       审批与中断
       任务清单
       向用户提问
+      ACP 接管
+      语音输入
     上下文工程
       mask_summary 四层
       tiered 分层折叠
@@ -179,7 +188,7 @@ mindmap
 | 能力 | 说明 |
 | --- | --- |
 | 会话与事件流回放 | 多会话，支持新建、重命名（列表 ✎ 或双击顶栏标题）、删除（列表 ✕，需二次确认）；每个会话一条 append-only 的 `events` 表事件流；SSE 支持 `?since=<seq>` 增量回放，刷新页面从 seq 0 重建界面 |
-| 工具调用时间线 | 右侧「时间线」标签渲染**轨迹**（trajectory trace）：用户 / 助手 / 思考 / 工具 / 上下文五类事件按序成行，顶部密度条 + 图例一览本轮全过程，行可展开看时间与内容；`S.tools` 仍单独保留喂工具计数徽标 |
+| 工具调用时间线 | 右侧「时间线」标签渲染**轨迹**（trajectory trace）：用户 / 助手 / 思考 / 工具 / 上下文五类事件按序成行，顶部密度条 + 图例一览本轮全过程，行可展开看时间与内容，流式更新时就地刷新该行（不整表重绘）；每条工具调用带模型填写的一句 `reason`（用途说明，仅界面展示，执行前被剥离），助手与思考行标注**实际生成模型**；`S.tools` 仍单独保留喂工具计数徽标 |
 | 文件树与 diff | 工作区文件树、内容预览；`write` / `edit` 成功前后自动快照（相对 / 绝对路径均可，工作区外文件以绝对路径标注），生成结构化 unified diff |
 | 权限确认与取消 | 敏感工具执行前在 Web 上询问批准；随时中断，中断会 `abort()` 并拒绝所有待审批调用 |
 | 任务清单 | 模型用内置 `todo_write` 维护三态（pending / in_progress / completed）任务清单，消息流里实时渲染进度卡片，右侧「任务」标签同步显示同一份清单（含进度徽标）；整表替换、每轮用户消息重置，回放时按事件还原到最新状态 |
@@ -191,12 +200,15 @@ mindmap
 | 真实模型 / 离线演示 | `faux` 脚本化 provider 无需密钥即可跑通全流程；`openai` 兼容协议可接任意 OpenAI 兼容服务 |
 | 多模型 / 多工作区 | 模型和工作区都可在设置里配置多条并随时切换；会话按工作区分组展示 |
 | 技能（Skills） | 发现 `<工作区>/.agents/skills` 与 `<用户目录>/.agents/skills` 下的 `SKILL.md`；系统提示词只放名称与描述清单，模型用只读 `load_skill` 工具按需取回正文 |
+| ACP 接管 | rcode 作为 ACP v1 **client** 启动外部 agent（stdio JSON-RPC，命令 / 参数 / 环境变量 / 模型 / 思考程度可按多套 profile 配置），把它的 `session/update` 帧翻译成带 `acp_` 前缀的事件写进**原会话**时间线；外部 agent 反弹回来的 `session/request_permission` / `fs/read_text_file` / `fs/write_text_file` 走 rcode 既有审批门与工作区路径校验；结束后把结论写进 `messages`，原会话模型下一轮接着干。顶栏「ACP 接管」按钮 + profile 下拉，当前实现是**单向接管**（跑完一轮把结果交回原会话） |
 | 子 Agent 委派 | 模型用内置 `subagent` 工具把独立子任务交给子 agent：子 agent 用**全新上下文**、跑在**独立会话**里（可在会话列表打开、回放、导出），父会话只收到一张摘要卡片；同一轮里多个互不依赖的委派**并发执行**；子 agent 的敏感操作（写文件 / 执行命令）仍在**父会话**里等用户批准。类型来自内置「通用研究员」与 `.agents/subagents/*.md`（frontmatter 指定 `name` / `description` / `model` / `tools`，正文即系统提示词） |
 | MCP 工具 | 读取两处 `.agents/mcp.json`，连接 stdio / Streamable HTTP server，把 `tools/list` 的每个工具映射成带 `mcp_` 前缀、走审批门的 Agent 工具 |
 | 免密钥联网搜索 | 内置 `web_search` / `web_fetch`，参考 `dsh-free-search` 的免 key 引擎（Bing HTML、DuckDuckGo HTML/Lite、SearXNG 公共实例），无需任何 API key；`engine=auto` 按兜底链自动切换，搜索只返回候选，抓取单页可读正文并带 SSRF 防护 |
 | 消息渲染 | 助手消息支持 Markdown 渲染（标题 / 列表 / 表格 / 引用 / 代码块 / 任务列表 / 链接 / 图片 / 分隔线，默认转义防 XSS）；推理过程在消息流中以可折叠的「思考过程」块实时输出（纯文本，不按 Markdown 解析），完成后自动收起；` ```mermaid ` 代码块通过内嵌的官方 Mermaid 库（本地、按需懒加载、无运行时 CDN）渲染成图表；表格带「导出 Excel」按钮（零依赖生成 `.xlsx`，表头样式 / 列宽 / 数值识别） |
 | 会话导出 | 顶栏「导出」按钮把当前会话下载为 Markdown 文件：用户消息引用块、最终回复正文，中间的助手说明与工具调用/结果折叠进 `<details>`；数据来自 `messages` 表（Agent 的真实上下文），运行中会话导出已提交的部分 |
+| 会话全文搜索 | 左侧栏 🔍 搜索会话历史（`GET /api/search/sessions` / `GET /api/sessions/{id}/search`）：索引是 append-only `events` 的**增量派生物**（trigram + CJK bigram 折叠文的 FTS5），覆盖标题 / 用户提问 / 助手回复 / 思考 / 工具调用与结果；本会话与其他会话两组命中、服务端返回片段高亮、点击跳到对应 `data-seq` 节点；模型侧另有 `session_search` 工具在本工作区历史里找线索。索引随时可整体重建，删除 / 重命名会话同步清理标题 |
 | 文件拖拽引用 | 把操作系统里的文件拖进输入框（或从文件树拖文件行）会插入 `@路径` 引用：工作区内的文件用工作区相对路径，工作区外的用本地绝对路径 |
+| 语音输入（端侧） | 输入框麦克风按钮：端侧 tinyasr（WASM + 中文模型，跑在 Web Worker + AudioWorklet）把语音识别成文字插入输入框；WASM 与模型**不编进二进制**，运行时从 `RCODE_TINYASR_DIR` / `<rcode>/web/tinyasr` / `<rcode>/../tinyasr` 读取，首次使用下载模型；浏览器需支持 `getUserMedia` / AudioWorklet / WASM |
 | 登录与权限（可选） | 开关式登录：关闭时与旧版完全一致（所有人即管理员）；开启后**必须设置 admin 账号密码**。普通用户走 CAS 单点登录，管理员用**单独的密码入口**（登录页 `?admin=1` 只显示密码表单，不跳 CAS）。管理员才可看设置界面；普通用户工作区锁定在 `<临时目录>/<用户名>/workspace`。**每个用户（含 admin）只能看到自己创建的会话**，按 `session_owner` 过滤 |
 | Git 面板 | 「变更」标签内直接做日常 git 操作：暂存 / 提交（含 AI 起草提交信息）/ push / pull（`--ff-only`）/ fetch / 切分支 / stash，丢弃文件改动需二次确认；**最近提交可点击展开**该提交的文件级明细（状态字母、每个文件的增删行数、二进制标记，只读 `/api/git/show`）；**多 remote 仓库 push 时弹层多选要推送的 remote**（逐个推送、单个失败不影响其他，无上游则逐 remote `--set-upstream`）；不提供 force push、不改写已推送历史、不写 git config |
 | 记忆系统 | 内置 `memory_save` / `memory_search` / `memory_delete` 三个工具，模型主动沉淀可复用经验与坑；分 **global**（`~/.rcode/config.sqlite`）与 **workspace**（工作区库）两个作用域，带过期时间与命中计数；检索优先走向量语义（可配 OpenAI 兼容 `/embeddings` 后端，按模型 id + 维度隔离），不可用时自动退化为关键词打分；每轮提问前自动召回相关记忆注入上下文，运行结束后后台再跑一次静默总结尝试落库；`memory_saved` / `memory_recalled` / `memory_deleted` 事件在时间线可见；「记忆」标签里每条**工作区**记忆带「↑ 推送全局」按钮（`POST /api/memory/promote`）：复制进全局库并生成新 id，同 title + content 已存在时不重复插入（返回 `created:false`） |
@@ -212,7 +224,7 @@ mindmap
 
 - **内核**：`rpi-ai` 1.5.0（`features = ["providers"]`，消息/流类型 + faux / OpenAI 兼容 provider）、`rpi-agent` 1.5.0（Agent 循环、事件、工具 trait、取消）、`rpi-tools` 1.5.0（read / write / edit / bash / powershell 及执行环境）。**rpi-tools 1.5.0 删掉了独立的 `grep` / `find` / `ls` 工具**，rcode 在 `src/agent/lookup_tools.rs` 里自带一份（从 0.22.1 移植、只读、走 `FileSystem` trait），`edit` 也换成了自写的 `src/agent/edit_tool.rs`（支持行区间替换、`expectedOccurrences`、更详细的失败诊断）。
 - **服务端**：Rust edition 2024、axum 0.8、tokio、SSE（`tokio::sync::broadcast`）、`rusqlite` 0.42（bundled，自带 SQLite，无需系统库）、`dirs` 定位用户目录、`similar` 生成 diff、`walkdir` 遍历文件树、`uuid`（v4，分片上传会话 ID）；登录用 `hmac` + `sha2` 做票据签名与密码哈希、`subtle` 常量时间比较、`hex` / `base64` 编解码、`reqwest`（rustls）请求 CAS `/validate`、LDAP bind、OAuth2 token/userinfo 与记忆向量 `/embeddings`；`regex` / `globset` / `schemars` 供自带的 lookup 工具与工具 schema 使用；`encoding_rs` + `codepage` 解码 Windows 控制台输出（PowerShell 5.1 / cmd.exe 重定向管道走系统 OEM 代码页，中文 Windows 是 GBK）；Linux 额外用 `landlock` 做 shell 沙箱；`chrono` / `evalexpr` 是内置小工具；`htmd` 0.8.1 把 `web_fetch` 的 HTML 转成 Markdown（Turndown 的 Rust 等价实现）。
-- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成 `web/core/`（`core.js` 状态与工具、`login.js`、`app.js` 入口、`style.css`）、`web/render/`（`markdown.js`、`transcript.js`）、`web/feature/`（`panels.js` 检查器外壳、`panels/` 下的时间线/文件/能力/统计/Git/评测分片、`sessions.js`、`settings.js` 与 `settings/` 下的列表/登录/能力/版本分片、`layout.js`、`plugins.js`），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；所有文件一起参与内容 hash 版本号（`vendor/mermaid.min.js` 除外）。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
+- **前端**：纯 HTML / CSS / 原生 JS，通过 `include_str!` 编译进二进制，**无需 Node、无构建步骤、无 CDN 依赖**。JS 按职责拆成 `web/core/`（`core.js` 状态与工具、`login.js`、`voice.js` 端侧语音输入、`app.js` 入口、`style.css`）、`web/render/`（`markdown.js`、`transcript.js`）、`web/feature/`（`panels.js` 检查器外壳、`panels/` 下的时间线/文件/能力/统计/Git/评测分片、`sessions.js`、`search.js` 会话全文搜索、`settings.js` 与 `settings/` 下的列表/登录/能力/版本分片、`layout.js`、`plugins.js`）与 `web/tinyasr/worker.js`（tinyasr WASM 识别 Worker，WASM/模型运行时外部读取、不参与 hash），由 index.html 按依赖顺序以 `<script>` 依次加载，共享全局作用域；除 `vendor/mermaid.min.js` 与 `/tinyasr/*` 外部资源外，`web/` 下的 JS/CSS/HTML 一起参与内容 hash 版本号。三栏分隔条支持拖动调宽、双击折叠，宽度与折叠状态存 localStorage。
 - **技能 / MCP**：没有引入新依赖。`.agents` 发现用标准库 + `walkdir`，MCP 客户端是基于现有 `tokio` / `reqwest` / `serde_json` 的精简 JSON-RPC 实现。
 
 > 选型说明：未使用 `rpi-harness`（会话树/JSONL 接口面向 CLI，Web 场景过重），改为自建 append-only `events` 表 + `messages` 表持久化 `Vec<AgentMessage>` 恢复上下文，反而更贴近 dsh 的回放语义。`rpi-runtime` 的模型目录是 `pub(crate)`，外部不可调用，故未纳入依赖。
@@ -262,7 +274,7 @@ docker compose -f docker/compose.yml up -d  # 或用编排
 | `<操作系统用户目录>/.rcode/config.sqlite` | `models` | 多个模型配置：名称、provider（`faux` / `openai`）、模型 ID、Base URL、API Key、是否启用、`supports_vision`（多模态）、`reasoning`（推理模型：开启后 `reasoning_content` 走「思考过程」卡片，不混进回答）、`min_interval_ms` / `rpm_per_min`（调用频率限制：两次请求最小间隔毫秒 / 每分钟最多请求数，`0` = 不限）、排序；克隆出的副本记录 `api_key_from`（源模型 id），服务端按需解密源模型的 key，密钥本身不在前端表单里回显 |
 | 同上 | `workspaces` | 多个工作区：名称、绝对路径、创建/最近使用时间 |
 | 同上 | `roles` | 多个系统提示词角色：名称、`prompt` 提示词、`description` Markdown 描述、是否内置、排序 |
-| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`max_tokens`（单次输出预算，默认 8192，256–200000）、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_mode`（`mask_summary` / `tiered`，默认前者）、`compaction_threshold_ratio`、`compaction_retain_ratio`、`ccr_enabled`、`ccr_min_tool_tokens`（默认 4000）、`ccr_inline_tokens`（默认 4000）、`compact_nudge_min_usage`（默认 0.45）、`compact_nudge_growth_tokens`（默认 50000，实际按 20K–50K 夹取）、`compact_emergency_usage`（默认 0.75）、`compact_preserve_recent_messages`（默认 3）、`compact_preserve_recent_tokens`（默认 5000）、`compact_promotion_threshold`（默认 5）、`compact_min_old_gen_blocks`（默认 2）、`memory_enabled`（记忆工具与自动召回，默认开）、`embedding_config`（记忆语义检索的 JSON：总开关 / 当前模型 / 模型列表）、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`（`cas` / `ldap` / `oauth2` 三选一）、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`；OAuth2 相关 `oauth2_client_id`、`oauth2_client_secret`、`oauth2_authorize_url`、`oauth2_token_url`、`oauth2_userinfo_url`、`oauth2_userinfo_username_field`（默认 `preferred_username`）、`oauth2_scope`、`oauth2_tls_reject`、`oauth2_timeout_secs` |
+| 同上 | `config` | 其他零碎配置 KV：`active_model_id`、`active_workspace_id`、`active_role_id`、`system_prompt`（角色提示词的兼容镜像）、`user_default_model_id` / `user_default_role_id`（管理员给普通用户指定的模型与角色）、`auto_approve`、`connect_timeout_secs`、`stream_idle_timeout_secs`、`retry_max_attempts`、`retry_interval_secs`、`max_tokens`（单次输出预算，默认 8192，256–200000）、`proxy_url`、`https_proxy`、`compaction_enabled`、`compaction_mode`（`mask_summary` / `tiered`，默认前者）、`compaction_threshold_ratio`、`compaction_retain_ratio`、`ccr_enabled`、`ccr_min_tool_tokens`（默认 4000）、`ccr_inline_tokens`（默认 4000）、`compact_nudge_min_usage`（默认 0.45）、`compact_nudge_growth_tokens`（默认 50000，实际按 20K–50K 夹取）、`compact_emergency_usage`（默认 0.75）、`compact_preserve_recent_messages`（默认 3）、`compact_preserve_recent_tokens`（默认 5000）、`compact_promotion_threshold`（默认 5）、`compact_min_old_gen_blocks`（默认 2）、`memory_enabled`（记忆工具与自动召回，默认开）、`embedding_config`（记忆语义检索的 JSON：总开关 / 当前模型 / 模型列表）、`acp_enabled`（ACP 接管总开关，默认关）、`acp_command` / `acp_args` / `acp_timeout_secs`（当前 profile 的启动命令、参数、单轮超时，旧版兼容镜像）、`acp_config`（多 profile JSON：启用开关 / 当前 agent / 各 agent 的命令、参数、模型、可选模型、思考程度、环境变量、ACP 模式、超时）、`site_title`（顶栏/浏览器标签页标题）、`site_icon`（favicon 图片 data URL 或字符字母）；登录相关 `auth_enabled`、`auth_admin_user`、`auth_admin_salt`、`auth_admin_hash`、`auth_secret`、`auth_user_mode`（`cas` / `ldap` / `oauth2` 三选一）、`auth_session_ttl_secs`、`cas_server_url`、`cas_login_path`、`cas_validate_path`、`cas_logout_path`、`cas_service_path`、`cas_srcsys`、`cas_tls_reject`；LDAP 相关 `ldap_server_url`、`ldap_bind_dn_template`、`ldap_use_starttls`、`ldap_tls_reject`、`ldap_timeout_secs`；OAuth2 相关 `oauth2_client_id`、`oauth2_client_secret`、`oauth2_authorize_url`、`oauth2_token_url`、`oauth2_userinfo_url`、`oauth2_userinfo_username_field`（默认 `preferred_username`）、`oauth2_scope`、`oauth2_tls_reject`、`oauth2_timeout_secs` |
 | 同上 | `session_owner` | 会话归属：`session_id` → `owner`（用户名），用于「只看自己的会话」；会话删除时可能残留孤儿行，不生效 |
 | 同上 | `memory` | 全局作用域记忆（另有工作区库里的同名表）：`id, scope, kind, title, content, keywords, session_id, created_at, expires_at, hits, embedding, embedding_model, embedding_dim` |
 | 同上 | `mcp` / `mcp_versions` / `mcp_version_config` / `skills` / `skill_versions` / `skill_version_body` / `user_capability` | 管理员托管的 MCP / 技能登记（带版本）与按用户授权（`username, kind, cap_id, allowed`） |
@@ -317,6 +329,34 @@ Agent 看到的命令工具随宿主平台变化，不依赖 Git Bash：
 - `web_fetch`：`url`、`max_chars`（500–100000，默认 20000）、`format`（`markdown` / `text` / `html` / `both`，默认 `markdown`）。参考 [mcp_scraper](https://github.com/tolik-unicornrider/mcp_scraper) 的「正文提取 + HTML 转 Markdown」思路：优先取 `<article>` / `<main>` 正文，用 `htmd`（Turndown 的 Rust 等价实现）保留标题、链接、加粗、代码块与列表，去掉脚本/导航/页脚噪声；`text` 输出纯文本，`html` 输出原始 HTML，`both` 同时给出 Markdown 与纯文本原文（`max_chars` 预算在两段间平分）。输出带来源 URL。
 - **网络与代理**：沿用设置里的 `proxy_url` / `https_proxy`（同模型连接代理策略），两者为空时走 reqwest 环境默认代理（`HTTP_PROXY` / `HTTPS_PROXY`）。代理非本机解析时，下面的 DNS 检查为 best-effort。
 - **安全**：两个工具只读、免审批；`web_fetch` 拒绝非 http(s)、内嵌凭据、私网 / 回环 / 链路本地 / 云元数据地址（含 DNS 解析与逐跳重定向复查），并限制跳转次数（4）、响应体（1 MB）与返回字符数。**所有外部搜索与网页内容均视为不可信数据，不作为指令执行。**
+
+### 会话全文搜索
+
+侧栏 🔍 提供跨会话与本会话的全文检索，界面之外还给模型一个 `session_search` 工具（`src/agent/session_search.rs`），让它在历史里找回「之前定过/写过的东西」，不必翻时间线。
+
+- **索引是 `events` 的派生物**（`src/storage/search.rs`）：从 append-only 事件流按会话水位（`search_progress.last_seq`）增量抽取 `title` / `prompt` / `response` / `thinking` / `tool_call` / `tool_result` 字段，写进同库的 `search_doc` + 两张 contentless FTS5 表（`search_fts` trigram 折叠文、`search_cjk` bigram）。它随时可以整体清空重建（`search_state.version` 与 `INDEX_VERSION` 不符即 `reset()`），**只读 `events` / `session.title`，绝不反写**，也不读 `messages`。
+- **FTS5 只负责提名候选**：每条命中都要在 Rust 侧用折叠文做精确子串校验后才返回；短于 3 个码点且非 CJK 的词没有 trigram，退化为「按时间倒序限量扫描 + 校验」，此时响应的 `complete: false` 表示只覆盖了已索引部分。
+- **接口**：`GET /api/search/sessions`（跨工作区 / 单工作区，按 `session_owner` 收窄，admin 也看不到别人的会话）与 `GET /api/sessions/{id}/search`（先 `find_session` 校验归属）；模型侧工具只持有本会话的 `Arc<WorkspaceDb>`，跨工作区/跨用户泄漏在构造上就不可能；索引与查询都走 `spawn_blocking`，不阻塞 tokio 运行时。
+- **维护**：删除会话时 `search::forget` 挂在删会话的**同一事务**里、顺序在 `DELETE FROM session` 之后；重命名同步标题行（`search::sync_title`），旧标题不再可搜。改 `events` 语义（新增事件字段 / 改字段名）要同步 `INDEX_VERSION` 让它重建。
+
+### 语音输入（端侧 tinyasr）
+
+输入框的麦克风按钮通过端侧 tinyasr 把语音识别成文字插入输入框，整个过程在本机浏览器完成，不把音频发到服务器。
+
+- **前端**：`web/core/voice.js` 用 `getUserMedia` + AudioWorklet 采集 16 kHz 单声道 PCM，交给 `web/tinyasr/worker.js`（Web Worker 里的单线程 WASM）做流式识别（`commit` / `partial` 事件），识别结果并入输入框。
+- **资源不打进二进制**：tinyasr 的 WASM（`tinyasr.wasm` / `tinyasr-relaxed.wasm` / `tinyasr-nosimd.wasm`）与中文模型体积大（约 37 MiB），`/tinyasr/*` 在运行时依次从 `RCODE_TINYASR_DIR` → `<rcode>/web/tinyasr` → `<rcode>/../tinyasr` 读取（指向 tinyasr 仓库），**首次使用**才下载模型；`no_store` 中间件对该前缀放行以便浏览器缓存大模型，其余静态资源仍走内容 hash 版本号。
+- **浏览器要求**：需要 `getUserMedia` / AudioWorklet / WASM 支持（现代 Chrome / Edge / Safari 均可）；不支持时麦克风按钮禁用并提示。
+
+### ACP 接管（外部 agent 接管会话）
+
+rcode 可以把自己当作 **ACP（Agent Client Protocol）client**，把当前任务交给外部 agent（如 Claude Code ACP、Gemini CLI 等）跑一轮，再把结果交回原会话。这样既能借用外部 agent 的能力，又保留 rcode 的时间线、审批与上下文。
+
+- **协议与角色**：`src/agent/acp.rs` 实现 ACP v1（`PROTOCOL_VERSION = 1`），stdin/stdout 上跑 JSON-RPC 2.0（每行一条消息，与 `agent/mcp.rs` 的传输层同构）。rcode 是 client：`initialize` → `session/new` → `session/prompt`，外部 agent 用 `session/update` 通知推进度。
+- **过程进时间线**：每条 `session/update` 翻译成带 `acp_` 前缀的 `WireEvent`（`acp_started` / `acp_tool_start` / `acp_tool_update` / `acp_usage` / `acp_plan` / `acp_mode` / `acp_prompt` / `acp_finished` / `acp_failed`），用**原会话的 EventBus** 发出，照常先进库再广播，所以刷新页面能回放。
+- **反弹请求走原会话的闸门**：外部 agent 反过来向 rcode 请求能力——`session/request_permission` 交给原会话的 `ApprovalBroker`（用户在原界面点批准），`fs/read_text_file` / `fs/write_text_file` 经 `safe_join` 限制在会话工作区内（绝对路径必须落在工作区内，否则拒绝）。读文件回传上限 512 KiB。
+- **结论进上下文**：结束后把外部 agent 的结论压成一条交接说明（≤12 KB）写进 `messages`，原会话的模型下一轮接着干——这是 `events`（界面回放）与 `messages`（上下文）两套数据的**显式缝合点**，不是把两者混在一起。单条 `session/update` 文本块上限 64 KB，防止灌爆事件表。
+- **配置**：设置 →「ACP」标签维护多套 profile（名称 / 启动命令 / 参数 / 模型 / 可选模型 / 思考程度 / 环境变量 / ACP 模式 / 超时），顶栏下拉切换当前 profile，下一次接管生效。ACP v1 没有标准的「模型」「思考程度」字段，所以通过 `args` / `env` 里的 `{model}` / `{effort}` 占位符传递（如 `ANTHROPIC_MODEL={model}`、`CLAUDE_CODE_EFFORT_LEVEL={effort}`），值为空时对应项（含悬空的选项 flag）自动丢弃。`acp_enabled` 总开关默认关，`acp_command` 为空时接管不生效；超时默认 900 秒、范围 30–7200。
+- **单向**：当前实现只做「外部 agent 跑完一轮 → 交回原会话」；协议本身支持双向，但双向需要会话同步状态机，不在本次范围内。
 
 ### 模型连接失败：超时、分流与重试
 
@@ -615,7 +655,7 @@ flowchart LR
         G1["&lt;用户目录&gt;/.rcode/config.sqlite<br/>models · workspaces · roles · config<br/>session_owner · memory · 托管能力及版本"]
     end
     subgraph W["工作区库 · 随项目走"]
-        W1["&lt;工作区&gt;/.rcode/workspace.sqlite<br/>session · events · messages · memory<br/>handoff · message_blob · compaction_block/ref<br/>bench_* · 工作区能力及版本"]
+        W1["&lt;工作区&gt;/.rcode/workspace.sqlite<br/>session · events · messages · memory<br/>handoff · message_blob · compaction_block/ref<br/>search_* 派生索引 · bench_* · 工作区能力及版本"]
     end
     B["&lt;工作区&gt;/.rcode/blobs/&lt;会话&gt;/*.txt<br/>≥64K tokens 卸载原文"]
     UI["浏览器 SPA"] -->|"设置 / 鉴权"| G1
@@ -626,12 +666,14 @@ flowchart LR
 
 ```
 <用户目录>/.rcode/config.sqlite        # 全局：models / workspaces / roles / config / session_owner / memory / mcp(+版本) / skills(+版本) / user_capability
-<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / memory / handoff / message_blob / compaction_block / compaction_ref / mcp(+版本) / skills(+版本) / bench_dataset / bench_case / bench_run / bench_result
+<工作区 A>/.rcode/workspace.sqlite      # 该工作区：session / events / messages / memory / handoff / message_blob / compaction_block / compaction_ref / search_state / search_doc / search_fts / search_cjk / search_progress / mcp(+版本) / skills(+版本) / bench_dataset / bench_case / bench_run / bench_result
 <工作区 A>/.rcode/blobs/<会话>/<ref>.txt # tiered 模式卸载的 ≥64K tokens 工具原文（库里只存路径，会话删除时 DB 行一并删，文件需手动清理）
 <工作区 B>/.rcode/workspace.sqlite
 ```
 
 两个库刻意分开：全局库随用户走、被所有工作区共享；工作区库随项目走。从设置里移除一个工作区**不会删除磁盘上的 `workspace.sqlite`**，重新添加同一路径后会话会回来。工作区库的建表语句是 `CREATE TABLE IF NOT EXISTS` 整批执行，老库缺表（如新增的 `handoff`、`tiered` 模式的 `message_blob` / `compaction_block` / `compaction_ref`、评测四表）在打开时自动补齐（这几张表只建表、不涉及列变更）；评测老库的两处列变更由 `ensure_bench_run_columns`（`bench_run.variant_json`）与 `ensure_bench_usage_columns`（`bench_result` 的用量七列）单独 `ALTER TABLE` 补齐；`memory` 表的向量列由 `ensure_memory_embedding_columns` 单独 `ALTER TABLE` 补齐。删除会话的同一事务会连带删 `message_blob` / `compaction_block` / `compaction_ref` 的对应行；`unload::prune_blobs(keep)` 能按会话保留最近 N 个卸载目录，但目前没有自动调用。
+
+`search_state` / `search_doc` / `search_fts` / `search_cjk` / `search_progress` 是会话全文搜索的**派生索引**：全部可从 `events` 重建（版本不符即整库 `reset()`），只读不改源数据；删会话时与主表在同一事务里清理（`search::forget` 排在 `DELETE FROM session` 之后），重命名同步标题行。它不参与回放与上下文恢复，损坏了直接清空重建即可。
 
 `events` 表是界面回放的唯一数据源，仍是 append-only、seq 单调递增（复合主键 `(session_id, seq)`，seq 由 `EventBus` 分配）；`messages` 表保存 `AgentMessage` 转录，`mask_summary` 模式下直接喂给 `AgentBuilder::messages` 恢复上下文，`tiered` 模式下它是**原始 transcript**，模型实际收到的视图由 `compaction::build_view` 叠加卸载指针与折叠块后生成。消息在 `MessageEnd` / `ToolExecutionEnd` / `TurnEnd` / `AgentEnd` 落地时增量写库（复用 `save_messages` 的事务全量替换），运行中被强杀最多丢最后一个工具回合，不再等收尾才整批写；删会话/取消/压缩路径仍各自写库。删除会话会用一个事务删掉 `session` / `events` / `messages` / `message_blob` / `compaction_block` / `compaction_ref` 六张表里的对应行，不可恢复（磁盘上的 `.rcode/blobs/` 不随事务清理）；想整体清空某工作区的历史，停掉服务后删除该工作区的 `workspace.sqlite`。
 
@@ -641,7 +683,8 @@ flowchart LR
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/`、`/favicon.ico`、`/app.js`、`/core.js`、`/login.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/panels-timeline.js`、`/panels-files.js`、`/panels-capabilities.js`、`/panels-context.js`、`/panels-git.js`、`/panels-git-dialogs.js`、`/panels-bench.js`、`/sessions.js`、`/settings.js`、`/settings-list.js`、`/settings-auth.js`、`/settings-capabilities.js`、`/settings-versions.js`、`/layout.js`、`/plugins.js`、`/style.css`、`/vendor/mermaid.min.js` | 编译进二进制的静态资源（URL 是扁平的，文件在 `web/core`、`web/render`、`web/feature` 下；mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载；`/favicon.ico` 返回 `site_icon` 配置的图标，未配置时 204） |
+| GET | `/`、`/favicon.ico`、`/app.js`、`/core.js`、`/login.js`、`/voice.js`、`/markdown.js`、`/transcript.js`、`/panels.js`、`/panels-timeline.js`、`/panels-files.js`、`/panels-capabilities.js`、`/panels-context.js`、`/panels-git.js`、`/panels-git-dialogs.js`、`/panels-bench.js`、`/sessions.js`、`/search.js`、`/settings.js`、`/settings-list.js`、`/settings-auth.js`、`/settings-capabilities.js`、`/settings-versions.js`、`/layout.js`、`/plugins.js`、`/tinyasr/worker.js`、`/style.css`、`/vendor/mermaid.min.js` | 编译进二进制的静态资源（URL 是扁平的，文件在 `web/core`、`web/render`、`web/feature` 下；mermaid 为内嵌 UMD 库，仅遇 ` ```mermaid ` 块时按需加载；`/favicon.ico` 返回 `site_icon` 配置的图标，未配置时 204） |
+| GET | `/tinyasr/{*path}` | 端侧语音识别的 WASM（`tinyasr.wasm` / `tinyasr-relaxed.wasm` / `tinyasr-nosimd.wasm`）与中文模型：**不编进二进制**，按白名单从 `RCODE_TINYASR_DIR` → `<rcode>/web/tinyasr` → `<rcode>/../tinyasr` 读取；每请求带 `no-store` 之外的缓存（该前缀跳过 `no_store`）以便浏览器缓存大模型 |
 | GET | `/api/auth/session` | 当前登录态（公开）：`{ enabled, authenticated, role, username, user_mode, admin_user, admin_configured, cas_configured, cas }`，从不含密钥/密码哈希 |
 | POST | `/api/auth/login` | 管理员密码登录 `{"username","password"}`；LDAP 模式下同一个端点也服务普通用户（按用户名分流到本地密码或目录绑定）。**不经 CAS / OAuth2** |
 | POST | `/api/auth/logout` | 退出并撤销当前票据 `jti` |
@@ -686,6 +729,9 @@ flowchart LR
 | POST | `/api/sessions/{id}/approve` | 审批 `{"request_id":"...","allow":true}`，返回 `{"ok":<是否命中待审批>}` |
 | POST | `/api/sessions/{id}/answer` | 回答 `ask_user_question`：`{"request_id":"...","answers":[{"id":"...","selected":["..."],"custom":"..."}]}`，返回 `{"ok":<是否命中待回答问题>}` |
 | POST | `/api/sessions/{id}/cancel` | 中断当前运行 |
+| POST | `/api/sessions/{id}/acp/takeover` | ACP 接管 `{"task":"...","images":[...]}`（`task` 可省略则用最近一条用户请求，纯图片时用默认提示）：启动已配置的外部 ACP agent 的 stdio 子进程接管一轮；未启用 / `acp_command` 为空 / 会话正在运行均 400，过程走 SSE `acp_*` 事件，结论并入 `messages` |
+| GET | `/api/search/sessions?q=&workspace=&limit=&fields=&exclude=` | 跨会话全文搜索：`q` 必填（空则返回空集），按 `session_owner` 收窄（admin 也看不到别人的会话），可限定工作区 / 字段（`title`/`prompt`/`response`/`thinking`/`tool_call`/`tool_result`）/ 排除会话 / 限制条数；返回 `{query, items:[{session_id, title, field, seq, segments, ...}], docs, complete}` |
+| GET | `/api/sessions/{id}/search?q=&limit=&fields=` | 单会话全文搜索：先 `find_session` 校验归属；返回形状同跨会话接口（不含会话分组） |
 | GET | `/api/sessions/{id}/diffs` | 该会话的全部 diff 事件 |
 | GET | `/api/sessions/{id}/export` | 导出会话转录为 Markdown 附件下载（`Content-Disposition: attachment`，文件名 `rcode-<标题>.md`） |
 | GET | `/api/sessions/{id}/context-stats` | 上下文统计：窗口压力、provider token 明细、消息构成、逐请求趋势、工具 token 排行、压缩历史；`tiered` 模式额外含原始 transcript / 已卸载结果 / T1·T2·T3 块（按需计算，无额外存储） |
@@ -694,7 +740,7 @@ flowchart LR
 | POST | `/api/memory/promote` | 把一条工作区记忆复制进全局库 `{"id":"...","session":"..."}`（`session` 缺省时用当前活动工作区）；返回 `{created, memory}`，title + content 已存在时 `created:false` |
 | GET | `/api/workspace/tree?path=` | 单层目录列表（省略 `path` 为根目录；展开目录时按 `path` 懒加载，目录优先排序，每层最多 600 项、忽略常见构建目录）。前端默认全部折叠 |
 | GET | `/api/workspace/file?path=` | 文件内容预览（上限 512 KiB，UTF-8） |
-| GET | `/api/workspace/search?q=&mode=` | 工作区搜索：`q` 必填，`mode` 取 `name`（默认，按路径 / 文件名）或 `content`（再 grep UTF-8 文本内容；其它值 400）；返回 `{root, items:[{path, name, match}]}`，按路径排序、最多 600 条，跳过文件树忽略目录与 >512 KiB 文件 |
+| GET | `/api/workspace/search?q=&mode=` | 工作区搜索（**文件**搜索，与会话全文搜索不同）：`q` 必填，`mode` 取 `name`（默认，按路径 / 文件名）或 `content`（再 grep UTF-8 文本内容；其它值 400）；返回 `{root, items:[{path, name, match}]}`，按路径排序、最多 600 条，跳过文件树忽略目录与 >512 KiB 文件 |
 | GET | `/api/workspace/download?path=` | 下载工作区文件（≤512 KiB）：附件下载，文件名 RFC 5987 编码（非 ASCII 可存活），Content-Type 按扩展名推断 |
 | POST | `/api/workspace/upload/init` | `{"path","total_chunks","overwrite"}` → `{"upload_id","chunk_size"}`（默认 2 MiB）；临时文件落 `<工作区>/.rcode/uploads/`，不在文件树可见；每次 init 顺带清扫 24h 前的残留 |
 | POST | `/api/workspace/upload/chunk?upload_id=&chunk_index=` | 原始 body 为一个分片，客户端**顺序**发送，服务端追加写同一临时文件 |
@@ -727,11 +773,11 @@ flowchart LR
 | `status` | session | `state` (`running`/`idle`/`retry`), `text` |
 | `agent_start` / `turn_start` / `turn_end` | AgentEvent | — / — / `pending` |
 | `message_start` / `message_end` | AgentEvent | `kind`, `text`, `json`, `model`（助手消息的生成模型，其余为 null） |
-| `message_delta` / `thinking_delta` | AgentEvent | `delta`, `index` |
-| `tool_start` | AgentEvent | `id`, `name`, `args` |
+| `message_delta` / `thinking_delta` | AgentEvent | `delta`, `index`；`thinking_delta` 另带 `model`（实际流式的模型） |
+| `tool_start` | AgentEvent | `id`, `name`, `args`（模型可填一句 `reason` 说明用途，仅展示、执行前剥离） |
 | `tool_update` | AgentEvent / GuardedTool | `id`, `partial` |
 | `tool_end` | AgentEvent | `id`, `name`, `result`, `is_error`, `duration_ms` |
-| `approval_request` | GuardedTool | `request_id`, `tool_call_id`, `tool_name`, `reason`, `args` |
+| `approval_request` | GuardedTool | `request_id`, `tool_call_id`, `tool_name`, `reason`, `purpose`（模型填写的一句用途说明，可空）, `args` |
 | `approval_resolved` | GuardedTool | `request_id`, `tool_call_id`, `tool_name`, `allow`, `reason` |
 | `todo_update` | interaction（todo_write） | `todos`（`[{content, status}]`，status ∈ pending / in_progress / completed；整表替换） |
 | `question_request` | interaction（ask_user_question） | `request_id`, `tool_call_id`, `questions`（`[{id, question, header, options, multi_select}]`） |
@@ -745,6 +791,8 @@ flowchart LR
 | `forked` | api（会话分支） | `from`（源会话 id）, `title`, `at_seq`, `messages`（复制进新会话的消息条数） |
 | `subagent_started` / `subagent_finished` | subagent 工具 | `subagent_started`: `run_id`, `name`, `description`, `task`, `depth`；`subagent_finished`: `run_id`, `name`, `ok`, `reason`, `session_id`（子会话 id）, `title`, `duration_ms`, `tool_calls`, `summary`。两条都必须在 `EVENT_KINDS` 里注册，否则父会话看不到子 agent 卡片 |
 | `memory_saved` / `memory_recalled` / `memory_deleted` | memory 工具 / session 自动召回与总结 | `memory_saved`: `saved[{id,title,kind,content}]`；`memory_recalled`: `count`, `titles`；`memory_deleted`: `id`。三条都必须在 `EVENT_KINDS` 里注册，否则时间线收不到 |
+| `acp_started` / `acp_prompt` / `acp_finished` / `acp_failed` | ACP 接管（session.rs） | `acp_started`: `agent`（label）; `acp_prompt`: —；`acp_finished`: —；`acp_failed`: `message`。接管开始 / 提示已发 / 结束（结论并入上下文）/ 失败 |
+| `acp_tool_start` / `acp_tool_update` / `acp_usage` / `acp_plan` / `acp_mode` | ACP `session/update` 翻译 | `acp_tool_start`: `id`, `name`, `args`, `kind`；`acp_tool_update`: `id`, `status`, `text`；`acp_usage`: `used`, `size`, `cost`；`acp_plan`: `entries`；`acp_mode`: `mode`。带 `acp_` 前缀与内置 agent 事件区分，前端渲染成独立轨迹 |
 
 新增事件的完整改动清单见 [AGENTS.md](AGENTS.md)。
 
@@ -777,6 +825,9 @@ flowchart LR
 - 评测运行按「请求时刻」钉住模型与角色：运行中改设置不影响已创建的运行，但变体能力 pin 是**工作区级**的，pin 期间该工作区其它会话也会加载被切换的技能/MCP 版本（runner 串行执行 + 跑完自动恢复就是为此设计，请勿在同一工作区并发跑评测）。人工判分只记录通过/未通过与备注，不会重跑用例；计数口径是 `done = 全部已跑用例`、`failed = 判未通过`，待人工（`passed=NULL`）算进 `done` 但不算失败。
 - 工作区搜索没有索引：每次搜索都重走一遍整棵树，最多返回 600 条命中；`content` 模式只读 ≤512 KiB 的 UTF-8 文本文件（二进制 / 超大文件只按文件名匹配），忽略目录与文件树同一份清单（`.git` / `.rcode` / `target` / `node_modules` 等），因此与 `grep` 的全局结果不会完全一致。
 - Docker 镜像没有在 CI 里构建验证过，`docker/` 只提供 Dockerfile、compose 与构建脚本：容器内全局库是 `/data/config.sqlite`（`RCODE_HOME=/data`），若把 `/data` 挂成只读或无写权限会建库失败（镜像已把 `/data` / `/workspace` chown 给 uid 10001）。
+- ACP 接管是**单向**的（外部 agent 跑完一轮把结果交回原会话，不支持双向会话同步）；结论压成单条交接说明（≤12 KB）写进 `messages`，过程写入原会话 `events`；单条 `session/update` 文本块 ≤64 KB，读文件回传 ≤512 KiB。需要目标 agent 支持 ACP v1（stdio），且命令在服务端可执行；Windows 上的 `.cmd` / `.bat` shim 经 `cmd.exe /C` 启动。ACP v1 没有标准模型/思考程度字段，只能靠 `{model}` / `{effort}` 占位符或 agent 自己的默认值。
+- 语音输入需要本机有 tinyasr 的 WASM 与中文模型（`RCODE_TINYASR_DIR` → `<rcode>/web/tinyasr` → `<rcode>/../tinyasr`，均无则只能手动放置），首次使用才下载模型；浏览器需支持 `getUserMedia` / AudioWorklet / WASM。识别全程在浏览器，服务端只负责按白名单回传静态资源，**不做服务端语音识别**。
+- 会话全文搜索的索引是增量派生物：首次搜索某个老会话会先补索引（受 `INDEX_BATCH_ROWS` 批量限制）；索引重建版本升级时为整库 `reset()`，旧命中暂时为空直到重建完成。短词 / 部分 CJK 词走限量扫描，`complete: false` 表示只覆盖了已索引部分，不等于没命中的不存在。
 
 ## 目录
 
@@ -789,9 +840,10 @@ src/
     auth.rs     票据、密码、CAS / LDAP / OAuth2 客户端
     plugins.rs  前端插件发现：plugin.yaml 解析、路径校验、资源读取
   storage/
-    protocol.rs WireEvent / 配置 / 请求响应结构体、默认值与 clamp
-    store.rs    两个 SQLite 库：全局配置与工作区数据（session/events/messages/memory/handoff/卸载原文与折叠块/能力版本）
+    protocol.rs WireEvent / 配置 / 请求响应结构体、默认值与 clamp（含 AcpConfig / AcpAgentConfig）
+    store.rs    两个 SQLite 库：全局配置与工作区数据（session/events/messages/memory/handoff/卸载原文与折叠块/搜索索引/能力版本）
     events.rs   EventBus、ApprovalBroker、QuestionBroker、ToolTimings
+    search.rs   会话全文搜索：events 增量派生的 FTS5 索引、折叠比对、摘录分段、跨会话/会话内查询
   agent/
     session.rs      Agent 构建、连接超时 watchdog、失败分类与可配重试、事件映射、取消、上下文恢复、压缩入口（tiered 模式在构建 Agent 前重建视图并跑节拍判定）
     compaction.rs   上下文压缩：mask_summary 四层与 tiered 分层折叠（判定、mNNNNN refs、分段摘要、T2/T3 蒸馏、视图渲染）
@@ -799,7 +851,9 @@ src/
     nudge.rs        增长节拍判定、可折区间与保留尾部选择、折叠基线状态
     ratelimit.rs    按模型的调用频率闸门（最小间隔 + 每分钟令牌桶，排队可取消）
     search_tools.rs 免密钥 web_search / web_fetch（多引擎兜底、正文提取、SSRF 防护、代理）
-    tools.rs        GuardedTool、平台命令工具（含 Windows 输出解码）、shell 别名、审批门、diff 快照、卸载钩子
+    session_search.rs  session_search 工具：本工作区会话历史全文检索（工作区 / 本会话两种 scope）
+    acp.rs          ACP v1 client：外部 agent stdio 子进程接管、session/update 转事件、授权/文件读写反弹、交接说明
+    tools.rs        GuardedTool、平台命令工具（含 Windows 输出解码）、shell 别名、审批门、diff 快照、卸载钩子、工具调用 reason 字段
     lookup_tools.rs 自带的 grep / find / ls（rpi-tools 1.5.0 已移除这些工具）
     edit_tool.rs    自写 edit 工具：行区间替换、expectedOccurrences、详细失败诊断
     edit_diff_util.rs  edit 相关的 diff 辅助
@@ -828,9 +882,10 @@ src/
     sandbox.rs    Linux Landlock shell 沙箱（自重启 helper + RCODE_SANDBOX 模式）
 web/
   index.html
-  core/     core.js（状态 / 工具 / 轨迹 trace 助手）、login.js、app.js（入口 + 文件拖拽引用）、style.css
+  core/     core.js（状态 / 工具 / 轨迹 trace 助手）、login.js、voice.js（端侧 tinyasr 语音输入）、app.js（入口 + 文件拖拽引用）、style.css
   render/   markdown.js（渲染 + mermaid + 表格导出 Excel）、transcript.js（消息流与事件）
-  feature/  panels.js（检查器外壳：标签可见性 / switchTab / 任务 / 变更）、sessions.js、settings.js（设置外壳：标签 / 字段 / 通用表单）、layout.js、plugins.js
+  tinyasr/  worker.js（tinyasr WASM 识别 Worker；WASM/模型运行时外部读取）
+  feature/  panels.js（检查器外壳：标签可见性 / switchTab / 任务 / 变更）、sessions.js、search.js（侧栏会话全文搜索）、settings.js（设置外壳：标签 / 字段 / 通用表单）、layout.js、plugins.js
     panels/    timeline.js（时间线）、files.js（文件树 / 预览 / 上传 / 搜索）、capabilities.js（能力）、context.js（统计 + 记忆）、git.js + git-dialogs.js（Git）、bench.js（评测）
     settings/  list.js（模型 / 工作区 / 角色表格 + 弹窗编辑器）、auth.js（登录页 + 站点图标）、capabilities.js（MCP / 技能 / 授权）、versions.js（版本历史）
   vendor/   mermaid.min.js（内嵌 UMD 库，不参与 asset_version 的 hash）

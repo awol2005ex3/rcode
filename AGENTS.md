@@ -6,7 +6,7 @@
 
 1. **用户自己测试**。助手不编写/运行端到端脚本、不做回归验证、不反复刷接口。交付前只需要保证 `cargo build` 通过（改了 `web/` 下任一 JS 可对全部 JS 跑一次 `node --check web/core/core.js` 等），然后重启服务交给用户。用户反馈现象后按现象定位，不要先跑一遍复现。
 2. **改 `web/` 必须重新编译 + 重启**。`api.rs` 用 `include_str!` 把全部 Web 静态文件（`index.html`、`web/core/{core,login,voice,app}.js` + `style.css`、`web/render/{markdown,transcript}.js`、`web/feature/{panels,sessions,search,settings,layout,plugins}.js` + `web/feature/panels/*.js`、`web/tinyasr/worker.js`、`vendor/mermaid.min.js`）编译进二进制，热更新不生效，直接改磁盘上的文件也不会被服务读到。**对外 URL 是扁平的**（`/core.js`、`/panels.js`…），目录只是源码组织。`router` 上的 `no_store` 中间件给所有响应（含 `/api/*` 和 SSE）加 `Cache-Control: no-store`，`index()` 再把 `asset_version()`（**全部 26 个** Web 文件内容的 FNV hash）注入 `__ASSET_V__` 占位符，让各 JS/CSS 的 `?v=...` 随内容变化。**不要删掉这两层，新增 JS 文件必须同步加进 `asset_version()` 的数组与路由**，否则新文件的更新永远无法失效缓存。URL 恒定 + 无缓存头会让浏览器长期复用上一版的 JS/JSON，症状是设置页字段显示旧值或把记录 id 显示成路径。用户从更早的版本升级时仍需 `Ctrl+F5` 一次以换掉已缓存的旧 `index.html`。例外：`/tinyasr/*` 的 WASM 与中文模型不编进二进制，运行时依次从 `RCODE_TINYASR_DIR`、`<rcode>/web/tinyasr`、`<rcode>/../tinyasr` 读取 tinyasr 仓库的 `web/` 与 `models/`，`no_store` 跳过该前缀以便浏览器缓存大模型。
-3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core/core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState、轨迹 trace 助手 `tracePush`/`traceEnd`/`traceClose`）、`core/login.js`（登录遮罩、CAS/LDAP/OAuth2/admin 分流、`loadAuth`/`authGate`/`applyAuthUI`、`handleUnauthorized` 401 钩子）、`render/markdown.js`（Markdown 渲染 + mermaid + 表格导出 Excel）、`render/transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`feature/panels.js`（检查器外壳：标签可见性、`switchTab`、任务清单与变更记录两个面板）+ `feature/panels/`（`timeline.js` 时间线、`files.js` 文件树/预览/下载删除新建/分片上传、`capabilities.js` 能力、`context.js` 统计、`git.js` Git 状态与操作、`git-dialogs.js` Git 弹窗、`bench.js` 评测）、`feature/sessions.js`（顶栏模型/角色下拉、会话列表 CRUD、选择、发送/中断/导出/分支）、`feature/search.js`（侧栏会话全文搜索：输入防抖、本会话与其他会话两组命中、片段高亮、点击跳到 `data-seq` 节点）+ `feature/settings.js`（设置面板外壳：标签切换、字段构造器、通用/杂项表单 `openSettings`/`saveSettings`、embedding 配置）+ `feature/settings/`（`list.js` 模型/工作区/角色表格与弹窗编辑器、`auth.js` 登录页 CAS/LDAP/OAuth2 与站点图标、`capabilities.js` MCP/技能/授权、`versions.js` 版本历史与对比）、`feature/layout.js`（三栏分隔条拖拽/折叠）、`feature/plugins.js`（前端插件注册 `RcodePlugins.register`）与入口 `core/app.js`（bindUI + init + 文件拖拽引用）。index.html 按依赖顺序 `<script>` 依次加载（core → login → markdown → transcript → panels → panels/* → sessions → settings → settings/* → layout → plugins → app），共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
+3. **前端保持零构建的多文件拆分**：`web/` 下按职责拆为 `core/core.js`（全局状态 S、$/$$、api、esc、EVENT_KINDS、格式化工具、setState、轨迹 trace 助手 `tracePush`/`traceEnd`/`traceClose`）、`core/login.js`（登录遮罩、CAS/LDAP/OAuth2/admin 分流、`loadAuth`/`authGate`/`applyAuthUI`、`handleUnauthorized` 401 钩子）、`core/voice.js`（端侧 tinyasr 语音输入：AudioWorklet 采集 + Worker 识别 + 写入输入框）、`render/markdown.js`（Markdown 渲染 + mermaid + 表格导出 Excel）、`render/transcript.js`（消息流 DOM、SSE connect、applyEvent、工具卡片、审批、diff 摘要）、`feature/panels.js`（检查器外壳：标签可见性、`switchTab`、任务清单与变更记录两个面板）+ `feature/panels/`（`timeline.js` 时间线、`files.js` 文件树/预览/下载删除新建/分片上传、`capabilities.js` 能力、`context.js` 统计、`git.js` Git 状态与操作、`git-dialogs.js` Git 弹窗、`bench.js` 评测）、`feature/sessions.js`（顶栏模型/角色下拉、ACP profile 下拉、会话列表 CRUD、选择、发送/中断/ACP 接管/导出/分支）、`feature/search.js`（侧栏会话全文搜索：输入防抖、本会话与其他会话两组命中、片段高亮、点击跳到 `data-seq` 节点）+ `feature/settings.js`（设置面板外壳：标签切换、字段构造器、通用/杂项表单 `openSettings`/`saveSettings`、embedding 配置）+ `feature/settings/`（`list.js` 模型/工作区/角色表格与弹窗编辑器、`auth.js` 登录页 CAS/LDAP/OAuth2 与站点图标、`capabilities.js` MCP/技能/授权、`versions.js` 版本历史与对比）、`feature/layout.js`（三栏分隔条拖拽/折叠）、`feature/plugins.js`（前端插件注册 `RcodePlugins.register`）与入口 `core/app.js`（bindUI + init + 文件拖拽引用）。index.html 按依赖顺序 `<script>` 依次加载（core → login → markdown → transcript → panels → panels/* → sessions → settings → settings/* → layout → plugins → app），共享全局作用域（每文件头 `'use strict'`）；跨文件调用都发生在运行期回调里，新增文件时保证 core 最先、app.js 最后即可。不要引入打包器、ES modules 或 npm 依赖。
 4. **本机产物路径**：全局 `~/.cargo/config.toml` 设了 `target-dir = "D:/cargo-target"`，可执行文件是 `D:/cargo-target/debug/rcode.exe`，**不在**项目 `target/`。别再去项目目录找 exe。
 5. 服务默认 `0.0.0.0:7878`（可用 `--host`/`--port` 或 `RCODE_HOST`/`RCODE_PORT`/`RCODE_ADDR` 覆盖）；全局配置在 `~/.rcode/config.sqlite`，工作区数据在 `<workspace>/.rcode/workspace.sqlite`。重启会丢失内存中的待审批状态（历史审批卡片回放时会标记为失效），这是预期行为，不要为此设计内存恢复机制。
 6. 后台任务里的长驻服务可能被宿主在轮次结束时回收，报 `exit 1` 且 stderr 为空时先查端口和进程再判断，不要当成崩溃去改代码。长时间测试建议用户自己在终端启动。
@@ -22,6 +22,8 @@
 - 存储固定为 SQLite（`rusqlite` bundled + `dirs`），**不要再引入 JSON 配置文件**：全局 `models` / `workspaces` / `roles` / `config` / `session_owner` / `memory` / 托管能力表 + 每工作区 `session` / `events` / `messages` / `memory` / `handoff` / `message_blob` / `compaction_block` / `compaction_ref` / 工作区能力表 / 评测四表（`bench_dataset` / `bench_case` / `bench_run` / `bench_result`）。状态外置（压缩交接记录、卸载原文、折叠块）优先走表，不落散文件；唯一例外是 `tiered` 模式 ≥64K tokens 的工具原文按设计导出到 `<工作区>/.rcode/blobs/<会话>/`，`message_blob.file_path` 只存路径——不要再扩大散文件的使用范围。
 - 前端保持零构建：原生 JS + CSS，不引入框架、打包器、CDN、npm 依赖。
 - `.agents/skills` 与 `.agents/mcp.json` 是**数据驱动的能力**（提示词片段 + 工具），不是代码插件：不允许注册扩展点、动态加载库或执行技能文件里的代码。`.agents/subagents/*.md` 同理，是子 agent 的**定义**（角色提示词 + 可选模型 / 工具白名单），仍然只是数据，不是插件。`mcp.json` 是外部 MCP 工具配置，rcode 自身配置仍只在 SQLite，不得把两者混成一套存储。
+- **ACP 接管是「外部进程 + 标准协议」的外部工具，不是插件**：`agent/acp.rs` 以 client 身份启动外部 ACP agent 的 stdio 子进程（JSON-RPC 2.0），把过程翻成 `acp_*` 事件、把结论并入 `messages`。外部 agent 反弹的授权/文件请求必须走 rcode 自己的审批门与 `safe_join`（见不变量 52），不能给它一条绕过审批或越出工作区的通路。
+- **会话全文搜索（`storage/search.rs`）是 `events` 的派生索引**：可整体重建、不参与回放/上下文恢复，不要把它当第二数据源（见不变量 51）。**语音输入是端侧能力**（浏览器里的 tinyasr WASM），服务端只按白名单回传静态资源，不做服务端语音识别，也不把音频上传。
 
 ## 3. 分层与模块职责
 
@@ -41,6 +43,7 @@
      agent/ratelimit.rs (按模型频率闸门) / agent/search_tools.rs (免密钥 web_search · web_fetch)
      agent/memory.rs (记忆三工具) ── memory_embedding.rs (语义向量)
      agent/session_search.rs (session_search 工具：会话全文检索给模型)
+     agent/acp.rs (ACP v1 client：外部 agent 接管、session/update 转事件、授权/文件反弹)
      storage/search.rs (会话全文搜索：events 的派生 FTS5 索引)
      bench/ (评测: dataset·runner·judge·snapshot·export，见第 3 节表)
         |          |                      ^
@@ -69,6 +72,8 @@
 | `storage/store.rs` | 两个 SQLite 库的表结构与全部 CRUD（含 memory / handoff / message_blob / compaction_block / compaction_ref / 能力版本）、effective config 解析 | 事件编号、广播 |
 | `storage/events.rs` | 事件编号与广播、审批 broker、提问 broker、工具计时 | 业务语义 |
 | `storage/search.rs` | 会话全文搜索：从 append-only `events` **增量派生**的 FTS5 索引（`search_doc` / `search_fts` trigram / `search_cjk` bigram / `search_progress` 水位 / `search_state` 版本）、折叠比对与相关性打分、摘录分段、跨会话与会话内两种查询 | 会话状态、HTTP、鉴权（过滤条件由 `api.rs` 传入） |
+| `agent/session_search.rs` | 面向模型的 `session_search` 工具：`workspace`（默认，本工作区其它会话）/ `session`（调用会话内部）两种 scope，只持有本会话的 `Arc<WorkspaceDb>`，跨工作区/跨用户泄漏在构造上就不可能 | 鉴权（API 层负责）、写库 |
+| `agent/acp.rs` | ACP v1 客户端：外部 agent stdio 子进程与 JSON-RPC、`session/update` → `acp_*` 事件、`session/request_permission` / `fs/read_text_file` / `fs/write_text_file` 反弹到原会话审批门与工作区路径校验、交接说明生成 | 会话状态机（在 `session.rs::acp_takeover`）、数据库表结构 |
 | `agent/session.rs` | Agent 构建与缓存、`AgentEvent` → `WireEvent`、取消、上下文恢复、压缩入口（`maybe_compact` 转发到 `compaction.rs`；tiered 模式在构建 Agent 前 `prepare_tiered` / `sync_tiered` 重建视图）、记忆自动召回与总结、连接超时 watchdog 与可配重试 | 文件 IO 细节、压缩算法本身 |
 | `agent/compaction.rs` | 两种压缩模式的判定与执行：mask_summary 四层（掩码 / 分段摘要 / 硬截断 / handoff）与 tiered（视图渲染与 ref、T1 分段折叠、T2/T3 蒸馏、块代际、L5 兜底）、提示词常量与 token 估算 | 数据库表结构、UI |
 | `agent/unload.rs` | L0 到达即卸载：`message_blob` 落库 / ≥64K 导出文件、`[unloaded …]` 指针文案、`context_retrieve` 工具、`prune_blobs` | 压缩判定、会话状态 |
@@ -150,6 +155,9 @@
 
 51. **会话全文搜索的索引只是 `events` 的派生物，永远不许当第二数据源**：`storage/search.rs` 从 append-only `events` 按会话水位（`search_progress.last_seq`）**增量**抽取语义字段（`title` / `prompt` / `response` / `thinking` / `tool_call` / `tool_result`）写进同库的 `search_doc` + 两张 contentless FTS5 表（`search_fts` trigram 折叠文、`search_cjk` bigram）。规则：① 索引可以随时整体重建，所以**不做迁移**——`search_state.version` 与 `INDEX_VERSION` 不符就 `reset()` 清空重来；② 只读 `events` / `session.title`，绝不反过来改它们，也不去读 `messages`（不变量 13）；③ 删除会话时 `search::forget(&tx, id)` 必须挂在 `delete_session` 的**同一个事务**里，且顺序在 `DELETE FROM session` 之后（`sync_titles` 会把还存在的会话标题补回去）；④ 重命名要同步标题行（`WorkspaceDb::rename` → `search::sync_title`），旧标题不得继续可搜；⑤ FTS5 只负责**提名候选**，每条命中必须在 Rust 侧用折叠文做精确子串校验（`analyze`）后才返回，短于 3 个码点且非 CJK 的词没有 trigram，走「按时间倒序限量扫描 + 校验」，此时 `complete: false` 表示只覆盖了已索引部分——不要为了省事直接把 MATCH 结果当答案；⑥ 索引与查询都是同步 SQLite，走 `spawn_blocking` / 每次搜索的有限批量（`INDEX_BATCH_ROWS`），别放进 async 上下文阻塞运行时。搜索**接口层必须自己做可见性过滤**：`GET /api/search/sessions` 按 `session_owner` 收窄（admin 也不能看别人的会话，不变量 35），`GET /api/sessions/{id}/search` 一律先 `find_session(state,id,user)`；模型侧的 `agent/session_search.rs` 只持有本会话的 `Arc<WorkspaceDb>`，跨工作区/跨用户泄漏在构造上就不可能。前端 `web/feature/search.js` 用服务端返回的 `segments` 高亮，不在浏览器里重做分词。
 
+52. **ACP 接管是「外部进程 + 原会话缝合」，不是第四种 agent 内核**：`agent/acp.rs` 只做 client（`PROTOCOL_VERSION = 1`，stdio JSON-RPC 2.0），把外部 agent 的过程翻成带 `acp_` 前缀的事件、用**原会话的 `EventBus`** 发出（先写库再广播，不变量 1），结论压成单条交接说明写进 `messages`——`events`（回放）与 `messages`（上下文）的缝合点只在这里，不要把两者混起来。规则：① 外部 agent 反弹的 `session/request_permission` 必须走原会话的 `ApprovalBroker`（用户在原界面批准），`fs/read_text_file` / `fs/write_text_file` 必须经 `resolve_workspace_path` 限制在会话工作区（ACP 的绝对路径先转相对、越界拒绝），读文件回传 ≤ 512 KiB——不要给外部 agent 绕过审批或越出工作区的通路；② 单条 `session/update` 文本块 ≤ 64 KiB、交接说明 ≤ 12 KiB，防止灌爆事件表 / 上下文；③ 接管作为独立后台任务跑（`Session::acp_takeover` 持有 `running` 标志），期间再发 prompt 或再次接管必须拒绝；④ **单向**：跑完一轮把结果交回原会话，不实现双向会话同步。⑤ profile（命令 / 参数 / 模型 / 思考程度 / 环境变量 / 模式 / 超时）存 `config` KV 的 `acp_config`，ACP v1 没有标准模型/思考字段，只能靠 `{model}` / `{effort}` 占位符展开，占位符为空时连同悬空的选项 flag 一起丢弃；超时走 `clamp_acp_timeout_secs`（默认 900，30–7200）。
+53. **工具调用的 `reason` 只用于界面展示，执行前必须剥离，且绝不能传给内层工具或 MCP**：`GuardedTool` 在 provider 看到的 schema 里加一个顶层可选 `reason`（`schema_with_reason`：非 object / 无 `properties` / `$ref` / `oneOf`/`anyOf`/`allOf` / 封闭 `additionalProperties` / 工具已有 `reason` 参数时**不改 schema**，原样暴露），`execute` 与 `prepare_arguments` 里先 `take_reason`（去空白、截 200 字符）把它从参数里摘掉，再进审批门 / 路径检查 / 快照 / 内层工具。审批事件把这句话放进 `approval_request.purpose`，`tool_start.args` 里模型填的 `reason` 仅作展示。不要把它当真实参数写入 args 落库回放给工具，否则 MCP server 会收到未知字段、`edit` 的参数归一化也会被带偏。
+
 ### 4.1 SQLite 表结构速查
 
 | 库 | 表 | 关键列 |
@@ -157,7 +165,7 @@
 | 全局 `~/.rcode/config.sqlite` | `models` | `id, name, provider, model_id, base_url, api_key, api_key_from, enabled, supports_vision, reasoning, min_interval_ms, rpm_per_min, sort_order, created_at`（`api_key_from` 指向源模型 id，由前端克隆模型后填写，服务端按需解析源模型 key，前端不回显 key；`min_interval_ms` / `rpm_per_min` 是调用频率限制，`0` = 不限，老库靠 `pragma_table_info` 补列） |
 | | `workspaces` | `id, name, path, created_at, last_used_at` |
 | | `roles` | `id, name, prompt, description, builtin, sort_order, created_at` |
-| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `active_role_id` / `user_default_model_id` / `user_default_role_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` / `max_tokens` / `proxy_url` / `https_proxy` / `compaction_enabled` / `compaction_threshold_ratio` / `compaction_retain_ratio` / `compaction_mode`(`mask_summary`\|`tiered`) / `ccr_enabled` / `ccr_min_tool_tokens` / `ccr_inline_tokens` / `compact_nudge_min_usage` / `compact_nudge_growth_tokens` / `compact_emergency_usage` / `compact_preserve_recent_messages` / `compact_preserve_recent_tokens` / `compact_promotion_threshold` / `compact_min_old_gen_blocks` / `memory_enabled` / `embedding_config`(JSON) / `site_title` / `site_icon`；登录 `auth_enabled` / `auth_admin_user` / `auth_admin_salt` / `auth_admin_hash` / `auth_secret` / `auth_user_mode`(`cas`\|`ldap`\|`oauth2`) / `auth_session_ttl_secs` / `cas_*` / `ldap_*` / `oauth2_*`） |
+| | `config` | `key PRIMARY KEY, value`（`active_model_id` / `active_workspace_id` / `active_role_id` / `user_default_model_id` / `user_default_role_id` / `system_prompt` / `auto_approve` / `connect_timeout_secs` / `stream_idle_timeout_secs` / `retry_max_attempts` / `retry_interval_secs` / `max_tokens` / `proxy_url` / `https_proxy` / `compaction_enabled` / `compaction_threshold_ratio` / `compaction_retain_ratio` / `compaction_mode`(`mask_summary`\|`tiered`) / `ccr_enabled` / `ccr_min_tool_tokens` / `ccr_inline_tokens` / `compact_nudge_min_usage` / `compact_nudge_growth_tokens` / `compact_emergency_usage` / `compact_preserve_recent_messages` / `compact_preserve_recent_tokens` / `compact_promotion_threshold` / `compact_min_old_gen_blocks` / `memory_enabled` / `embedding_config`(JSON) / `acp_enabled` / `acp_command` / `acp_args` / `acp_timeout_secs` / `acp_config`(JSON：启用开关 + 当前 agent + profile 列表) / `site_title` / `site_icon`；登录 `auth_enabled` / `auth_admin_user` / `auth_admin_salt` / `auth_admin_hash` / `auth_secret` / `auth_user_mode`(`cas`\|`ldap`\|`oauth2`) / `auth_session_ttl_secs` / `cas_*` / `ldap_*` / `oauth2_*`） |
 | | `session_owner` | `session_id PRIMARY KEY, owner, created_at`（会话归属，全局库；开启登录后每会话必有 owner） |
 | | `memory` | `id, scope, kind, title, content, keywords, session_id, created_at, expires_at, hits, embedding, embedding_model, embedding_dim`（全局作用域；向量列由 `ensure_memory_embedding_columns` 补齐） |
 | | `mcp` / `mcp_versions` / `mcp_version_config` / `skills` / `skill_versions` / `skill_version_body` / `user_capability` | 管理员托管能力（带版本）与按用户授权 |
@@ -186,13 +194,14 @@
 - 覆盖开关：`RCODE_SHELL=cmd|dos|powershell|pwsh`（Windows）、`RCODE_SHELL=sh|bash`（Linux）、`RCODE_SHELL_PATH`（POSIX 自定义路径）。
 - 需要审批的工具名集合在 `agent/tools.rs::needs_approval`：`bash` / `powershell` / `cmd` / `shell` / `write` / `edit`。新增命令工具必须同步加入，否则会绕过人工确认（`shell` 别名也必须在集合里，见不变量 50）。
 - `shell` 别名（`ShellAliasTool`）：`push_shell_tool` 先 push 平台工具、再 push 它的 `shell` 包装，两者共享同一 `Arc` 内层。不要为了「让模型认得」把平台工具改名成 `shell`（`ShellKind::hint()`、`faux` 演示和审批文案都按平台名走），也不要只声明别名不声明真名。
+- 工具调用 `reason` 字段（不变量 53）：`wrap_tool` 包成 `GuardedTool` 时由 `schema_with_reason` 加可选的 `reason`，`take_reason` 在执行前剥离，审批事件放到 `approval_request.purpose`、`tool_start.args` 里模型填的值仅作展示。改工具 schema / 参数归一化时不要把它当真参数传进去。
 
 ## 6. 事件协议：新增一种事件要改哪些地方
 
 `WireEvent = { seq: u64, ts: i64, type: string, payload: object }`。新增/修改事件类型时按清单逐项改，漏一项通常表现为「后端发了但界面没反应」：
 
 1. `src/storage/protocol.rs` — 若新增了数据结构或请求体，加类型；
-2. 发射方（`agent/session.rs::map_agent_event` / `agent/tools.rs` / `agent/interaction.rs` / `agent/memory.rs` / `server/api.rs`）— `bus.emit("kind", json!({...}))`；
+2. 发射方（`agent/session.rs::map_agent_event` / `agent/tools.rs` / `agent/interaction.rs` / `agent/memory.rs` / `agent/acp.rs` / `server/api.rs`）— `bus.emit("kind", json!({...}))`；
 3. `web/core/core.js` 的 `EVENT_KINDS` 数组 — SSE 是按 `addEventListener(kind)` 逐个注册的，**没列进来的事件浏览器收不到**；
 4. `web/render/transcript.js` 的 `applyEvent` `switch` — 加渲染分支；若该事件属于轨迹（用户 / 助手 / 思考 / 工具 / 上下文五类之一），同步调 `core/core.js` 的 `tracePush` / `traceEnd` 维护 `S.trace`，时间线面板才会显示这一步；
 5. `web/core/style.css` — 新卡片/状态的样式；
@@ -202,6 +211,8 @@
 `replay_end` 是 SSE 流里现造的控制事件，**不写入 `events` 表、不经过 EventBus**，payload 只有 `{"running": bool}`。别把它当成需要持久化的业务事件。
 
 `compaction` 事件由 `session.rs` 按 `CompactionReport` 发出，`strategy` 取值见 `compaction::strategy_label()`：`mask` / `summary` / `truncate` / `handoff`（mask_summary）与 `tier1` / `tier2` / `tier3`（tiered）。新增策略要同步 `strategy_label()`、README 的事件表与压缩章节；统计面板读结构化字段，不解析 `status` 文案。
+
+ACP 接管的事件带 `acp_` 前缀（`acp_started` / `acp_tool_start` / `acp_tool_update` / `acp_usage` / `acp_plan` / `acp_mode` / `acp_prompt` / `acp_finished` / `acp_failed`），一律用**原会话的 `EventBus`** 发出（先进库再广播），由 `agent/acp.rs::translate_update` 翻译 `session/update`。新增 ACP 事件同样要进 `EVENT_KINDS` 与 `applyEvent`；它们走 `acp_` 前缀是为了和内置 agent 的 `tool_start` / `tool_end` 区分（前端把外部 agent 的过程渲染成独立一段轨迹）。
 
 ## 7. 扩展指南
 
@@ -215,6 +226,9 @@
 - **改压缩**：入口在 `agent/compaction.rs`（`maybe_compact` 按 `compaction_mode` 分流），三层分工——`compaction.rs` 管算法、提示词、视图与两个模式的执行；`agent/nudge.rs` 管 tiered 的节拍判定（用量地板 / 增长地板夹取到 20K–50K / 高压带 / 首见即满 / 未响应不重发）与保留尾部选择；`agent/unload.rs` 管 L0 卸载与 `context_retrieve`。本地层（`mask_observations` / `hard_truncate` / `build_view` / `clamp_blocks`）保持纯函数、不依赖模型调用；改阈值先动 `MIN_SUMMARY_GAIN` / `MAX_CONSECUTIVE_COMPACTION_FAILURES` / `HARD_KEEP_RECENT_MESSAGES` / `TIER1_MAX_FOLD_TOKENS` / `MIN_FOLD_TOKENS` 这几个常量。新增策略或一层时同步 `strategy_label()`、`compaction` 事件的 `strategy`、README 压缩章节与事件表；新配置键按第 7 节「加配置字段」走 `AppConfig` / `ConfigPatch` / `SettingsPatch` / `settings_view` 与 `apply_tiered_patch` 的校验夹取。落库字段只加 `handoff` / `message_blob` / `compaction_block` / `compaction_ref` 这几张既有表（`CREATE TABLE IF NOT EXISTS` 自动补）；**不要**把交接记录改成写文件，也**不要**让折叠摘要写回 `messages`（持久化的永远是原始 transcript，见不变量 48）。
 - **改记忆**：`agent/memory.rs` 负责三工具与作用域路由，`agent/memory_embedding.rs` 只负责向量；检索失败必须退化为 `store.rs` 里的关键词打分，不要把向量服务变成硬依赖。新增记忆事件按第 6 节清单同步 `EVENT_KINDS` 与 `applyEvent`。`POST /api/memory/promote`（`api.rs::promote_memory`）只做「工作区 → 全局」的复制：新 id、`scope=global`、按 title + content 去重、不删原件、不写事件流；不要把语义改成移动或直接改 scope。
 - **改工作区文件接口 / 搜索**：`workspace/workspace.rs` 的 `tree` / `read_file` / `search` 只收工作区相对路径，共享 `IGNORED` / `MAX_ENTRIES`（600）/ `MAX_FILE_BYTES`（512 KiB）；`search` 的 `mode` 只认 `name` / `content`（`content` 只 grep UTF-8 文本文件，二进制与超大文件只按文件名命中），返回 `{root, items:[{path,name,match}]}` 并按路径排序。路由 `GET /api/workspace/search`（`SearchQuery`）；前端在 `web/feature/panels/files.js`：`🔍` 切换输入框、每次打开在 name/content 间交替、回车搜索、Esc 退出，搜索期间隐藏文件树。预览高亮必须**先 `esc()` 再 `highlightTerm()`**（term 做正则转义），不要在未转义 HTML 上替换。
+- **改 ACP 接管**：`agent/acp.rs` 是协议客户端（`initialize` → `session/new` → `session/prompt`，stdio JSON-RPC 2.0），`session.rs::acp_takeover` 管一轮接管的生命周期（起进程、转发 `session/update`、处理反弹请求、交接入上下文）。外部 agent 反弹的能力必须走原会话的审批门与 `resolve_workspace_path` 工作区约束，不要把授权或文件通路开到 `acp.rs` 之外（不变量 52）。profile 存 `config` KV 的 `acp_config`，字段增删同步 `AcpAgentConfig` / `AcpConfig::normalize` / `apply_acp_patch` / `acp_kv_entries` / 设置页 `settings.js` + `settings/list.js` 的 `acp` 编辑器；占位符展开在 `expand_agent_args` / `expand_agent_env`（空值丢弃含悬空 flag）。新增 ACP 事件按第 6 节清单同步前端与 README。
+- **改会话全文搜索**：算法与索引在 `storage/search.rs`（`INDEX_VERSION` / `INDEX_BATCH_ROWS` / `search_doc`+两张 contentless FTS5），模型侧在 `agent/session_search.rs`（`workspace` / `session` 两 scope、`MAX_LIMIT=40`），接口在 `api.rs::search_sessions` / `search_one_session`（都是 `spawn_blocking`、自己做可见性过滤），前端在 `web/feature/search.js`（服务端 `segments` 高亮，不在浏览器重做分词）。改 `events` 的语义字段要同步抽取与 `INDEX_VERSION`（旧索引整体重建），不要把它变成第二数据源（不变量 51）。
+- **改语音输入**：端侧识别在 `web/core/voice.js`（`getUserMedia` + AudioWorklet 采集 16 kHz PCM）+ `web/tinyasr/worker.js`（WASM Worker）；WASM 与中文模型**不进二进制**，`api.rs::tinyasr_asset` 按白名单从 `RCODE_TINYASR_DIR` → `<rcode>/web/tinyasr` → `<rcode>/../tinyasr` 读取，`no_store` 对 `/tinyasr/*` 前缀跳过以便浏览器缓存大模型。新增静态资源要同步 `asset_version()` 与路由，但不要试图把 WASM/模型 `include_str!` 进二进制。
 - **改子 agent**：`agent/subagent.rs` 管三件事——定义发现（frontmatter 复用 `skills::split_frontmatter`，工作区覆盖用户目录）、委派工具、子会话与审批转发。新增委派事件要同步 `web/core/core.js` 的 `EVENT_KINDS`、`web/render/transcript.js` 的 `applyEvent` 与 README 事件表（漏一项就是「后端发了但界面没反应」）。改「子 agent 能用哪些工具」时要同时看 `tools.rs::needs_approval` 与审批转发链路：子 agent 的工具集合默认与父 agent 相同，敏感工具的审批会转发到父会话，子进程没人批就会卡死。
 - **改技能 / MCP**：`agent/skills.rs` 只做发现与解析（`split_frontmatter` 是极简实现，只取标量字符串和 `>` / `|` 折叠值，别为两个键引入 YAML 依赖）；`agent/mcp.rs` 做配置解析、两种 transport 的 JSON-RPC 和工具适配；`agent/capabilities.rs` 做装配与静态报告。新增 transport 要保持 `Client::request(method, params, expect, timeout)` 单一入口，并同步 `configs_view` 的脱敏视图与 README 支持矩阵。新增能力工具必须明确 `wrap_tool` 的 `force_approval`，且系统提示词片段要追加到 `cfg.system_prompt` 之后——用户自定义提示词不能丢掉能力目录。新增事件按第 6 节清单同步前端。
 - **改评测模块**：`src/bench/` 五个文件各司其职——`dataset.rs` 只管 xlsx 解析（`calamine`；判分方式归一化在 `normalize_judge`，新判分方式要同时改 `judge.rs`）、`runner.rs` 管调度与执行（批次必须串行、单例 `CASE_TIMEOUT` 15 分钟、`auto_approve=true`，见不变量 46）、`judge.rs` 管四种判分（异常转人工，返回 `passed=None`）、`snapshot.rs` 管能力快照与版本 pin（恢复点按内容指纹定位）、`export.rs` 管 xlsx 报告（`rust_xlsxwriter`）。数据表与 CRUD 在 `store.rs`（`bench_*` 方法与四张建表语句；老库列变更靠 `ensure_bench_run_columns` / `ensure_bench_usage_columns`）。接口在 `api.rs` 的 `bench_*` handler。新增 `bench_run` / `bench_result` 字段时必须同步加进对应的 `ensure_bench_*_columns` 老库补列逻辑，否则旧工作区库打开即报错。评测会话走完整 `Session` 生命周期，改动会话/压缩/审批逻辑时要确认评测路径不受影响。
@@ -281,6 +295,12 @@
 | 模型回复整条报 `declared no such tool` | `push_shell_tool` 只 push 了平台工具、没包 `ShellAliasTool`，或 `needs_approval` 漏了 `shell`（见不变量 50） |
 | 工作区搜索漏文件 / 结果 0 条 | 只搜 `IGNORED` 之外、≤512 KiB 的 UTF-8 文本；`name` 模式只匹配路径；命中上限 600；无索引，每次重走树 |
 | 「推送全局」后全局出现两条同样内容 | `promote_memory` 只在 title + content 完全相同时去重，改过正文再推就是新条目（预期），不要另加合并逻辑 |
+| ACP 接管报「未启用 / 未配置」或按钮一直是灰 | `acp_enabled` 关闭或当前 profile 的 `command` 为空；顶栏按钮由 `S.settings.acp_enabled` + 当前 profile 的 command 决定，设置保存后要重新读 `/api/settings`（`initVoice` / `renderAcpSelect` 才拿到），见不变量 52 |
+| ACP 外部 agent 的工具输出恒为空 / 名字被「ACP 工具」覆盖 | `tool_call_update.content` 可能是数组且文本嵌在 `content[i].content.text`（OpenCode），`title` 在 completed 更新里被省略、`rawInput` 到 in_progress 才出现；`tool_output_text` / `translate_update` 已合并，不要把判断改回只读 `block.text` |
+| ACP 接管读文件越界 / 拒绝合法路径 | `resolve_workspace_path` 只接受落在工作区内的**绝对**路径（先规范化相对化），`..` 越界拒绝；不要为了绕过报错直接放开 `safe_join` |
+| 点语音按钮没反应 / 首次一直转圈 | tinyasr 的 WASM/模型没在 `RCODE_TINYASR_DIR` / `<rcode>/web/tinyasr` / `<rcode>/../tinyasr` 找到，或浏览器不支持 `getUserMedia` / AudioWorklet / WASM；`/tinyasr/*` 不编进二进制，见第 1.2 节例外 |
+| 工具调用卡片上「用途」串到了真实参数里 / MCP 报未知字段 | `take_reason` 没在 `prepare_arguments` 与 `execute` 之前剥离，或 `schema_with_reason` 给本不该加的工具加了 `reason`（见不变量 53） |
+| 会话搜索第一次很慢 / 老会话搜不到 | 首次搜索要先把该会话的事件补进派生索引（`INDEX_BATCH_ROWS` 批量）；短词 / 非 CJK 走限量扫描，`complete: false` 只是覆盖已索引部分，不是没命中 |
 
 ## 10. 改动检查清单
 
@@ -299,6 +319,10 @@
 - [ ] 内置工具变更已同步 `builtin_tool_views` / `needs_approval` / 能力面板与 README 工具列表；`push_shell_tool` 仍同时声明平台工具与 `shell` 别名（不变量 50）。
 - [ ] 工作区搜索与文件接口仍走 `workspace_for(&user).await?` + 相对路径校验，沿用 `IGNORED` / `MAX_ENTRIES` / `MAX_FILE_BYTES`；前端命中高亮先 `esc()` 再正则转义。
 - [ ] 记忆推送全局只复制不移动、按 title + content 去重、不写事件流。
+- [ ] ACP 接管仍是单向、外部进程 + 原会话缝合：`acp_*` 事件进 `EVENT_KINDS`（`acp_` 前缀）、反弹授权走 `ApprovalBroker`、文件读写经 `resolve_workspace_path` 限制在工作区、单块 ≤64 KiB / 交接 ≤12 KiB；profile 增删已同步 `AcpAgentConfig` / `normalize` / `apply_acp_patch` / 设置页（不变量 52）。
+- [ ] 会话全文搜索仍从 `events` 增量派生、可整体重建、删除/重命名同步索引；接口层自己做 `session_owner` 过滤，索引/查询走 `spawn_blocking`（不变量 51）。
+- [ ] 工具调用 `reason` 仍是展示字段：`schema_with_reason` 对不兼容 schema 不改、`take_reason` 执行前剥离、审批事件放 `purpose`（不变量 53）。
+- [ ] 语音输入仍是端侧识别：`/tinyasr/*` 不编进二进制、从三个目录白名单读取、`no_store` 对该前缀跳过；新增静态资源同步 `asset_version()` 与路由。
 - [ ] `docker/` 改动后 `docker/build.sh` 可构建（`web/` 在构建上下文、`.dockerignore` 不放行密钥与库文件），`RCODE_HOME` / `RCODE_WORKSPACE` 语义未变。
 - [ ] 取消路径仍然 `abort` + `reject_all` + 抑制尾部事件 + 复位标志；连接超时路径同样能复位 idle 且推送 `error`（见不变量 20）。
 - [ ] 失败分流仍为「网络停 / 过载按配置重试 / 其他原样报错」，`max_retries = 0` 未被改动，重试不在有输出后进行（不变量 21）；watchdog 在重试等待期间会顺延且不清零（不变量 22）。
