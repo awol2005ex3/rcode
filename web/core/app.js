@@ -238,6 +238,7 @@ function bindUI() {
   $('#btn-send').onclick = sendPrompt;
   $('#btn-cancel').onclick = cancelRun;
   bindImageAttach();
+  initVoice();
   bindSessionSearch();
   $('#btn-export').onclick = exportSession;
   $('#btn-acp').onclick = acpTakeover;

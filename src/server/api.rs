@@ -259,6 +259,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/layout.js", get(layout_js))
         .route("/plugins.js", get(plugins_js))
         .route("/style.css", get(app_css))
+        .route("/voice.js", get(voice_js))
+        .route("/tinyasr/worker.js", get(tinyasr_worker_js))
+        .route("/tinyasr/{*path}", get(tinyasr_asset))
         .route("/vendor/mermaid.min.js", get(mermaid_js))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/settings", get(get_settings).put(put_settings))
@@ -450,10 +453,15 @@ async fn auth_gate(State(state): State<SharedState>, mut req: Request, next: Nex
 /// app.js (and even an older `/api/settings` JSON) after a rebuild, which
 /// silently shows stale values in the UI.
 async fn no_store(req: Request, next: Next) -> Response {
+    // tinyasr WASM/model files are large (~37 MiB) and immutable; their handler
+    // sets a long-lived Cache-Control instead of the no-store used for app assets.
+    let skip = req.uri().path().starts_with("/tinyasr/");
     let mut res = next.run(req).await;
-    let headers = res.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, max-age=0"));
-    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    if !skip {
+        let headers = res.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, max-age=0"));
+        headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    }
     res
 }
 
@@ -1094,7 +1102,7 @@ fn redirect_with(location: &str, cookies: Vec<String>) -> Response {
 fn asset_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-    let assets: [&[u8]; 24] = [
+    let assets: [&[u8]; 26] = [
         include_str!("../../web/index.html").as_bytes(),
         include_str!("../../web/core/app.js").as_bytes(),
         include_str!("../../web/core/core.js").as_bytes(),
@@ -1118,6 +1126,8 @@ fn asset_version() -> &'static str {
         include_str!("../../web/feature/settings/versions.js").as_bytes(),
         include_str!("../../web/feature/layout.js").as_bytes(),
         include_str!("../../web/feature/plugins.js").as_bytes(),
+        include_str!("../../web/core/voice.js").as_bytes(),
+        include_str!("../../web/tinyasr/worker.js").as_bytes(),
         include_str!("../../web/core/style.css").as_bytes(),
     ];
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1259,6 +1269,61 @@ async fn layout_js() -> Response {
 
 async fn plugins_js() -> Response {
     js_response(include_str!("../../web/feature/plugins.js"))
+}
+
+async fn voice_js() -> Response {
+    js_response(include_str!("../../web/core/voice.js"))
+}
+
+async fn tinyasr_worker_js() -> Response {
+    js_response(include_str!("../../web/tinyasr/worker.js"))
+}
+
+/// Resolve the tinyasr checkout that supplies WASM binaries and Chinese models.
+/// Order: RCODE_TINYASR_DIR → <rcode>/web/tinyasr → <rcode>/../tinyasr.
+/// Serving from disk avoids baking ~40 MiB of binary assets into rcode.exe.
+fn tinyasr_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(v) = std::env::var("RCODE_TINYASR_DIR") {
+        if !v.trim().is_empty() {
+            dirs.push(PathBuf::from(v));
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    dirs.push(root.join("web").join("tinyasr"));
+    dirs.push(root.join("..").join("tinyasr"));
+    dirs
+}
+
+/// Serve tinyasr WASM / model binaries on demand; the allowlist keeps arbitrary
+/// filesystem paths out of the handler.
+async fn tinyasr_asset(Path(name): Path<String>) -> Response {
+    let (subdir, content_type) = match name.as_str() {
+        "tinyasr-relaxed.wasm" | "tinyasr.wasm" | "tinyasr-nosimd.wasm" => ("web", "application/wasm"),
+        "silero_vad.onnx.gz" | "zh.tzf.gz" => ("models", "application/octet-stream"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    for base in tinyasr_dirs() {
+        if let Ok(bytes) = tokio::fs::read(base.join(subdir).join(&name)).await {
+            let len = bytes.len();
+            let content_length = HeaderValue::from_str(&len.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("0"));
+            return (
+                [
+                    (CONTENT_TYPE, HeaderValue::from_static(content_type)),
+                    (CONTENT_LENGTH, content_length),
+                    (CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400")),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::NOT_FOUND,
+        format!("tinyasr asset not found: {name}（可设置 RCODE_TINYASR_DIR 指向 tinyasr 仓库）"),
+    )
+        .into_response()
 }
 
 async fn app_css() -> Response {

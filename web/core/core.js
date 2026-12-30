@@ -228,6 +228,7 @@ function setState(state, text) {
   S.busy = cls !== 'idle';
   $('#btn-cancel').disabled = !S.busy;
   $('#btn-send').disabled = S.busy;
+  if (typeof syncVoiceDisabled === 'function') syncVoiceDisabled();
 }
 
 // ── trajectory trace ───────────────────────────────────────────────────────
