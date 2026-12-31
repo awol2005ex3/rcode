@@ -14,8 +14,11 @@
 let scrollScheduled = false;
 let stuck = true;
 let lastTop = 0;
-// Streaming ACP message chunks accumulate into one bubble in the main chat,
-// closed whenever a new turn starts or the transcript is replaced.
+// Streaming ACP message chunks accumulate into one bubble in the main chat.
+// The bubble is closed whenever the ACP step order really breaks (a tool call,
+// a plan / mode change, a new takeover) so each burst of text gets its own
+// bubble at its true position — interleaved with the tool cards — instead of
+// all landing in the first one.
 let acpBubble = null;
 let acpBubbleText = '';
 
@@ -493,6 +496,9 @@ function applyEvent(event) {
     // agent's steps, and the handoff note lands as a normal note.
     case 'acp_started': {
       endThinking();
+      // A new takeover starts from scratch: the previous round's streaks must
+      // not swallow this round's output into its rows.
+      breakAcpStreak('all');
       const who = p.title || p.agent || '外部 agent';
       const ver = p.version ? ` ${p.version}` : '';
       const detail = [p.model ? `模型 ${p.model}` : '', p.effort ? `思考 ${p.effort}` : '']
@@ -502,7 +508,7 @@ function applyEvent(event) {
       // acp_* events (message / thought / tool) don't repeat it, so remember it
       // and stamp every ACP lane row with the same model.
       S.traceModel = p.model || '';
-      tracePush('acp', { text: `${who} 接管会话`, state: 'live', model: p.model || '' }, 'acp-session');
+      tracePush('acp', { text: `${who} 接管会话`, state: 'live', model: p.model || '', label: 'ACP 接管' }, 'acp-session');
       if (!S.replaying) {
         // ACP output goes to the inspector timeline, not the main transcript.
         // Surface it on live takeover so the session never looks silently stuck.
@@ -520,7 +526,7 @@ function applyEvent(event) {
       {
         const imgs = Number(p.image_count) || 0;
         const suffix = imgs > 0 ? `（含 ${imgs} 张图片）` : '';
-        tracePush('acp', { text: `${p.text || ''}${suffix}`, state: 'live', model: S.traceModel || '' }, `acp-prompt-${++S.acpEventSeq}`);
+        tracePush('acp', { text: `${p.text || ''}${suffix}`, state: 'live', model: S.traceModel || '', label: 'ACP 任务' }, `acp-prompt-${++S.acpEventSeq}`);
       }
       break;
     case 'acp_message':
@@ -531,26 +537,33 @@ function applyEvent(event) {
       // calls it actually interleaved with. Merge consecutive chunks into one
       // rolling row: a new row starts only after a tool call or another ACP
       // step breaks the streak, so each burst sits at its true event position.
+      // A thought chunk is such a break: the reasoning between two text
+      // bursts must not pull the second burst back to the first one's row.
+      breakAcpStreak('thought');
       if (!S.acpMsgKey) {
         S.acpMsgKey = `acp-message-${++S.acpEventSeq}`;
         S.acpMsgText = '';
       }
       S.acpMsgText += p.text || '';
-      tracePush('acp', { text: S.acpMsgText, state: 'live', model: S.traceModel || '' }, S.acpMsgKey);
+      tracePush('acp', { text: S.acpMsgText, state: 'live', model: S.traceModel || '', label: 'ACP 助手' }, S.acpMsgKey);
       break;
     case 'acp_thought':
+      // Symmetric: a text burst ends the thought streak.
+      breakAcpStreak('message');
       if (!S.acpThKey) {
         S.acpThKey = `acp-thought-${++S.acpEventSeq}`;
         S.acpThText = '';
       }
       S.acpThText += p.text || '';
-      tracePush('acp', { text: S.acpThText, state: 'live', model: S.traceModel || '' }, S.acpThKey);
+      tracePush('acp', { text: S.acpThText, state: 'live', model: S.traceModel || '', label: 'ACP 思考' }, S.acpThKey);
       break;
     case 'acp_tool_start': {
       // A tool call breaks the current message/thought streak: the next chunk
-      // starts a fresh row positioned after this tool.
-      S.acpMsgKey = null; S.acpMsgText = '';
-      S.acpThKey = null; S.acpThText = '';
+      // starts a fresh row positioned after this tool. The chat bubble breaks
+      // too, so the text the agent writes *after* this tool lands below its
+      // card instead of inside the bubble that sits above it.
+      breakAcpStreak('all');
+      closeAcpBubble();
       const key = `acp-${p.id || ''}`;
       let item = S.toolIndex.get(key);
       if (!item) item = startTool({ id: key, name: p.name || 'ACP 工具', args: p.args || {} });
@@ -559,8 +572,8 @@ function applyEvent(event) {
       break;
     }
     case 'acp_tool_update': {
-      S.acpMsgKey = null; S.acpMsgText = '';
-      S.acpThKey = null; S.acpThText = '';
+      breakAcpStreak('all');
+      closeAcpBubble();
       const key = `acp-${p.id || ''}`;
       let item = S.toolIndex.get(key);
       if (!item) item = startTool({ id: key, name: p.name || 'ACP 工具', args: p.args || {} });
@@ -583,28 +596,33 @@ function applyEvent(event) {
       if (S.tab === 'context') loadContextStats();
       break;
     case 'acp_plan':
-      S.acpMsgKey = null; S.acpMsgText = '';
-      S.acpThKey = null; S.acpThText = '';
-      tracePush('acp', { text: `计划：${(p.entries || []).length} 项`, state: 'live', model: S.traceModel || '' }, `acp-plan-${++S.acpEventSeq}`);
+      breakAcpStreak('all');
+      closeAcpBubble();
+      tracePush('acp', { text: `计划：${(p.entries || []).length} 项`, state: 'live', model: S.traceModel || '', label: 'ACP 计划' }, `acp-plan-${++S.acpEventSeq}`);
       break;
     case 'acp_mode':
-      S.acpMsgKey = null; S.acpMsgText = '';
-      S.acpThKey = null; S.acpThText = '';
-      tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live', model: S.traceModel || '' }, `acp-mode-${++S.acpEventSeq}`);
+      breakAcpStreak('all');
+      closeAcpBubble();
+      tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live', model: S.traceModel || '', label: 'ACP 模式' }, `acp-mode-${++S.acpEventSeq}`);
       break;
     case 'acp_finished': {
       endThinking();
+      // The round is over: end the streaks so the next takeover starts with
+      // its own rows instead of extending this round's last one.
+      breakAcpStreak('all');
       const who = p.title || p.agent || '外部 agent';
       appendNote(`外部 ACP agent「${who}」已完成接管（${p.stop_reason || 'end_turn'}），结果已并入本会话上下文`);
       tracePush('acp', {
         text: p.text || p.handoff || '', state: 'done', model: S.traceModel || '',
+        label: 'ACP 结论',
       }, `acp-finished-${++S.acpEventSeq}`);
       break;
     }
     case 'acp_failed':
       endThinking();
+      breakAcpStreak('all');
       appendNote(p.message || 'ACP 接管失败', 'error');
-      tracePush('acp', { text: p.message || 'ACP 接管失败', state: 'err', model: S.traceModel || '' }, `acp-failed-${++S.acpEventSeq}`);
+      tracePush('acp', { text: p.message || 'ACP 接管失败', state: 'err', model: S.traceModel || '', label: 'ACP 失败' }, `acp-failed-${++S.acpEventSeq}`);
       break;
     case 'agents_loaded': {
       const skills = (p.skills || []).length;

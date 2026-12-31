@@ -71,7 +71,9 @@ function refreshTraceRow(entry) {
   const sub = row.querySelector('.tl-sub');
   if (sub) sub.textContent = traceSub(entry);
   const kind = row.querySelector('.tl-kind');
-  if (kind) kind.textContent = meta.label;
+  // `label` lets one kind carry several sub-labels (the ACP lane: 接管 /
+  // 任务 / 助手 / 思考 / 计划 / 结论), so a row says what it actually is.
+  if (kind) kind.textContent = entry.label || meta.label;
   const name = row.querySelector('.tl-name');
   if (name) name.textContent = entry.name || '';
   const model = row.querySelector('.tl-model');
@@ -216,7 +218,7 @@ function traceRow(item, open) {
         <span class="tl-glyph">${traceGlyph(item)}</span>
         <span class="tl-body">
           <span class="tl-line">
-            <span class="tl-kind">${meta.label}</span>
+            <span class="tl-kind">${esc(item.label || meta.label)}</span>
             ${item.kind === 'tool' ? `<span class="tl-name">${esc(item.name || '')}</span>` : ''}
             ${item.model ? `<span class="tl-model">${esc(item.model)}</span>` : ''}
             ${dur ? `<span class="tl-ms">${dur}</span>` : ''}

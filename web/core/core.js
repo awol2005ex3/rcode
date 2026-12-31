@@ -68,8 +68,8 @@ const S = {
   // first row that shared its fixed key (which froze rows at an early position).
   acpEventSeq: 0,
   // Rolling merge state: consecutive acp_message / acp_thought chunks share one
-  // timeline row (see applyEvent) until a tool call or another ACP step breaks
-  // the streak.
+  // timeline row (see applyEvent) until the streak is broken. See
+  // breakAcpStreak() for the events that end it.
   acpMsgKey: null, acpMsgText: '', acpThKey: null, acpThText: '',
   // Model that produced the latest assistant / thinking step. Tool rows have no
   // model in their own payload (the call is attributed to the model that
@@ -314,6 +314,22 @@ function traceClose() {
     traceEnd(e);
     return;
   }
+}
+
+/// Break the ACP rolling-merge streak(s).
+///
+/// The external agent streams `agent_message_chunk` / `agent_thought_chunk`
+/// as many tiny events. Consecutive chunks of the same kind share one timeline
+/// row (see applyEvent) so the timeline stays cheap — but the streak must end
+/// whenever the event order really breaks: a tool call, a plan / mode change,
+/// a chunk of the other kind, or a takeover boundary. Otherwise the next burst
+/// is merged into an older row that sits earlier in the order, and all the
+/// agent's output ends up in one place.
+///
+/// `kind` is 'message' | 'thought' | 'all'.
+function breakAcpStreak(kind = 'all') {
+  if (kind === 'all' || kind === 'message') { S.acpMsgKey = null; S.acpMsgText = ''; }
+  if (kind === 'all' || kind === 'thought') { S.acpThKey = null; S.acpThText = ''; }
 }
 
 // Streaming deltas fire many times a second; coalesce re-renders into one

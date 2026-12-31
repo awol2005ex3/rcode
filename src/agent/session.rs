@@ -1465,11 +1465,21 @@ impl Session {
                     // `session/update` → rcode events on the original bus.
                     let update_obj = update.get("update").cloned().unwrap_or(update.clone());
                     crate::agent::acp::translate_update(&bus_for_update, &update_obj);
-                    // Keep the agent's own words for the handoff summary.
-                    if let Some(text) = update_obj
-                        .get("content")
-                        .and_then(|c| c.get("text"))
-                        .and_then(Value::as_str)
+                    // Keep the agent's own words for the handoff summary — only the
+                    // answer it showed the user. The reasoning chunks
+                    // (agent_thought_chunk) stay in the timeline, but they must
+                    // not end up inside the conclusion the next turn of the
+                    // built-in agent reads.
+                    let is_answer = update_obj.get("sessionUpdate").and_then(Value::as_str)
+                        == Some("agent_message_chunk");
+                    if let Some(text) = is_answer
+                        .then(|| {
+                            update_obj
+                                .get("content")
+                                .and_then(|c| c.get("text"))
+                                .and_then(Value::as_str)
+                        })
+                        .flatten()
                     {
                         if let Ok(mut guard) = collected_for_update.lock() {
                             guard.push_str(text);
