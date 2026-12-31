@@ -4304,6 +4304,7 @@ pub struct GitRefBody {
 #[derive(Debug, Deserialize)]
 pub struct GitBranchBody {
     pub branch: String,
+    #[serde(default)]
     pub base: Option<String>,
 }
 

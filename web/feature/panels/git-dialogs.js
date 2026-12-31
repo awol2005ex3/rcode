@@ -332,3 +332,83 @@ async function openBranchSwitcher() {
   if (st.dirty && !window.confirm('有未提交的改动，切换可能冲突。仍要切换？')) return;
   gitAct('切换分支', '/api/git/checkout', { target });
 }
+
+// New branch: name + base. The base list comes from the server, so the picker
+// has to be a modal (a prompt cannot show it). Uncommitted changes follow the
+// new branch — nothing is lost, so no confirmation is needed.
+async function openCreateBranchDialog() {
+  let data;
+  try {
+    data = await api('/api/git/branches');
+  } catch (err) {
+    appendNote(`读取分支失败：${err.message}`, 'error');
+    return;
+  }
+  const st = S.gitStatus || {};
+  const head = st.detached ? '当前 HEAD（游离）' : `当前 HEAD（${st.branch}）`;
+  const baseOptions = [
+    `<option value="">${esc(head)}</option>`,
+    ...(data.local || []).filter((b) => !b.current).map((b) => `<option value="${esc(b.name)}">${esc(b.name)}</option>`),
+    ...(data.remote || []).map((b) => `<option value="${esc(b.name)}">${esc(b.name)}（远端）</option>`),
+  ].join('');
+
+  const overlay = document.createElement('div');
+  overlay.className = 'modal';
+  overlay.innerHTML = `
+    <div class="modal-card" style="width:min(460px,92vw);">
+      <div class="modal-head">
+        <div>
+          <h2>新建分支</h2>
+          <p>从基点创建新分支并切换过去，未提交的改动会一起带过去</p>
+        </div>
+        <button class="icon-btn" title="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="git-remote-row" title="分支名">
+          <span class="git-remote-name">分支名</span>
+          <input type="text" id="git-new-branch-name" class="git-select" placeholder="例如 feature/login" style="flex:1;max-width:none;" />
+        </label>
+        <label class="git-remote-row" title="基点">
+          <span class="git-remote-name">基点</span>
+          <select id="git-new-branch-base" class="git-select" style="flex:1;max-width:none;">${baseOptions}</select>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <div style="display:flex;gap:8px;">
+          <button class="git-btn" id="git-new-branch-cancel">取消</button>
+          <button class="git-btn primary" id="git-new-branch-save">创建并切换</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const nameEl = overlay.querySelector('#git-new-branch-name');
+  const baseEl = overlay.querySelector('#git-new-branch-base');
+  const saveBtn = overlay.querySelector('#git-new-branch-save');
+  const close = () => overlay.remove();
+  overlay.querySelector('.icon-btn').onclick = close;
+  overlay.querySelector('#git-new-branch-cancel').onclick = close;
+  overlay.onclick = (e) => { if (e.target === overlay) close(); };
+  nameEl.onkeydown = (e) => { if (e.key === 'Enter') saveBtn.click(); };
+  saveBtn.onclick = async () => {
+    const branch = nameEl.value.trim();
+    if (!branch) { appendNote('分支名不能为空', 'error'); return; }
+    saveBtn.disabled = true;
+    saveBtn.textContent = '创建中…';
+    try {
+      await api('/api/git/create-branch', {
+        method: 'POST', body: JSON.stringify({ branch, base: baseEl.value }),
+      });
+      appendNote(`已创建并切换到分支 ${branch}`);
+      close();
+      await loadGit();
+    } catch (err) {
+      const msg = err.message === 'branch-exists' ? `分支 ${branch} 已存在`
+        : err.message === 'invalid-branch' ? '分支名无效'
+        : err.message === 'invalid-base' ? '基点无效'
+        : err.message;
+      appendNote(`新建分支失败：${msg}`, 'error');
+      saveBtn.disabled = false;
+      saveBtn.textContent = '创建并切换';
+    }
+  };
+}

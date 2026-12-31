@@ -893,6 +893,18 @@ pub async fn branches(cwd: &Path) -> Result<Value> {
     Ok(json!({ "current": current, "local": local, "remote": remote }))
 }
 
+/// Branch / ref names accepted from the client. Git stays the authority on
+/// what a valid ref is; we only reject names that could be read as a git
+/// option (`--detach`, `--orphan`, …) or that git refuses with a confusing
+/// message (whitespace, control characters, `..`).
+fn valid_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && !name.contains(char::is_whitespace)
+        && !name.chars().any(|c| c.is_control())
+}
+
 /// Switch branches. A local name goes through `git switch`; a full remote ref
 /// (`origin/main`) creates a local tracking branch and switches to it. Never
 /// detaches, and refuses (HEAD untouched) when a same-name local branch already
@@ -919,9 +931,18 @@ pub async fn checkout(cwd: &Path, target: &str) -> Result<Value> {
 }
 
 /// Create a new branch from a base (defaults to HEAD) and switch to it.
+/// Both the new name and the base are client-supplied, so they are validated
+/// as plain refs — a base of `--detach` must never reach git as an option.
 pub async fn create_branch(cwd: &Path, branch: &str, base: Option<&str>) -> Result<Value> {
-    if branch.is_empty() || branch.starts_with('-') || branch.contains("..") {
+    let branch = branch.trim();
+    if !valid_ref_name(branch) {
         bail!("invalid-branch");
+    }
+    let base = base.map(str::trim).filter(|b| !b.is_empty());
+    if let Some(b) = base {
+        if !valid_ref_name(b) {
+            bail!("invalid-base");
+        }
     }
     let exists = git(cwd, &["show-ref", "--verify", &format!("refs/heads/{branch}")])
         .await
@@ -931,9 +952,7 @@ pub async fn create_branch(cwd: &Path, branch: &str, base: Option<&str>) -> Resu
     }
     let mut args: Vec<&str> = vec!["switch", "--create", branch];
     if let Some(b) = base {
-        if !b.is_empty() {
-            args.push(b);
-        }
+        args.push(b);
     }
     let out = git(cwd, &args).await?;
     let oid = git(cwd, &["rev-parse", "HEAD"]).await.unwrap_or_default().trim().to_string();

@@ -172,7 +172,8 @@ function renderGit() {
         <button class="git-btn" id="git-pull" ${st.upstream ? '' : 'disabled'}>pull</button>
         <button class="git-btn" id="git-push">push</button>
         <button class="git-btn" id="git-remotes" title="管理 remote（查看 / 添加 / 删除）">remote</button>
-        <button class="git-btn" id="git-switch">切分支</button>
+        <button class="git-btn" id="git-switch" title="切换到已有分支（本地分支或 origin/… 远端引用）">切分支</button>
+        <button class="git-btn" id="git-create-branch" title="从选定基点新建分支并切换过去">新建分支</button>
       </div>
       <textarea id="git-message" class="git-message" rows="3"
         placeholder="提交信息（只提交已暂存内容；Ctrl/Cmd+Enter 提交）"></textarea>
@@ -458,6 +459,10 @@ function bindGitActions(pane) {
   // Branch switcher: prompt-driven, keeps the panel lightweight.
   const switchBtn = $id('git-switch');
   if (switchBtn) switchBtn.onclick = () => openBranchSwitcher();
+
+  // New branch: modal (the base list comes from the server).
+  const createBranchBtn = $id('git-create-branch');
+  if (createBranchBtn) createBranchBtn.onclick = () => openCreateBranchDialog();
 }
 
 // Split a unified diff into display lines. File headers (`---` / `+++`) are
