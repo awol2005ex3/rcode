@@ -29,7 +29,7 @@ pub struct Capabilities {
 /// shadows a same-named `.agents` file — once an admin converts a card, the DB
 /// is authoritative. The global registry still loses to `.agents` files
 /// (invariant 23).
-fn merge_skills(
+pub(crate) fn merge_skills(
     discovered: Vec<crate::skills::Skill>,
     managed: &[crate::skills::Skill],
 ) -> Vec<crate::skills::Skill> {
@@ -104,7 +104,7 @@ const MAX_AGENTS_MD_BYTES: u64 = 64 * 1024;
 /// unreadable, so nothing extra is appended for workspaces without one. The
 /// path is joined on the session's own workspace root, so the instructions
 /// always match the workspace the agent's tools run in (see invariant 18).
-fn read_workspace_agents_md(workspace: &Path) -> String {
+pub(crate) fn read_workspace_agents_md(workspace: &Path) -> String {
     let path = workspace.join("AGENTS.md");
     let Ok(meta) = std::fs::metadata(&path) else {
         return String::new();

@@ -26,12 +26,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use rpi_agent::AgentMessage;
+use rpi_ai::{Content, UserContent};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::events::{SharedApprovals, SharedBus};
-use crate::protocol::{AcpAgentConfig, PromptImage, now_ms};
+use crate::mcp::Transport;
+use crate::protocol::{AcpAgentConfig, McpEntry, PromptImage, now_ms};
+use crate::skills::Skill;
 
 /// ACP 协议版本（v1 稳定版）。
 const PROTOCOL_VERSION: u32 = 1;
@@ -50,6 +54,27 @@ const PERMISSION_TIMEOUT_SECS: u64 = 300;
 
 /// 读文件时返回给外部 agent 的最大字节数。
 const MAX_READ_BYTES: usize = 512 * 1024;
+
+/// 注入到 `session/prompt` 的 skills 目录 + AGENTS.md 上限。
+const MAX_SKILLS_CONTEXT_BYTES: usize = 24 * 1024;
+
+/// 注入到 `session/prompt` 的对话历史摘要上限。
+pub const MAX_HISTORY_BYTES: usize = 32 * 1024;
+
+/// 对话历史最多带入的条数 / 单条文本上限。
+const MAX_HISTORY_MESSAGES: usize = 40;
+const MAX_HISTORY_ENTRY_BYTES: usize = 1500;
+
+/// skills 目录 + 历史 + AGENTS.md 的总上限，防止把 prompt 撑爆。
+const MAX_CONTEXT_PREFIX_BYTES: usize = 96 * 1024;
+
+/// 目录条目上限，与 `skills::prompt_section` 保持一致。
+const MAX_ACP_SKILLS: usize = 80;
+
+/// 物化单个 DB / 用户级 skill 时附带的文件数与体积上限。
+const MAX_MATERIALIZED_SKILL_FILES: usize = 40;
+const MAX_MATERIALIZED_SKILL_BYTES: usize = 256 * 1024;
+const MAX_MATERIALIZED_SKILL_TOTAL: usize = 1024 * 1024;
 
 /// 一条发往外部 agent 的 JSON-RPC 调用。
 struct RpcCall {
@@ -97,6 +122,8 @@ pub struct AgentInfo {
     pub version: String,
     /// `agentCapabilities.promptCapabilities.image`：是否接受图片内容块。
     pub supports_image: bool,
+    /// `agentCapabilities.mcpCapabilities.http`：是否接受 HTTP MCP server。
+    pub mcp_http: bool,
 }
 
 /// 一次接管的结果。
@@ -234,12 +261,13 @@ impl Client {
         let agent_info = result.get("agentInfo");
         // ACP v1: image prompt blocks are opt-in via `promptCapabilities.image`
         // (defaults to false). Only send images when the agent advertised it.
-        let supports_image = result
-            .get("agentCapabilities")
+        let capabilities = result.get("agentCapabilities");
+        let supports_image = capabilities
             .and_then(|v| v.get("promptCapabilities"))
             .and_then(|v| v.get("image"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let mcp_capabilities = capabilities.and_then(|v| v.get("mcpCapabilities"));
         Ok(AgentInfo {
             name: agent_info
                 .and_then(|v| v.get("name"))
@@ -256,10 +284,14 @@ impl Client {
                 .unwrap_or("")
                 .to_string(),
             supports_image,
+            mcp_http: mcp_capabilities
+                .and_then(|v| v.get("http"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
-    /// `session/new`：在给定工作目录开一个外部会话。
+    /// `session/new`：在给定工作目录开一个外部会话，并下发工作区 MCP 配置。
     ///
     /// `mode` 非空时再调用协议标准的 `session/set_mode`；不支持该方法的
     /// agent 只记警告，不中断接管。
@@ -268,13 +300,14 @@ impl Client {
         cwd: &Path,
         timeout: Duration,
         mode: &str,
+        mcp_servers: &[Value],
     ) -> Result<String, String> {
         let result = self
             .request(
                 "session/new",
                 // ACP v1 requires `mcpServers` (an array, may be empty). External
                 // agents using strict schema validation reject the request without it.
-                json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
+                json!({ "cwd": cwd.to_string_lossy(), "mcpServers": mcp_servers }),
                 Some(timeout),
             )
             .await?;
@@ -568,6 +601,300 @@ pub fn expand_agent_env(agent: &AcpAgentConfig) -> Vec<(String, String)> {
 /// 当前 profile 的单轮超时：0 表示使用全局默认。
 pub fn agent_timeout_secs(agent: &AcpAgentConfig) -> u64 {
     crate::protocol::clamp_acp_timeout_secs(agent.timeout_secs)
+}
+
+/// 把工作区 / 托管 MCP 配置转成 ACP v1 的 `session/new.mcpServers`。
+///
+/// 返回 `(协议配置, 脱敏摘要)`：摘要只含 name / source / transport，
+/// 绝不回传 `env` / `headers`（它们常带 API key，见 `ServerConfig::view`）。
+pub fn build_mcp_servers(
+    workspace: &Path,
+    managed: &[McpEntry],
+    info: &AgentInfo,
+) -> (Vec<Value>, Vec<Value>) {
+    let (configs, errors) = crate::mcp::load_configs_with_managed(workspace, managed);
+    for err in errors {
+        tracing::warn!("[acp] MCP 配置解析：{err}");
+    }
+    let mut servers = Vec::new();
+    let mut summary = Vec::new();
+    for cfg in configs.into_values() {
+        if cfg.disabled {
+            continue;
+        }
+        let transport_kind = match cfg.transport {
+            Transport::Stdio { .. } => "stdio",
+            Transport::Http { .. } => "http",
+        };
+        let entry = match cfg.transport {
+            Transport::Stdio { command, args, env } => json!({
+                "name": cfg.name,
+                "command": command,
+                "args": args,
+                // ACP v1 requires EnvVariable[] (`{name, value}`), not a JSON map.
+                "env": env.into_iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect::<Vec<_>>(),
+            }),
+            Transport::Http { url, headers } => {
+                if !info.mcp_http {
+                    tracing::warn!(
+                        "[acp] MCP `{}` 使用 HTTP 传输，但 agent 未声明 mcpCapabilities.http，已跳过",
+                        cfg.name
+                    );
+                    continue;
+                }
+                json!({
+                    "type": "http",
+                    "name": cfg.name,
+                    "url": url,
+                    "headers": headers.into_iter()
+                        .map(|(k, v)| json!({ "name": k, "value": v }))
+                        .collect::<Vec<_>>(),
+                })
+            }
+        };
+        summary.push(json!({
+            "name": cfg.name,
+            "source": cfg.source,
+            "transport": transport_kind,
+        }));
+        servers.push(entry);
+    }
+    (servers, summary)
+}
+
+/// 组装给外部 ACP agent 的 skills 目录 + AGENTS.md。
+///
+/// ACP v1 没有标准 skills 字段，所以把目录前置进 `session/prompt`：
+/// 工作区 `.agents/skills` 与外部 agent 共享 cwd，直接给相对路径；
+/// 用户目录 / DB 里的 skill 不在工作区内，物化到 `.rcode/acp/skills/`
+/// 让外部 agent 能用自己的文件工具读到完整 `SKILL.md`。
+pub async fn build_skills_context(workspace: &Path, managed_skills: &[Skill]) -> String {
+    let skills = crate::capabilities::merge_skills(
+        crate::skills::discover(workspace),
+        managed_skills,
+    );
+    let root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut out = String::from(
+        "\n## 工作区 Skills\n\
+         以下技能来自 rcode 的工作区配置；任务匹配时先用你的文件读取工具读取对应 `SKILL.md`，并遵照其中指示执行。\n",
+    );
+    for skill in skills.iter().take(MAX_ACP_SKILLS) {
+        let rel = match relative_skill_path(&root, skill) {
+            Some(rel) => rel,
+            None => materialize_skill(workspace, skill).await.unwrap_or_else(|| {
+                // 物化失败时至少把原始绝对路径告诉 agent（它的文件工具可能还能访问）。
+                skill.file.to_string_lossy().replace('\\', "/")
+            }),
+        };
+        out.push_str(&format!(
+            "- `{}` [{}] {}: `{rel}`\n",
+            skill.name,
+            skill.source,
+            one_line(&skill.description, 220)
+        ));
+    }
+    if skills.len() > MAX_ACP_SKILLS {
+        out.push_str(&format!(
+            "- … 还有 {} 个技能未列出\n",
+            skills.len() - MAX_ACP_SKILLS
+        ));
+    }
+    let agents_md = crate::capabilities::read_workspace_agents_md(workspace);
+    if !agents_md.is_empty() {
+        out.push_str(&agents_md);
+    }
+    if out.len() > MAX_SKILLS_CONTEXT_BYTES {
+        truncate_utf8(&mut out, MAX_SKILLS_CONTEXT_BYTES);
+        out.push_str("\n…（技能目录已截断）\n");
+    }
+    out
+}
+
+fn relative_skill_path(root: &Path, skill: &Skill) -> Option<String> {
+    let canonical = skill.file.canonicalize().ok()?;
+    let rel = canonical.strip_prefix(root).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// 把工作区外的 skill（用户目录 / DB）物化到 `.rcode/acp/skills/`，
+/// 返回相对工作区的 `SKILL.md` 路径。
+async fn materialize_skill(workspace: &Path, skill: &Skill) -> Option<String> {
+    let slug: String = skill
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if slug.is_empty() {
+        return None;
+    }
+    let hash = fnv1a(&skill.file.to_string_lossy());
+    let rel_dir = PathBuf::from(".rcode")
+        .join("acp")
+        .join("skills")
+        .join(format!("{slug}-{hash:08x}"));
+    let dir = workspace.join(&rel_dir);
+    tokio::fs::create_dir_all(&dir).await.ok()?;
+    tokio::fs::write(dir.join("SKILL.md"), skill.body.as_bytes())
+        .await
+        .ok()?;
+    // 只有目录型 skill 有附带文件；裸 `<name>.md` 的 `skill.dir` 是整个 skills
+    // 根目录，整目录复制会把别的技能也拷进来。
+    if skill.file.file_name().and_then(|n| n.to_str()) == Some("SKILL.md")
+        && skill.file.parent() == Some(skill.dir.as_path())
+    {
+        let mut total = 0usize;
+        for rel in crate::skills::bundled_files(&skill.dir)
+            .into_iter()
+            .take(MAX_MATERIALIZED_SKILL_FILES)
+        {
+            if rel == "SKILL.md" {
+                continue;
+            }
+            let Ok(src) = crate::workspace::safe_join(&skill.dir, &rel) else {
+                continue;
+            };
+            let Ok(bytes) = tokio::fs::read(&src).await else {
+                continue;
+            };
+            if bytes.len() > MAX_MATERIALIZED_SKILL_BYTES
+                || total + bytes.len() > MAX_MATERIALIZED_SKILL_TOTAL
+            {
+                continue;
+            }
+            let Ok(dst) = crate::workspace::safe_join(&dir, &rel) else {
+                continue;
+            };
+            if let Some(parent) = dst.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            if tokio::fs::write(&dst, &bytes).await.is_ok() {
+                total += bytes.len();
+            }
+        }
+    }
+    Some(rel_dir.join("SKILL.md").to_string_lossy().replace('\\', "/"))
+}
+
+fn fnv1a(s: &str) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in s.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn one_line(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(max_chars).collect();
+    if flat.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// 把原会话 `messages` 压成一段可读的历史摘要，前置到 `session/prompt`。
+///
+/// 只读 `messages`（不变量 13：`events` 只是回放），跳过工具结果与思考块，
+/// 从最近一条往前取，直到条数或字节上限；当前任务本身由 `skip_trailing_user`
+/// 排除，避免重复。
+pub fn build_history_context(
+    messages: &[AgentMessage],
+    max_bytes: usize,
+    skip_trailing_user: &str,
+) -> String {
+    let skip = skip_trailing_user.trim();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for message in messages.iter().rev() {
+        let (role, text) = match message {
+            AgentMessage::User(user) => {
+                let text = match &user.content {
+                    UserContent::Text(text) => text.clone(),
+                    UserContent::Blocks(blocks) => Content::text_only(blocks, "\n"),
+                };
+                ("用户", text)
+            }
+            AgentMessage::Assistant(assistant) => {
+                let text = assistant
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        Content::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ("助手", text)
+            }
+            // 工具结果 / thinking / 自定义消息体积大且噪声高，不带进外部 agent。
+            _ => continue,
+        };
+        let mut text = text.trim().to_string();
+        if text.is_empty() || text.starts_with("以下是与本次任务相关的历史记忆") {
+            continue;
+        }
+        if entries.is_empty() && role == "用户" && text == skip {
+            continue;
+        }
+        if text.len() > MAX_HISTORY_ENTRY_BYTES {
+            truncate_utf8(&mut text, MAX_HISTORY_ENTRY_BYTES);
+            text.push('…');
+        }
+        entries.push((role.to_string(), text));
+        if entries.len() >= MAX_HISTORY_MESSAGES {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+    // 从最新一条往前装，保证超限时丢掉的是更早的历史，而不是最近的。
+    let header = "\n## 会话历史（原会话最近若干条对话，供参考）\n";
+    let mut used = header.len();
+    let mut kept: Vec<String> = Vec::new();
+    let mut dropped = 0usize;
+    // `entries` 是从最新往最早收集的，直接按此顺序装入预算即可优先保留最近消息。
+    for (role, text) in entries {
+        let line = format!("[{role}]: {text}\n");
+        if used + line.len() > max_bytes {
+            dropped += 1;
+            continue;
+        }
+        used += line.len();
+        kept.push(line);
+    }
+    kept.reverse();
+    let mut out = String::from(header);
+    for line in kept {
+        out.push_str(&line);
+    }
+    if dropped > 0 {
+        out.push_str("…（更早的历史已省略）\n");
+    }
+    out
+}
+
+/// 拼接 skills 目录 / AGENTS.md / 历史摘要与当前任务，并保证前缀长度有上限。
+pub fn build_prompt_text(skills_context: &str, history_context: &str, task: &str) -> String {
+    let mut prefix = String::with_capacity(skills_context.len() + history_context.len());
+    prefix.push_str(skills_context);
+    prefix.push_str(history_context);
+    if prefix.len() > MAX_CONTEXT_PREFIX_BYTES {
+        truncate_utf8(&mut prefix, MAX_CONTEXT_PREFIX_BYTES);
+        prefix.push_str("\n…（上下文已截断）\n");
+    }
+    format!("{prefix}\n{task}")
 }
 
 /// 启动外部 agent 进程。Windows 上的 `.cmd` / `.bat` shim（npm/npx/uvx）必须
@@ -1039,6 +1366,7 @@ mod tests {
             title: Some("测试代理".into()),
             version: "1.0".into(),
             supports_image: false,
+            mcp_http: false,
         };
         let outcome = TakeoverOutcome {
             stop_reason: "end_turn".into(),
@@ -1084,5 +1412,144 @@ mod tests {
             build_prompt_blocks("只看文字", &[]),
             vec![json!({ "type": "text", "text": "只看文字" })]
         );
+    }
+
+    fn temp_workspace() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rcode-acp-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join(".agents")).expect("create temp workspace");
+        dir
+    }
+
+    fn test_agent_info(mcp_http: bool) -> AgentInfo {
+        AgentInfo {
+            name: "acp".into(),
+            title: None,
+            version: "1.0".into(),
+            supports_image: false,
+            mcp_http,
+        }
+    }
+
+    #[test]
+    fn mcp_servers_convert_acp_shape_and_gate_http() {
+        let ws = temp_workspace();
+        std::fs::write(
+            ws.join(".agents").join("mcp.json"),
+            json!({ "mcpServers": {
+                "local": {
+                    "command": "mcp-server",
+                    "args": ["--stdio"],
+                    "env": { "TOKEN": "secret-value" }
+                },
+                "remote": {
+                    "url": "https://example.invalid/mcp",
+                    "headers": { "Authorization": "Bearer secret" }
+                },
+                "off": { "command": "should-not-appear", "disabled": true }
+            }})
+            .to_string(),
+        )
+        .expect("write mcp.json");
+
+        let by_name = |list: &[Value], name: &str| {
+            list.iter()
+                .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
+                .cloned()
+        };
+        let (servers, summary) = build_mcp_servers(&ws, &[], &test_agent_info(false));
+        assert!(by_name(&servers, "off").is_none());
+        assert!(by_name(&servers, "remote").is_none());
+        let local = by_name(&servers, "local").expect("local server");
+        assert_eq!(
+            local["env"],
+            json!([{ "name": "TOKEN", "value": "secret-value" }])
+        );
+        assert!(local.get("type").is_none()); // stdio is untagged in ACP v1
+        assert_eq!(by_name(&summary, "local").unwrap()["source"], "workspace");
+        assert!(!json!(summary).to_string().contains("secret"));
+
+        let (servers, _) = build_mcp_servers(&ws, &[], &test_agent_info(true));
+        let remote = by_name(&servers, "remote").expect("http server when capability advertised");
+        assert_eq!(remote["type"], "http");
+        assert_eq!(
+            remote["headers"],
+            json!([{ "name": "Authorization", "value": "Bearer secret" }])
+        );
+
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn history_context_skips_current_task_and_bounds_bytes() {
+        let user = |text: &str| {
+            AgentMessage::User(rpi_ai::UserMessage::new(
+                UserContent::Text(text.into()),
+                0,
+            ))
+        };
+        let assistant = |text: &str| {
+            let mut msg = rpi_ai::AssistantMessage::empty(
+                rpi_ai::Api::OpenaiCompletions,
+                "test",
+                "test",
+                0,
+            );
+            msg.content = vec![Content::text(text)];
+            AgentMessage::Assistant(Box::new(msg))
+        };
+        let messages = vec![
+            user("旧需求"),
+            assistant("旧回复"),
+            user("当前任务"),
+        ];
+        let ctx = build_history_context(&messages, MAX_HISTORY_BYTES, "当前任务");
+        assert!(ctx.contains("[用户]: 旧需求"));
+        assert!(ctx.contains("[助手]: 旧回复"));
+        assert!(!ctx.contains("当前任务"));
+
+        let clipped = build_history_context(
+            &[user("最早的旧消息"), user("最近的新消息")],
+            100,
+            "当前任务",
+        );
+        assert!(clipped.contains("最近的新消息"));
+        assert!(!clipped.contains("最早的旧消息"));
+        assert!(clipped.contains("更早的历史已省略"));
+
+        let huge = vec![user(&"中文长文本".repeat(2000))];
+        let ctx = build_history_context(&huge, 512, "当前任务");
+        assert!(ctx.len() <= 512 + "…（更早的历史已省略）\n".len());
+        assert!(!ctx.contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn skills_context_materializes_db_skill_outside_workspace() {
+        let ws = temp_workspace();
+        let outside = ws.parent().unwrap().join(format!("rcode-skill-src-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&outside).expect("create skill source");
+        std::fs::write(outside.join("SKILL.md"), "---\nname: db-skill\ndescription: 来自数据库\n---\n正文\n")
+            .expect("write SKILL.md");
+        let skill = Skill {
+            name: "db-skill".into(),
+            description: "来自数据库".into(),
+            body: "正文\n".into(),
+            dir: outside.clone(),
+            file: outside.join("SKILL.md"),
+            source: "ws-db",
+        };
+        let ctx = build_skills_context(&ws, &[skill]).await;
+        assert!(ctx.contains("db-skill"));
+        assert!(ctx.contains(".rcode/acp/skills/db-skill-"));
+        let materialized = crate::workspace::safe_join(&ws, ".rcode/acp/skills").expect("safe join");
+        let found = std::fs::read_dir(materialized)
+            .expect("read materialized dir")
+            .flatten()
+            .any(|entry| {
+                std::fs::read_to_string(entry.path().join("SKILL.md")).ok().as_deref() == Some("正文\n")
+            });
+        assert!(found, "db skill body should be materialized into workspace");
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

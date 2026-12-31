@@ -1382,6 +1382,22 @@ impl Session {
             &[]
         };
 
+        // Push the same capabilities the built-in agent would load: MCP servers
+        // via ACP `session/new.mcpServers`, skills catalogue + AGENTS.md and a
+        // bounded transcript digest via `session/prompt` (ACP v1 has no skills
+        // or history field). Only the *summary* of MCP servers goes into the
+        // event stream — env / headers values may carry API keys.
+        let managed_mcp = self.managed_mcp.read().await.clone();
+        let managed_skills = self.managed_skills.read().await.clone();
+        let (mcp_servers, mcp_summary) =
+            crate::agent::acp::build_mcp_servers(&workspace, &managed_mcp, &agent_info);
+        let skills_context =
+            crate::agent::acp::build_skills_context(&workspace, &managed_skills).await;
+        let messages = self.store.read_messages(&self.meta.id).unwrap_or_default();
+        let history_context =
+            crate::agent::acp::build_history_context(&messages, crate::agent::acp::MAX_HISTORY_BYTES, &task);
+        let prompt_text = crate::agent::acp::build_prompt_text(&skills_context, &history_context, &task);
+
         // Never echo env values (they can carry API keys); only the profile
         // label and the non-secret model / effort / mode identifiers go into
         // the event stream.
@@ -1396,6 +1412,7 @@ impl Session {
                 "model": agent.model,
                 "effort": agent.effort,
                 "mode": mode,
+                "mcp_servers": mcp_summary,
             }),
         );
 
@@ -1408,7 +1425,7 @@ impl Session {
         );
 
         let session_id = client
-            .new_session(&workspace, handshake_timeout, &mode)
+            .new_session(&workspace, handshake_timeout, &mode, &mcp_servers)
             .await
             .map_err(|e| anyhow!("ACP session/new 失败：{e}"))?;
 
@@ -1441,7 +1458,7 @@ impl Session {
         let outcome = client
             .prompt(
                 &session_id,
-                &task,
+                &prompt_text,
                 images_for_acp,
                 timeout,
                 move |update| {

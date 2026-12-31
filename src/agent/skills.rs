@@ -249,7 +249,7 @@ pub fn prompt_section(skills: &[Skill]) -> String {
     out
 }
 
-fn bundled_files(dir: &Path) -> Vec<String> {
+pub(crate) fn bundled_files(dir: &Path) -> Vec<String> {
     WalkDir::new(dir)
         .max_depth(2)
         .follow_links(false)

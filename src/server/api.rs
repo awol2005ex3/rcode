@@ -3615,6 +3615,9 @@ async fn post_acp_takeover(
     Json(req): Json<AcpTakeoverRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let session = find_session(&state, &id, &user.0).await?;
+    // Same as `post_prompt`: resolve workspace-DB / granted managed capabilities
+    // before the background task reads them for MCP + skills delivery.
+    session.resolve_managed_capabilities(&state, &user.0).await;
     // The takeover needs the effective config of THIS identity (the ACP
     // command is an admin-level setting; a regular user must not be able to
     // point it at an arbitrary binary).
