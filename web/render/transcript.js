@@ -520,17 +520,37 @@ function applyEvent(event) {
       {
         const imgs = Number(p.image_count) || 0;
         const suffix = imgs > 0 ? `（含 ${imgs} 张图片）` : '';
-        tracePush('acp', { text: `${p.text || ''}${suffix}`, state: 'live', model: S.traceModel || '' }, 'acp-prompt');
+        tracePush('acp', { text: `${p.text || ''}${suffix}`, state: 'live', model: S.traceModel || '' }, `acp-prompt-${++S.acpEventSeq}`);
       }
       break;
     case 'acp_message':
       appendAcpMessage(p.text || '');
-      tracePush('acp', { text: p.text || '', state: 'live', model: S.traceModel || '' }, 'acp-message');
+      // Chunks stream as many tiny events; a row per chunk floods the timeline
+      // (hundreds of fragment rows, O(N^2) head rebuilds) and a single fixed
+      // key freezes all text at the FIRST chunk's position, before the tool
+      // calls it actually interleaved with. Merge consecutive chunks into one
+      // rolling row: a new row starts only after a tool call or another ACP
+      // step breaks the streak, so each burst sits at its true event position.
+      if (!S.acpMsgKey) {
+        S.acpMsgKey = `acp-message-${++S.acpEventSeq}`;
+        S.acpMsgText = '';
+      }
+      S.acpMsgText += p.text || '';
+      tracePush('acp', { text: S.acpMsgText, state: 'live', model: S.traceModel || '' }, S.acpMsgKey);
       break;
     case 'acp_thought':
-      tracePush('acp', { text: p.text || '', state: 'live', model: S.traceModel || '' }, 'acp-thought');
+      if (!S.acpThKey) {
+        S.acpThKey = `acp-thought-${++S.acpEventSeq}`;
+        S.acpThText = '';
+      }
+      S.acpThText += p.text || '';
+      tracePush('acp', { text: S.acpThText, state: 'live', model: S.traceModel || '' }, S.acpThKey);
       break;
     case 'acp_tool_start': {
+      // A tool call breaks the current message/thought streak: the next chunk
+      // starts a fresh row positioned after this tool.
+      S.acpMsgKey = null; S.acpMsgText = '';
+      S.acpThKey = null; S.acpThText = '';
       const key = `acp-${p.id || ''}`;
       let item = S.toolIndex.get(key);
       if (!item) item = startTool({ id: key, name: p.name || 'ACP 工具', args: p.args || {} });
@@ -539,6 +559,8 @@ function applyEvent(event) {
       break;
     }
     case 'acp_tool_update': {
+      S.acpMsgKey = null; S.acpMsgText = '';
+      S.acpThKey = null; S.acpThText = '';
       const key = `acp-${p.id || ''}`;
       let item = S.toolIndex.get(key);
       if (!item) item = startTool({ id: key, name: p.name || 'ACP 工具', args: p.args || {} });
@@ -561,10 +583,14 @@ function applyEvent(event) {
       if (S.tab === 'context') loadContextStats();
       break;
     case 'acp_plan':
-      tracePush('acp', { text: `计划：${(p.entries || []).length} 项`, state: 'live', model: S.traceModel || '' }, 'acp-plan');
+      S.acpMsgKey = null; S.acpMsgText = '';
+      S.acpThKey = null; S.acpThText = '';
+      tracePush('acp', { text: `计划：${(p.entries || []).length} 项`, state: 'live', model: S.traceModel || '' }, `acp-plan-${++S.acpEventSeq}`);
       break;
     case 'acp_mode':
-      tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live', model: S.traceModel || '' }, 'acp-mode');
+      S.acpMsgKey = null; S.acpMsgText = '';
+      S.acpThKey = null; S.acpThText = '';
+      tracePush('acp', { text: `模式切换：${p.mode || ''}`, state: 'live', model: S.traceModel || '' }, `acp-mode-${++S.acpEventSeq}`);
       break;
     case 'acp_finished': {
       endThinking();
@@ -572,13 +598,13 @@ function applyEvent(event) {
       appendNote(`外部 ACP agent「${who}」已完成接管（${p.stop_reason || 'end_turn'}），结果已并入本会话上下文`);
       tracePush('acp', {
         text: p.text || p.handoff || '', state: 'done', model: S.traceModel || '',
-      }, 'acp-session');
+      }, `acp-finished-${++S.acpEventSeq}`);
       break;
     }
     case 'acp_failed':
       endThinking();
       appendNote(p.message || 'ACP 接管失败', 'error');
-      tracePush('acp', { text: p.message || 'ACP 接管失败', state: 'err', model: S.traceModel || '' }, 'acp-session');
+      tracePush('acp', { text: p.message || 'ACP 接管失败', state: 'err', model: S.traceModel || '' }, `acp-failed-${++S.acpEventSeq}`);
       break;
     case 'agents_loaded': {
       const skills = (p.skills || []).length;

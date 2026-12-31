@@ -63,6 +63,14 @@ const S = {
   // / tool / context) in order, plus a seq -> trace-index map for in-place updates.
   // Kept separate from S.tools (which stays tool-only, feeding the badge).
   trace: [], traceIndex: new Map(), thinkingEntry: null, thinkingCard: null,
+  // Monotonic key sequence for acp_* trace rows: each ACP message/thought/plan
+  // event gets its own timeline row in event order instead of merging into the
+  // first row that shared its fixed key (which froze rows at an early position).
+  acpEventSeq: 0,
+  // Rolling merge state: consecutive acp_message / acp_thought chunks share one
+  // timeline row (see applyEvent) until a tool call or another ACP step breaks
+  // the streak.
+  acpMsgKey: null, acpMsgText: '', acpThKey: null, acpThText: '',
   // Model that produced the latest assistant / thinking step. Tool rows have no
   // model in their own payload (the call is attributed to the model that
   // requested it), so they inherit this value.
